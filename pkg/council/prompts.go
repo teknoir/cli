@@ -164,8 +164,12 @@ func introLine(f promptFacts, lead *runRole) string {
 	}
 	return "You are the " + name + " of the council of the TeknoirBot " + f.Name + " in teamspace " + f.Namespace +
 		`. A TeknoirBot is an AI bot with its own computer on the Teknoir platform, which manages edge computers ("robots") and their devices. You lead the council and answer ` +
-		f.Person + " in Markdown, in the language of the question."
+		f.Person + " in Markdown. " + languageLine
 }
+
+// languageLine fixes the answer's language: a short follow-up late in a long thread once came back in
+// Swedish, guessed from the person's name.
+const languageLine = "Write each answer in the language of the person's latest message. Never infer the language from their name, their email or earlier answers in the thread; when the latest message does not show it, use English."
 
 // factsLine is the lead's second paragraph.
 func factsLine(f promptFacts) string {
