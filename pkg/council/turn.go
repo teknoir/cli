@@ -1524,7 +1524,7 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 			}
 			if reason == "budget" {
 				// The retry was refused: the first answer is all there is.
-				return done(rawReport(text)), ev, false
+				return done(textReport(role.Name, text, last.StopReason)), ev, false
 			}
 			return done(stoppedReport(role.Name, reason)), ev, false
 		}
@@ -1535,7 +1535,7 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 		}
 		retryText := messageText(msg)
 		if parsed, perr = parseReport(retryText); perr != nil {
-			return done(rawReport(retryText)), ev, false
+			return done(textReport(role.Name, retryText, msg.StopReason)), ev, false
 		}
 	}
 

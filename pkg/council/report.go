@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/model"
 )
@@ -274,6 +275,20 @@ func rawReport(text string) report {
 		OpenQuestions: []string{},
 		partial:       true,
 	}
+}
+
+// textReport is a member's answer that was not the report JSON, as a report: rawReport of the text,
+// or, when the text is empty or whitespace only, a stopped report that says so, with the answer's stop
+// reason when it has one, so the lead and the person learn why the report is empty.
+func textReport(name, text string, stop anthropic.StopReason) report {
+	if strings.TrimSpace(text) != "" {
+		return rawReport(text)
+	}
+	why := "its report was empty"
+	if stop != "" {
+		why += " (stop reason " + string(stop) + ")"
+	}
+	return stoppedReport(name, why)
 }
 
 // stoppedReport is a member that did not report, as a low-confidence report.
