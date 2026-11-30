@@ -34,6 +34,7 @@ func TestCaptainRouteSystemValues(t *testing.T) {
 			"Anders",
 			"Its access level is creator.",
 			levelCreatorLine,
+			languageLine,
 			`{"bot":{"name":"bot-one"`,
 			rule,
 			readOnlyLine(c),
@@ -93,6 +94,7 @@ func TestCaptainAnswerSystem(t *testing.T) {
 		"Person",
 		"Its access level is read.",
 		levelReadLine,
+		languageLine,
 		"The council has reported.",
 		`"Done"`,
 		`"Proposed"`,
@@ -431,5 +433,21 @@ func TestCouncilLineSlugAfterName(t *testing.T) {
 	want := "The council: Probe (pod-probe) looks inside pods. Reader reads the teamspace. Coder B (coder-b) writes code. Auditor checks the reports."
 	if got := councilLine(c); got != want {
 		t.Errorf("councilLine:\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestLanguageRuleIgnoresTheName(t *testing.T) {
+	f := factsOf("read", testFacts("bot-two", "team-two"), "Anders Åslund")
+	c := stdAskCouncil(t, "read")
+	for name, got := range map[string]string{
+		"route":  captainRouteSystem(f, "auto", c, testBook()),
+		"answer": captainAnswerSystem(f, c, testBook()),
+	} {
+		if !strings.Contains(got, "Anders Åslund in Markdown. "+languageLine) {
+			t.Errorf("the %s prompt does not follow the name with the language rule", name)
+		}
+		if strings.Contains(got, "language of the question") {
+			t.Errorf("the %s prompt still has the old, loose language rule", name)
+		}
 	}
 }
