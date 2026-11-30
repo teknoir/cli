@@ -490,6 +490,39 @@ func TestFleetInvalidReport(t *testing.T) {
 	}
 }
 
+// A Fleet whose answer and whose retry are both empty text reports a stopped report that says the
+// report was empty, with the retry's stop reason, rather than rawReport of an empty string.
+func TestFleetEmptyReport(t *testing.T) {
+	h := newHarness(t, newWork(kindAsk, "", "why is the robot degraded?"))
+	h.model.push(roleRoute, toolStep("tool_use", conveneCall("tu_1", taskOf(slugFleet, "the facts", "x"))))
+	// The first answer calls no tool and is nudged, the nudged answer is no report either, and the
+	// forced retry is empty too: three empty answers, each ending at end_turn.
+	h.model.push(roleFleet,
+		textStep("", "end_turn"),
+		textStep("", "end_turn"),
+		textStep("", "end_turn"))
+	h.model.push(roleCritic, textStep(critiqueAnswer(), "end_turn"))
+	h.model.push(roleAnswer, textStep("the final", "end_turn"))
+	h.start(t)
+	p := h.waitFinish(t)
+	h.stop(t)
+
+	if fleet := h.model.requests(roleFleet); len(fleet) != 3 {
+		t.Fatalf("%d fleet requests", len(fleet))
+	}
+	var done map[string]any
+	for _, e := range p.ofType(hub.EventMemberDone) {
+		done = dataOf(t, e)
+	}
+	rep := done["report"].(map[string]any)
+	if rep["summary"] != "Fleet stopped: its report was empty (stop reason end_turn)." {
+		t.Errorf("the empty report: %v", rep)
+	}
+	if rep["confidence"] != "low" {
+		t.Errorf("the empty report's confidence: %v", rep["confidence"])
+	}
+}
+
 func TestFleetEvidenceKept(t *testing.T) {
 	h := newHarness(t, newWork(kindAsk, "", "why is the robot degraded?"))
 	h.model.push(roleRoute, toolStep("tool_use", conveneCall("tu_1", taskOf(slugFleet, "the facts", "x"))))

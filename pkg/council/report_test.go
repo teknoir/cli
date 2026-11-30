@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/model"
 )
@@ -319,6 +320,34 @@ func TestRawAndStoppedReports(t *testing.T) {
 	s := stoppedReport("Fleet", "timeout")
 	if s.Summary != "Fleet stopped: timeout." || s.Confidence != confidenceLow || s.Findings == nil {
 		t.Errorf("the stopped report = %+v", s)
+	}
+}
+
+// A member's text that is not the report JSON is its report; an empty or whitespace-only text is a
+// stopped report that says the report was empty, and gives the stop reason when it has one.
+func TestTextReport(t *testing.T) {
+	for _, c := range []struct {
+		name, text string
+		stop       anthropic.StopReason
+		summary    string
+	}{
+		{name: "blank, no stop reason", text: "", summary: "Fleet stopped: its report was empty."},
+		{name: "blank, with stop reason", text: "", stop: anthropic.StopReasonEndTurn,
+			summary: "Fleet stopped: its report was empty (stop reason end_turn)."},
+		{name: "whitespace only, no stop reason", text: " \n\t ", summary: "Fleet stopped: its report was empty."},
+		{name: "whitespace only, with stop reason", text: " \n\t ", stop: anthropic.StopReasonMaxTokens,
+			summary: "Fleet stopped: its report was empty (stop reason max_tokens)."},
+		{name: "text, no stop reason", text: "not JSON", summary: "not JSON"},
+		{name: "text, with stop reason", text: "not JSON", stop: anthropic.StopReasonEndTurn,
+			summary: "not JSON"},
+	} {
+		r := textReport("Fleet", c.text, c.stop)
+		if r.Summary != c.summary {
+			t.Errorf("%s: the summary %q, want %q", c.name, r.Summary, c.summary)
+		}
+		if r.Confidence != confidenceLow || !r.partial || r.Findings == nil || r.Proposals == nil || r.OpenQuestions == nil {
+			t.Errorf("%s: the report = %+v", c.name, r)
+		}
 	}
 }
 
