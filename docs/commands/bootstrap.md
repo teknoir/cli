@@ -297,6 +297,39 @@ again for about a minute while the unit is starting.
 The server script no longer replaces an existing `/etc/rancher/k3s/config.yaml` on a re-run: it adds
 `disable`, `node-name` and (for a non-default data dir) `data-dir` when they are missing.
 
+## Image garbage collection
+
+A kubelet removes unused container images only when the disk is nearly full: from
+`image-gc-high-threshold` (85 % used by default) down to `image-gc-low-threshold` (80 %). On a device
+with a small disk, a 30 GB SD card or eMMC, that is too late: old releases fill the disk first. Both
+bootstrap scripts therefore write
+
+```yaml
+# /etc/rancher/k3s/config.yaml.d/99-teknoir-image-gc.yaml
+kubelet-arg+:
+  - "image-gc-high-threshold=70"
+  - "image-gc-low-threshold=60"
+```
+
+and the kubelet starts removing unused images at 70 % disk use, down to 60 %. Both flags exist in every
+kubelet release, so no k3s version is involved. The file is written atomically and only when it differs,
+so a re-run changes nothing, and `kubelet-arg+` appends to the arguments of the device owner.
+
+**The kubelet refuses to start when `image-gc-low-threshold` is greater than or equal to
+`image-gc-high-threshold`**, and a device whose k3s does not start loses its platform connection. So a
+threshold that the device sets itself wins: in `/etc/rancher/k3s/config.yaml`, in another
+`config.yaml.d/*.yaml` or `*.yml`, in the kubelet's own drop-in directory
+`/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/` (KubeletConfiguration keys
+`imageGCHighThresholdPercent` / `imageGCLowThresholdPercent`; k3s's own `00-k3s-defaults.conf` does not
+count), or in `INSTALL_K3S_EXEC`. A kubelet argument `config=` or `config-dir=` (a kubelet
+configuration file that the script does not read) counts the same way. In all of these cases the script
+writes nothing and removes its own file: the kubelet then uses its defaults plus the value of the
+device, exactly as before. Only uncommented settings count. `TN_K3S_IMAGE_GC=off` removes the file too.
+A file that cannot be written or removed is a warning, never an error: the bootstrap goes on.
+
+To see the values the kubelet actually uses on a device:
+`kubectl get --raw /api/v1/nodes/<node>/proxy/configz`.
+
 ## The k3s CA
 
 The server scripts (`bootstrap_server_<device>.sh`) use the device certificate (`rsa_public.pem`)

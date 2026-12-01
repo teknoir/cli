@@ -343,6 +343,15 @@ including resolved URLs and the exact `ssh` invocation used.
     `systemctl restart k3s`. cgroup v1 is deprecated upstream: the lasting fix is cgroup v2 (kernel
     command line `systemd.unified_cgroup_hierarchy=1`, or a newer OS release).
 
+??? failure "The disk fills up with old container images"
+    The kubelet removes unused images only when the disk is nearly full (85 % by default). Scripts from
+    a `tnctl` with the image GC change set the thresholds to 70/60 % in
+    `/etc/rancher/k3s/config.yaml.d/99-teknoir-image-gc.yaml`; see
+    [`tnctl bootstrap`](commands/bootstrap.md#image-garbage-collection). To free space now:
+    `sudo k3s crictl rmi --prune`. On a device that fills up again, check that it was bootstrapped by a
+    current `tnctl`, and that it does not set `image-gc-*` thresholds itself (then the script respects
+    them and removes its file).
+
 ??? failure "The script stops with `k3s ... is active and ready, but the data dir ... was never initialised`"
     The data dir the script found (it tells where it came from) has no `server/token`, but the k3s unit
     is running: k3s uses another data dir (a `--config` file, a drop-in the tool does not read). A CA

@@ -425,7 +425,7 @@ func TestCgroupDropinIsWrittenAtomically(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	ents, _ := os.ReadDir(dir)
-	if len(ents) != 1 || ents[0].Name() != "99-teknoir-cgroupv1.yaml" {
+	if len(ents) != 2 || ents[0].Name() != "99-teknoir-cgroupv1.yaml" || ents[1].Name() != "99-teknoir-image-gc.yaml" {
 		var names []string
 		for _, e := range ents {
 			names = append(names, e.Name())

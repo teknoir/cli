@@ -94,6 +94,27 @@
 # on purpose is not supported (the kubelet of v1.35 and newer cannot start there anyway); delete the
 # drop-in and set cgroup v2 instead.
 #
+# ---------------------------------------------------------------- image garbage collection
+# The kubelet removes unused images only when the disk is nearly full (image-gc-high-threshold, 85 % by
+# default) and then down to image-gc-low-threshold (80 %). On a device with a small disk (a 30 GB SD
+# card or eMMC) that is too late: the disk fills with the images of releases that nothing runs any
+# more. So the script writes, in the same drop-in directory as the cgroup flag (atomically, only when
+# it differs)
+#     /etc/rancher/k3s/config.yaml.d/99-teknoir-image-gc.yaml:
+#         kubelet-arg+: ["image-gc-high-threshold=70", "image-gc-low-threshold=60"]
+# and the kubelet removes unused images from 70 % disk use down to 60 %. Both flags exist in every
+# kubelet release, so no k3s version is checked. `kubelet-arg+` APPENDS to the kubelet-arg of
+# config.yaml and the other files, so the arguments of the device owner are kept.
+# SAFETY: the kubelet REFUSES TO START when image-gc-low-threshold is >= image-gc-high-threshold, and a
+# device whose k3s does not start loses its platform connection. A threshold that the device sets
+# itself anywhere (config.yaml, another config.yaml.d file, a kubelet.conf.d file under the k3s data
+# dir, or INSTALL_K3S_EXEC) therefore wins: the script writes nothing and REMOVES its own file, and the
+# kubelet falls back to its defaults (85/80) plus the value of the device, exactly as before this
+# change. A kubelet argument config= / config-dir= (a kubelet config file that this script does not
+# read) counts the same way. Our file always carries both values, never one alone. TN_K3S_IMAGE_GC=off
+# removes it too. This is housekeeping: a file that cannot be written or removed is a warning, never an
+# error. A re-run changes nothing when the file is current.
+#
 # Environment (all optional):
 #   INSTALL_K3S_VERSION, INSTALL_K3S_CHANNEL   the pin of the script (read, and set to what the installer must get)
 #   TN_K3S_UPGRADE      true: the pin may replace an installed k3s
@@ -109,9 +130,10 @@
 #   TN_CGROUP_FSTYPE    the file system type of /sys/fs/cgroup, instead of `stat` (tests)
 #   K3S_BIN             the k3s command used to read the installed version (k3s, then /usr/local/bin/k3s)
 #   TN_K3S_CONFIG_DIR   /etc/rancher/k3s
+#   TN_K3S_IMAGE_GC     off: leave the kubelet image GC thresholds alone (our drop-in is removed)
 #   OS_BUILD            set by the OS image builds: the host is not the device, cgroup cannot be detected
 
-TN_K3S_INSTALL_LIB_VERSION=3
+TN_K3S_INSTALL_LIB_VERSION=4
 export TN_K3S_INSTALL_LIB_VERSION
 
 # ----------------------------------------------------------------- messages
@@ -595,6 +617,102 @@ tn_inst_cgroup_write() {
   tn_inst_info "Set the kubelet argument fail-cgroupv1=false in $_tn_cfile (k3s ${TN_INST_EFFECTIVE:-from a channel} on cgroup v1)"
 }
 
+# ----------------------------------------------------------------- image garbage collection
+
+TN_INST_IMAGEGC_FILE=99-teknoir-image-gc.yaml
+
+# tn_inst_imagegc_text: the file, on stdout
+tn_inst_imagegc_text() {
+  printf '%s\n' \
+    '# Written by the Teknoir bootstrap script. The kubelet removes unused images from 70 % disk use down to' \
+    '# 60 % (its defaults, 85/80, are too late for a small SD card or eMMC). To use your own values, set both' \
+    '# image-gc-high-threshold and image-gc-low-threshold in your own k3s config: this file is then removed.' \
+    'kubelet-arg+:' \
+    '  - "image-gc-high-threshold=70"' \
+    '  - "image-gc-low-threshold=60"'
+}
+
+# tn_inst_imagegc_in_text: reads TEXT on stdin; 0 if an uncommented part of it sets a kubelet image GC
+# threshold: image-gc-high-threshold / image-gc-low-threshold (the kubelet flags, with or without a
+# leading --, = or space separated) or imageGCHighThresholdPercent / imageGCLowThresholdPercent (the
+# KubeletConfiguration keys). Any value counts. A whole-line or trailing YAML comment is dropped first;
+# the name must end there (no image-gc-high-thresholdx).
+tn_inst_imagegc_in_text() {
+  sed 's/^[[:space:]]*#.*$//; s/[[:space:]]#.*$//' |
+    grep -Eiq '(^|[^A-Za-z0-9_])(image-gc-(high|low)-threshold|imageGC(High|Low)ThresholdPercent)([^A-Za-z0-9_]|$)'
+}
+
+# tn_inst_imagegc_config_arg_in_text: reads TEXT on stdin; 0 if an uncommented part of it carries the
+# kubelet argument config= or config-dir= (another kubelet configuration file, which this script does
+# not read, so the thresholds may be set there). Deliberately simple: ANY such argument counts.
+tn_inst_imagegc_config_arg_in_text() {
+  sed 's/^[[:space:]]*#.*$//; s/[[:space:]]#.*$//' | grep -Eq '(^|[^A-Za-z0-9_-])config(-dir)?[[:space:]]*='
+}
+
+# tn_inst_imagegc_configured_elsewhere: 0 if the device sets an image GC threshold itself (or points the
+# kubelet at a config file of its own). Sets TN_INST_IMAGEGC_WHERE to where. Searched: config.yaml,
+# config.yaml.d/*.yaml and *.yml (not our own file), every file in the kubelet's own drop-in directory
+# <DATA_DIR>/agent/etc/kubelet.conf.d (k3s writes 00-k3s-defaults.conf there: skipped), and
+# INSTALL_K3S_EXEC. A comment does not count. Erring toward not writing is safe.
+tn_inst_imagegc_configured_elsewhere() {
+  _tn_ikd=${TN_K3S_CONFIG_DIR:-/etc/rancher/k3s}
+  _tn_ikl=${DATA_DIR:-/var/lib/rancher/k3s}/agent/etc/kubelet.conf.d
+  TN_INST_IMAGEGC_WHERE=
+  for _tn_if in "$_tn_ikd/config.yaml" $(find "$_tn_ikd/config.yaml.d" -maxdepth 1 -type f \( -iname '*.yaml' -o -iname '*.yml' \) 2>/dev/null | LC_ALL=C sort); do
+    [ -r "$_tn_if" ] || continue
+    [ "$_tn_if" != "$_tn_ikd/config.yaml.d/$TN_INST_IMAGEGC_FILE" ] || continue
+    if tn_inst_imagegc_in_text < "$_tn_if" || tn_inst_imagegc_config_arg_in_text < "$_tn_if"; then TN_INST_IMAGEGC_WHERE=$_tn_if; return 0; fi
+  done
+  for _tn_if in $(find "$_tn_ikl" -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort); do
+    case $_tn_if in */00-k3s-defaults.conf) continue ;; esac
+    [ -r "$_tn_if" ] || continue
+    if tn_inst_imagegc_in_text < "$_tn_if" || tn_inst_imagegc_config_arg_in_text < "$_tn_if"; then TN_INST_IMAGEGC_WHERE=$_tn_if; return 0; fi
+  done
+  if printf '%s\n' "${INSTALL_K3S_EXEC:-}" | tn_inst_imagegc_in_text; then TN_INST_IMAGEGC_WHERE=INSTALL_K3S_EXEC; return 0; fi
+  if printf '%s\n' "${INSTALL_K3S_EXEC:-}" | tn_inst_imagegc_config_arg_in_text; then TN_INST_IMAGEGC_WHERE=INSTALL_K3S_EXEC; return 0; fi
+  return 1
+}
+
+# tn_inst_imagegc: writes or removes the drop-in, see the top. Never stops a bootstrap: a file that cannot
+# be written or removed is a warning.
+tn_inst_imagegc() {
+  _tn_gdir=${TN_K3S_CONFIG_DIR:-/etc/rancher/k3s}/config.yaml.d
+  _tn_gfile=$_tn_gdir/$TN_INST_IMAGEGC_FILE
+  if [ "${TN_K3S_IMAGE_GC:-}" = off ]; then
+    tn_inst_cgroup_remove "$_tn_gfile" "TN_K3S_IMAGE_GC=off"
+    return 0
+  fi
+  if tn_inst_imagegc_configured_elsewhere; then
+    tn_inst_info "image-gc thresholds are set by the device itself ($TN_INST_IMAGEGC_WHERE): left as they are"
+    tn_inst_cgroup_remove "$_tn_gfile" "the device sets the image-gc thresholds itself"
+    return 0
+  fi
+  tn_inst_imagegc_write
+}
+
+# tn_inst_imagegc_write: the drop-in, written atomically and only when it differs
+tn_inst_imagegc_write() {
+  _tn_gdir=${TN_K3S_CONFIG_DIR:-/etc/rancher/k3s}/config.yaml.d
+  _tn_gfile=$_tn_gdir/$TN_INST_IMAGEGC_FILE
+  _tn_gwant=$(tn_inst_imagegc_text)
+  if [ -f "$_tn_gfile" ] && [ "$(cat "$_tn_gfile")" = "$_tn_gwant" ]; then
+    tn_inst_info "kubelet image GC thresholds 70/60 are already in place ($_tn_gfile)"
+    return 0
+  fi
+  # atomically: k3s may be restarting right now and must never read half a file. The temporary name does
+  # not end in .yaml, so k3s does not read it either.
+  _tn_gtmp=$_tn_gdir/.$TN_INST_IMAGEGC_FILE.tmp.$$
+  if mkdir -p "$_tn_gdir" && find "$_tn_gdir" -maxdepth 1 -name ".$TN_INST_IMAGEGC_FILE.tmp.*" -exec rm -f {} + &&
+     printf '%s\n' "$_tn_gwant" > "$_tn_gtmp" && mv -f "$_tn_gtmp" "$_tn_gfile"; then
+    :
+  else
+    rm -f "$_tn_gtmp" 2>/dev/null || true
+    tn_inst_warn "cannot write $_tn_gfile: the kubelet keeps its default image GC thresholds (85/80 %)"
+    return 0
+  fi
+  tn_inst_info "Set the kubelet image GC thresholds to 70/60 % in $_tn_gfile"
+}
+
 # ----------------------------------------------------------------- config.yaml
 
 # tn_inst_yaml_has_key FILE KEY: is there a top-level KEY (or KEY+) in FILE
@@ -619,17 +737,18 @@ tn_inst_config_ensure() {
 
 # ----------------------------------------------------------------- the entry point
 
-# tn_inst_prepare ROLE: the release policy, then cgroup v1. Call it after INSTALL_K3S_VERSION /
-# INSTALL_K3S_CHANNEL (and INSTALL_K3S_EXEC, if the device sets fail-cgroupv1 there) are set and
-# before the k3s installer. A SERVER script calls it BEFORE tn_k3s_ca_setup: the kubelet flag must be in
-# place before the CA step restarts k3s, or a k3s that a cgroup v1 host made exit would not be up for
-# rotate-ca (it restarts itself every few seconds and reads the flag then). The CA step must in turn
-# run before the installer. An agent has no CA step.
+# tn_inst_prepare ROLE: the release policy, then cgroup v1, then the image GC thresholds. Call it after
+# INSTALL_K3S_VERSION / INSTALL_K3S_CHANNEL (and INSTALL_K3S_EXEC, if the device sets fail-cgroupv1
+# there) are set and before the k3s installer. A SERVER script calls it BEFORE tn_k3s_ca_setup: the
+# kubelet flag must be in place before the CA step restarts k3s, or a k3s that a cgroup v1 host made
+# exit would not be up for rotate-ca (it restarts itself every few seconds and reads the flag then).
+# The CA step must in turn run before the installer. An agent has no CA step.
 tn_inst_prepare() {
   TN_INST_ROLE=${1:-server}
-  tn_inst_info "Checking the k3s release and the cgroup version ($TN_INST_ROLE)"
+  tn_inst_info "Checking the k3s release, the cgroup version and the image GC thresholds ($TN_INST_ROLE)"
   tn_inst_plan
   tn_inst_cgroup
+  tn_inst_imagegc
 }
 
 # tn_inst_finish: call it right after the k3s installer succeeded. Writes the kubelet flag that
