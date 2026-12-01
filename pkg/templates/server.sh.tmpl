@@ -19,6 +19,8 @@
 #   TN_K3S_FORCE=true (default: false; allows an upgrade over more than one minor version)
 #   TN_K3S_CGROUPV1=true|false (default: detected; on cgroup v1 with k3s >= v1.31 the kubelet gets
 #                          fail-cgroupv1=false, see /etc/rancher/k3s/config.yaml.d/99-teknoir-cgroupv1.yaml)
+#   TN_K3S_IMAGE_GC=off (default: set; the kubelet removes unused images from 70 % disk use down to 60 %,
+#                          see /etc/rancher/k3s/config.yaml.d/99-teknoir-image-gc.yaml)
 
 
 TMP=$(mktemp -dt)

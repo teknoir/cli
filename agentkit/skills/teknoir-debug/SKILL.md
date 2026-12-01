@@ -163,13 +163,13 @@ tnctl api GET "<teamspace>/prometheus/query?query=$(jq -rn --arg q "$q" '$q|@uri
 | `not-ready` | warning | it runs, but not every container is ready | the logs and the readiness probe's events (`Unhealthy`) |
 | `high-memory` | warning | a container has been above 90 % of its memory limit for 15 minutes | raise the limit or cut the load (the config skill) |
 | `high-cpu` | warning | above 90 % of its CPU limit for 15 minutes | it is throttled at its limit |
-| `disk` | warning (critical when the alert says so) | a node is low on disk | free space on the robot: a person's job |
+| `disk` | warning (critical when the alert says so) | a node is low on disk | free space on the robot: a person's job; the kubelet removes unused images from 70 % on devices bootstrapped by a current tnctl |
 | `node-not-ready` | critical | a computer's k3s agent does not report Ready | power, network, or the k3s service: a person's job |
 | `node-pressure` | warning | a node is above 90 % of its CPU or memory | check the workloads; apps may be evicted |
 | `device-lost` | critical | a device that backs no robot has not reported for minutes | power and network |
 | `other` | the rule's severity, else warning | any other firing alert (`gpu`, `cpu_temp`, ...) | the alert name in `hint` and `rules[]` |
 
-Problems lag: the alert rules wait 5 minutes for pods and nodes, 15 for resources, 1 for disk. A
+Problems lag: the alert rules wait 5 minutes for pods and nodes, 15 for resources, 10 for disk. A
 failure that just happened is not in `/problems` yet - check `pod_running == 0` directly
 ([references/promql.md](references/promql.md)).
 

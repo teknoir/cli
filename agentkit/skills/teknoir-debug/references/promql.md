@@ -105,5 +105,5 @@ installation.
 | pod readiness | containers ready not equal for 5 min | `DevicePodNotReady` |
 | pod CPU or memory | above 90 % of the limit for 15 min | `DevicePodHighCPUUsage`, `DevicePodHighMemoryUsage` |
 | node CPU or memory | above 90 % of allocatable for 15 min | `NodeHighCPUUsage`, `NodeHighMemoryUsage` |
-| disk | above 75 % used and under 20 GB free, or above 90 % used, for 1 min | `LowDiskSpace` |
+| disk | above 85 % used and under 20 GB free, above 90 % used, or under 3 GB free, for 10 min | `LowDiskSpace` |
 | node readiness | `node_ready == 0` for 5 min | `NodeNotReady` |

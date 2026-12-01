@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Offline tests of scripts/tn-k3s-install.sh: the k3s release policy of a re-run, and the kubelet
@@ -122,6 +123,10 @@ func result(t *testing.T, out string) string {
 
 func (i *inst) dropin() string {
 	return filepath.Join(i.k3sCfg, "config.yaml.d", "99-teknoir-cgroupv1.yaml")
+}
+
+func (i *inst) imagegc() string {
+	return filepath.Join(i.k3sCfg, "config.yaml.d", "99-teknoir-image-gc.yaml")
 }
 
 // ---------------------------------------------------------------- the library itself
@@ -417,13 +422,10 @@ func TestCgroupV1IsIdempotentAndKeepsTheUsersKubeletArgs(t *testing.T) {
 		t.Errorf("the user's drop-in was changed:\n%s", b)
 	}
 	m, _ := filepath.Glob(filepath.Join(i.k3sCfg, "config.yaml.d", "*"))
-	if len(m) != 2 {
+	if len(m) != 3 || filepath.Base(m[0]) != "10-user.yaml" || filepath.Base(m[1]) != "99-teknoir-cgroupv1.yaml" || filepath.Base(m[2]) != "99-teknoir-image-gc.yaml" {
 		t.Errorf("files: %v", m)
 	}
-	// ours is the last one in lexical order, so `+` appends to whatever came before
-	if filepath.Base(m[len(m)-1]) != "99-teknoir-cgroupv1.yaml" {
-		t.Errorf("order: %v", m)
-	}
+	// ours sort after the user's file, so `+` appends to whatever came before
 }
 
 func TestCgroupV1DropinGoesWhenNotNeeded(t *testing.T) {
@@ -693,6 +695,184 @@ func TestRealCgroupDetectionDoesNotFail(t *testing.T) {
 	i.installed("")
 	if out, err := i.run("tn_inst_prepare server", "INSTALL_K3S_VERSION=v1.36.5+k3s1"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// ---------------------------------------------------------------- image garbage collection
+
+const imagegcWant = `# Written by the Teknoir bootstrap script. The kubelet removes unused images from 70 % disk use down to
+# 60 % (its defaults, 85/80, are too late for a small SD card or eMMC). To use your own values, set both
+# image-gc-high-threshold and image-gc-low-threshold in your own k3s config: this file is then removed.
+kubelet-arg+:
+  - "image-gc-high-threshold=70"
+  - "image-gc-low-threshold=60"
+`
+
+// a fresh device, the server and the agent script: exactly the file, and it says so
+func TestImageGCWritesTheThresholds(t *testing.T) {
+	for _, role := range []string{"server", "agent"} {
+		t.Run(role, func(t *testing.T) {
+			i := newInst(t)
+			i.installed("")
+			env := []string{"TN_CGROUP_FSTYPE=cgroup2fs", "INSTALL_K3S_VERSION=v1.36.5+k3s1", "TN_K3S_PIN_SOURCE=env",
+				"K3S_URL=https://srv:6443", "TN_TEST_SERVER_VERSION=v1.36.5+k3s1"}
+			out, err := i.run("tn_inst_prepare "+role, env...)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if got := string(mustRead(t, i.imagegc())); got != imagegcWant {
+				t.Errorf("file:\n%s\nwant:\n%s", got, imagegcWant)
+			}
+			if !strings.Contains(out, "Set the kubelet image GC thresholds to 70/60 % in "+i.imagegc()) {
+				t.Errorf("no message:\n%s", out)
+			}
+		})
+	}
+}
+
+// a re-run does not touch the file, and the kubelet-arg of the device owner stays as it is
+func TestImageGCIsIdempotentAndKeepsTheUsersKubeletArgs(t *testing.T) {
+	i := newInst(t)
+	i.installed("")
+	userCfg := "kubelet-arg:\n  - max-pods=77\nnode-name: mine\n"
+	write(t, filepath.Join(i.k3sCfg, "config.yaml"), userCfg)
+	env := []string{"TN_CGROUP_FSTYPE=cgroup2fs", "INSTALL_K3S_VERSION=v1.36.5+k3s1"}
+	if out, err := i.run("tn_inst_prepare server", env...); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	st1, _ := os.Stat(i.imagegc())
+	time.Sleep(1100 * time.Millisecond)
+	out, err := i.run("tn_inst_prepare server", env...)
+	st2, _ := os.Stat(i.imagegc())
+	if err != nil || !strings.Contains(out, "already in place") || !os.SameFile(st1, st2) || !st1.ModTime().Equal(st2.ModTime()) {
+		t.Errorf("not idempotent: %v\n%s", err, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(i.k3sCfg, "config.yaml")); string(b) != userCfg {
+		t.Errorf("config.yaml of the user was changed:\n%s", b)
+	}
+}
+
+// A threshold that the device sets itself, anywhere and in any spelling, wins: our file is not written,
+// and one of ours that is there is removed again.
+func TestImageGCRespectsTheDevicesOwnSetting(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file, content string // under the config dir, or under the data dir with data
+		data          bool
+		exec          string
+	}{
+		"config.yaml, high":                  {file: "config.yaml", content: "kubelet-arg:\n  - image-gc-high-threshold=80\n"},
+		"config.yaml.d, low":                 {file: "config.yaml.d/10-user.yaml", content: "kubelet-arg+:\n  - image-gc-low-threshold=75\n"},
+		"config.yaml.d yml, quoted and flow": {file: "config.yaml.d/10-user.yml", content: "kubelet-arg+: [\"image-gc-high-threshold=80\"]\n"},
+		"space separated":                    {file: "config.yaml", content: "kubelet-arg:\n  - image-gc-low-threshold 75\n"},
+		"a kubelet configuration key":        {file: "agent/etc/kubelet.conf.d/50-user.conf", content: "imageGCLowThresholdPercent: 75\n", data: true},
+		"the kubelet configuration high":     {file: "agent/etc/kubelet.conf.d/50-user.conf", content: "imageGCHighThresholdPercent: 80\n", data: true},
+		"another kubelet config file":        {file: "config.yaml", content: "kubelet-arg:\n  - config=/etc/kubelet.yaml\n"},
+		"another kubelet config dir":         {file: "config.yaml", content: "kubelet-arg: [config-dir=/etc/kubelet.conf.d]\n"},
+		"INSTALL_K3S_EXEC":                   {exec: "server --kubelet-arg=image-gc-low-threshold=75"},
+		"INSTALL_K3S_EXEC with config=":      {exec: "server --kubelet-arg=config=/etc/kubelet.yaml"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			i := newInst(t)
+			i.installed("")
+			base := i.k3sCfg
+			if tc.data {
+				base = filepath.Join(i.dir, "data")
+			}
+			if tc.file != "" {
+				write(t, filepath.Join(base, tc.file), tc.content)
+			}
+			write(t, i.imagegc(), imagegcWant)
+			env := []string{"TN_CGROUP_FSTYPE=cgroup2fs", "INSTALL_K3S_VERSION=v1.36.5+k3s1"}
+			if tc.exec != "" {
+				env = append(env, "INSTALL_K3S_EXEC="+tc.exec)
+			}
+			out, err := i.run("tn_inst_prepare server", env...)
+			if err != nil || !strings.Contains(out, "set by the device itself") {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if _, err := os.Stat(i.imagegc()); err == nil {
+				t.Error("our file overrides the device's own setting")
+			}
+		})
+	}
+}
+
+// A comment does not count, k3s's own default file does not count, and neither does an unrelated line:
+// our file is written, and one that is there stays.
+func TestImageGCDeviceSettingThatDoesNotCount(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file, content string
+		data          bool
+	}{
+		"commented in config.yaml":   {file: "config.yaml", content: "kubelet-arg:\n  # - image-gc-high-threshold=80\n  - v=2\n"},
+		"commented in config.yaml.d": {file: "config.yaml.d/10-user.yaml", content: "#kubelet-arg+: [image-gc-high-threshold=80]\n"},
+		"a trailing comment":         {file: "config.yaml", content: "kubelet-arg:\n  - v=2 # image-gc-low-threshold=75\n"},
+		"the k3s defaults file":      {file: "agent/etc/kubelet.conf.d/00-k3s-defaults.conf", content: "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nserializeImagePulls: false\n", data: true},
+		"a longer name":              {file: "config.yaml", content: "kubelet-arg:\n  - image-gc-high-thresholdx=80\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, withFile := range []bool{false, true} {
+				i := newInst(t)
+				i.installed("")
+				base := i.k3sCfg
+				if tc.data {
+					base = filepath.Join(i.dir, "data")
+				}
+				write(t, filepath.Join(base, tc.file), tc.content)
+				if withFile {
+					write(t, i.imagegc(), imagegcWant)
+				}
+				out, err := i.run("tn_inst_prepare server", "TN_CGROUP_FSTYPE=cgroup2fs", "INSTALL_K3S_VERSION=v1.36.5+k3s1")
+				if err != nil || strings.Contains(out, "set by the device itself") || strings.Contains(out, "Removed") {
+					t.Fatalf("withFile=%v: %v\n%s", withFile, err, out)
+				}
+				if got := string(mustRead(t, i.imagegc())); got != imagegcWant {
+					t.Errorf("withFile=%v: no file\n%s", withFile, got)
+				}
+			}
+		})
+	}
+}
+
+// TN_K3S_IMAGE_GC=off leaves the kubelet alone: our file is removed.
+func TestImageGCOffRemovesTheFile(t *testing.T) {
+	i := newInst(t)
+	i.installed("")
+	write(t, i.imagegc(), imagegcWant)
+	out, err := i.run("tn_inst_prepare server", "TN_CGROUP_FSTYPE=cgroup2fs", "INSTALL_K3S_VERSION=v1.36.5+k3s1", "TN_K3S_IMAGE_GC=off")
+	if err != nil || !strings.Contains(out, "Removed") || !strings.Contains(out, "TN_K3S_IMAGE_GC=off") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := os.Stat(i.imagegc()); err == nil {
+		t.Error("the file is still there")
+	}
+}
+
+// A file that cannot be written is a warning, never an error, and leaves nothing behind.
+func TestImageGCWriteFailureIsOnlyAWarning(t *testing.T) {
+	i := newInst(t)
+	i.installed("")
+	if err := os.MkdirAll(i.k3sCfg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// config.yaml.d is a file, so the drop-in cannot be written
+	if err := os.WriteFile(filepath.Join(i.k3sCfg, "config.yaml.d"), []byte("not a directory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := i.run("tn_inst_prepare server", "TN_K3S_CGROUPV1=false", "INSTALL_K3S_VERSION=v1.36.5+k3s1")
+	if err != nil {
+		t.Fatalf("the bootstrap would have stopped: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "[WARN]") || !strings.Contains(out, "cannot write "+i.imagegc()) || !strings.Contains(out, "85/80") {
+		t.Errorf("no warning:\n%s", out)
+	}
+	ents, _ := os.ReadDir(i.k3sCfg)
+	if len(ents) != 1 || ents[0].Name() != "config.yaml.d" {
+		var names []string
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+		t.Errorf("something was left behind: %v", names)
 	}
 }
 
