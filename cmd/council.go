@@ -122,6 +122,8 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 		Coder:    runner,
 		Whoami:   whoami,
 		Skills:   council.KitFS(kitDir),
+		WorkRoot: workDir,
+		KeyFile:  keyFile,
 		MaxTurns: maxTurns,
 		Logf:     logf,
 	})
@@ -140,9 +142,14 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 }
 
 // councilCaps is what this computer announces on every K1: the tools its MCP server offers, the
-// guides its own book carries and the kit it installed.
+// act tools it runs itself, the guides its own book carries and the kit it installed.
 func councilCaps(ts *tools.Set, d *council.Daemon) hub.Caps {
-	return hub.Caps{Proto: 2, Kit: agentkit.Version, Tools: ts.Names(tools.LevelCreator), Skills: d.SkillNames()}
+	return hub.Caps{
+		Proto:  2,
+		Kit:    agentkit.Version,
+		Tools:  append(ts.Names(tools.LevelCreator), council.ActToolNames()...),
+		Skills: d.SkillNames(),
+	}
 }
 
 func init() { rootCmd.AddCommand(newCouncilCmd(defaultEnv)) }

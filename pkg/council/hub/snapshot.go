@@ -21,6 +21,12 @@ type Snapshot struct {
 	Thorough bool `json:"thorough"`
 	// Unattended is a routine's turn: always false in Stage 1.
 	Unattended bool `json:"unattended"`
+	// HostAccess reports that the hub allows root on this bot's own computer for this turn (the bot
+	// acts as its creator, and the creator is a teamspace admin). An older hub sends neither it nor
+	// MayChange, and false is what the daemon assumes.
+	HostAccess bool `json:"hostAccess"`
+	// MayChange is a routine that may make changes: it runs at the bot's level rather than read.
+	MayChange bool `json:"mayChange"`
 	// Budget lowers the turn's token cap; nil on a member turn.
 	Budget *RosterBudget `json:"budget"`
 	// Lead leads the turn; nil on a member turn.

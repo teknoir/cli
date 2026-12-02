@@ -1,0 +1,514 @@
+package council
+
+// The act tools: the council's own hands at level creator. No MCP server provides them — run_tnctl
+// runs the daemon's own binary, and run_host asks this bot's computer's host agent for one command
+// as root — and the hub gates both (the risky ones wait for the person's OK there).
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/anthropics/anthropic-sdk-go"
+
+	"github.com/teknoir/cli/pkg/council/coder"
+	"github.com/teknoir/cli/pkg/council/tools"
+	"github.com/teknoir/cli/pkg/hostagent"
+)
+
+// The act tools, by name.
+const (
+	toolRunTnctl = "run_tnctl"
+	toolRunHost  = "run_host"
+)
+
+// ActToolNames are the daemon-local act tools the computer advertises beside its MCP tools: the
+// platform checks a council's roles against this list before it queues a turn.
+func ActToolNames() []string { return []string{toolRunTnctl, toolRunHost} }
+
+// isActTool reports whether name is one of the act tools.
+func isActTool(name string) bool { return name == toolRunTnctl || name == toolRunHost }
+
+// The limits of an act call.
+const (
+	maxActArgs     = 64
+	maxActArgBytes = 4096
+	maxActWhy      = 500
+	// maxActCommand and maxActCwd are the host agent's own limits.
+	maxActCommand = hostagent.MaxCommandBytes
+	maxActCwd     = hostagent.MaxCwdBytes
+	minActTimeout = hostagent.MinTimeoutSec
+	maxActTimeout = hostagent.MaxTimeoutSec
+
+	// actRunTime is the most a run_tnctl command may run beyond its approval wait.
+	actRunTime = 3 * time.Minute
+	// actApprovalCap is the longest approval wait run_tnctl passes to tnctl, and actApprovalMargin
+	// the time it leaves before the turn's deadline for the answer.
+	actApprovalCap    = 10 * time.Minute
+	actApprovalMargin = 60 * time.Second
+	// actOutputLimit bounds what the daemon keeps of one command's combined output.
+	actOutputLimit = 1 << 20
+
+	// actEvidenceHead is how many bytes of what an act call ran its evidence records.
+	actEvidenceHead = 200
+)
+
+// refusedActCommands are the tnctl commands a council never runs through run_tnctl: they manage the
+// bot itself — its council, routines, MCP server, agents, login or chat — which is the person's.
+var refusedActCommands = []string{"council", "routine", "mcp", "agent", "login", "chat", "completion"}
+
+// runTnctlTool is the run_tnctl tool, whose input is the tnctl arguments after "tnctl".
+func runTnctlTool() anthropic.ToolUnionParam {
+	return anthropic.ToolUnionParam{OfTool: &anthropic.ToolParam{
+		Name:        toolRunTnctl,
+		Description: anthropic.String("Run a tnctl command as this bot, for a change the person asked for. Risky commands wait for the person's OK and say so."),
+		InputSchema: anthropic.ToolInputSchemaParam{
+			Properties: map[string]any{
+				"args": map[string]any{
+					"type":     "array",
+					"items":    map[string]any{"type": "string", "minLength": 1, "maxLength": maxActArgBytes},
+					"minItems": 1,
+					"maxItems": maxActArgs,
+				},
+				"why": map[string]any{"type": "string", "minLength": 1, "maxLength": maxActWhy},
+			},
+			Required: []string{"args", "why"},
+			ExtraFields: map[string]any{
+				"additionalProperties": false,
+			},
+		},
+		Strict: anthropic.Bool(true),
+	}}
+}
+
+// runHostTool is the run_host tool: one shell command as root on this bot's own computer.
+func runHostTool() anthropic.ToolUnionParam {
+	return anthropic.ToolUnionParam{OfTool: &anthropic.ToolParam{
+		Name:        toolRunHost,
+		Description: anthropic.String("Run one shell command as root on this bot's own computer, through its host agent. Risky commands wait for the person's OK and say so."),
+		InputSchema: anthropic.ToolInputSchemaParam{
+			Properties: map[string]any{
+				"command":    map[string]any{"type": "string", "minLength": 1, "maxLength": maxActCommand},
+				"cwd":        map[string]any{"type": "string", "maxLength": maxActCwd},
+				"timeoutSec": map[string]any{"type": "integer", "minimum": minActTimeout, "maximum": maxActTimeout},
+				"why":        map[string]any{"type": "string", "minLength": 1, "maxLength": maxActWhy},
+			},
+			Required: []string{"command", "why"},
+			ExtraFields: map[string]any{
+				"additionalProperties": false,
+			},
+		},
+		Strict: anthropic.Bool(true),
+	}}
+}
+
+// offersAct reports whether a role may call one of the act tools this turn: it runs at creator, its
+// own tools name the tool, and run_host also needs the hub's host access.
+func (t *turn) offersAct(r *runRole, name string) bool {
+	if r == nil || !isActTool(name) || r.runLevel != tools.LevelCreator || !slices.Contains(r.Tools, name) {
+		return false
+	}
+	if name == toolRunHost {
+		return t.council != nil && t.council.snap != nil && t.council.snap.HostAccess
+	}
+	return true
+}
+
+// actToolParams are the act tools a role was offered, in ActToolNames' order.
+func (t *turn) actToolParams(r *runRole) []anthropic.ToolUnionParam {
+	var out []anthropic.ToolUnionParam
+	for _, name := range ActToolNames() {
+		if !t.offersAct(r, name) {
+			continue
+		}
+		switch name {
+		case toolRunTnctl:
+			out = append(out, runTnctlTool())
+		case toolRunHost:
+			out = append(out, runHostTool())
+		}
+	}
+	return out
+}
+
+// localToolsFor is a role's own tools in the request order: the act tools it was offered first,
+// then read_skill and read_result.
+func (t *turn) localToolsFor(r *runRole) []anthropic.ToolUnionParam {
+	return append(t.actToolParams(r), localReadTools(r)...)
+}
+
+// actInput is one run_tnctl input.
+type actInput struct {
+	Args []string `json:"args"`
+	Why  string   `json:"why"`
+}
+
+// parseRunTnctl validates a run_tnctl input: 1 to 64 arguments of 1 to 4096 bytes without a NUL, and
+// a why of 1 to 500 bytes. The error is a short sentence for the model.
+func parseRunTnctl(input json.RawMessage) (actInput, error) {
+	var in actInput
+	d := json.NewDecoder(bytes.NewReader(input))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&in); err != nil {
+		return in, errors.New(`give {"args": ["robot", "r1"], "why": "why the person asked"}`)
+	}
+	switch {
+	case len(in.Args) < 1 || len(in.Args) > maxActArgs:
+		return in, fmt.Errorf("args has %d items, and it takes 1 to %d", len(in.Args), maxActArgs)
+	}
+	for _, a := range in.Args {
+		switch {
+		case a == "":
+			return in, errors.New("an arg is empty")
+		case len(a) > maxActArgBytes:
+			return in, fmt.Errorf("an arg is %d bytes, and one may be %d", len(a), maxActArgBytes)
+		case strings.IndexByte(a, 0) >= 0:
+			return in, errors.New("an arg has a NUL byte")
+		}
+	}
+	if err := checkWhy(in.Why); err != nil {
+		return in, err
+	}
+	return in, nil
+}
+
+// hostInput is one run_host input.
+type hostInput struct {
+	Command    string `json:"command"`
+	Cwd        string `json:"cwd"`
+	TimeoutSec int    `json:"timeoutSec"`
+	Why        string `json:"why"`
+}
+
+// parseRunHost validates a run_host input: a command of 1 to 16384 bytes, an absolute cwd of at most
+// 4096 bytes, a timeout of 1 to 600 s, and a why of 1 to 500 bytes.
+func parseRunHost(input json.RawMessage) (hostInput, error) {
+	var in hostInput
+	d := json.NewDecoder(bytes.NewReader(input))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&in); err != nil {
+		return in, errors.New(`give {"command": "uptime", "why": "why the person asked"}`)
+	}
+	switch {
+	case in.Command == "":
+		return in, errors.New("command is empty")
+	case len(in.Command) > maxActCommand:
+		return in, fmt.Errorf("command is %d bytes, and it may be %d", len(in.Command), maxActCommand)
+	case strings.IndexByte(in.Command, 0) >= 0:
+		return in, errors.New("command has a NUL byte")
+	case len(in.Cwd) > maxActCwd:
+		return in, fmt.Errorf("cwd is %d bytes, and it may be %d", len(in.Cwd), maxActCwd)
+	case in.Cwd != "" && !filepath.IsAbs(in.Cwd):
+		return in, errors.New("cwd must be an absolute path")
+	case in.Cwd != "" && strings.IndexByte(in.Cwd, 0) >= 0:
+		return in, errors.New("cwd has a NUL byte")
+	case in.TimeoutSec != 0 && (in.TimeoutSec < minActTimeout || in.TimeoutSec > maxActTimeout):
+		return in, fmt.Errorf("timeoutSec is %d, and it is %d to %d", in.TimeoutSec, minActTimeout, maxActTimeout)
+	}
+	if err := checkWhy(in.Why); err != nil {
+		return in, err
+	}
+	return in, nil
+}
+
+// checkWhy is the rule of an act call's why.
+func checkWhy(why string) error {
+	switch {
+	case strings.TrimSpace(why) == "":
+		return errors.New("why is empty: say why the person asked for this")
+	case len(why) > maxActWhy:
+		return fmt.Errorf("why is %d bytes, and it may be %d", len(why), maxActWhy)
+	}
+	return nil
+}
+
+// actError is an act call that did not run, as the model sees it.
+func actError(msg string) tools.Result {
+	return tools.Result{Text: msg, Digest: msg, IsError: true}
+}
+
+// actApprovalWait is how long a tnctl inside an act call may wait for a person's OK: the turn's
+// remaining time less a minute, at most ten minutes, and nothing in an unattended turn, where
+// nobody can answer.
+func (t *turn) actApprovalWait() time.Duration {
+	if t.council != nil && t.council.unattended() {
+		return 0
+	}
+	left := t.D.Sub(t.d.cfg.Now()) - actApprovalMargin
+	if left > actApprovalCap {
+		left = actApprovalCap
+	}
+	if left < 0 {
+		left = 0
+	}
+	return left
+}
+
+// actWorkDir is the turn's work directory: the thread's directory under the Coder's work root, made
+// when it is missing. A link where the directory should be is refused, as the Coder refuses it.
+func (t *turn) actWorkDir() (string, error) {
+	const prefix = "thr_"
+	thread := t.work.ThreadID
+	if len(thread) < len(prefix)+8 {
+		return "", errors.New("the turn has no thread to work in")
+	}
+	dir := filepath.Join(t.d.cfg.WorkRoot, "chat-"+thread[len(prefix):len(prefix)+8])
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("the work directory cannot be made: %v", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", errors.New("the work directory is not a directory")
+	}
+	return dir, nil
+}
+
+// timeoutExit is the exit code of an act command the daemon stopped: 124, the code timeout(1) uses.
+const timeoutExit = 124
+
+// actExec runs the daemon's own binary for run_tnctl. A test replaces it: no test may run a real
+// tnctl, which would talk to a real platform.
+var actExec = execSelf
+
+// execSelf runs exe with args — no shell — in dir, with env, in its own process group. A timeout or
+// the end of ctx stops the whole group: SIGTERM, then SIGKILL after grace. The combined output
+// keeps its first actOutputLimit bytes; a longer one says so at its end.
+func execSelf(ctx context.Context, exe string, args, env []string, dir string, timeout time.Duration) (exit int, output string, timedOut bool, err error) {
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	// A grandchild that holds the pipes past the exit must not hold Wait.
+	cmd.WaitDelay = 2 * time.Second
+	setActProcessGroup(cmd)
+	buf := &headBuffer{max: actOutputLimit}
+	cmd.Stdout, cmd.Stderr = buf, buf
+	if err := cmd.Start(); err != nil {
+		return 0, "", false, err
+	}
+	pgid := cmd.Process.Pid
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var waitErr error
+	select {
+	case waitErr = <-waited:
+	case <-timer.C:
+		timedOut = true
+		stopActGroup(pgid, waited)
+	case <-ctx.Done():
+		stopActGroup(pgid, waited)
+		return 0, "", false, ctx.Err()
+	}
+	out, dropped := buf.String(), buf.dropped
+	if dropped > 0 {
+		out += fmt.Sprintf("\n(the output was cut: %d more bytes)", dropped)
+	}
+	if timedOut {
+		return timeoutExit, out, true, nil
+	}
+	if waitErr == nil {
+		return 0, out, false, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(waitErr, &ee) {
+		code := ee.ExitCode()
+		if code < 0 {
+			code = 128 // killed by a signal the shell did not report as a code
+		}
+		return code, out, false, nil
+	}
+	return 0, out, false, waitErr
+}
+
+// stopActGroup stops a command's process group: SIGTERM, then SIGKILL after the grace, and waits
+// for the command to be reaped.
+func stopActGroup(pgid int, waited <-chan error) {
+	_ = signalActGroup(pgid, actGraceSignal)
+	select {
+	case <-waited:
+	case <-time.After(actGrace):
+		_ = signalActGroup(pgid, actKillSignal)
+		<-waited
+	}
+}
+
+// headBuffer keeps the first max bytes written to it, and counts the rest.
+type headBuffer struct {
+	buf     []byte
+	max     int
+	dropped int
+}
+
+func (b *headBuffer) Write(p []byte) (int, error) {
+	if room := b.max - len(b.buf); room > 0 {
+		if len(p) <= room {
+			b.buf = append(b.buf, p...)
+		} else {
+			b.buf = append(b.buf, p[:room]...)
+			b.dropped += len(p) - room
+		}
+	} else {
+		b.dropped += len(p)
+	}
+	return len(p), nil
+}
+
+func (b *headBuffer) String() string { return string(b.buf) }
+
+// runTnctl is the run_tnctl tool: one tnctl command as this bot, in the turn's work directory.
+func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
+	in, err := parseRunTnctl(input)
+	if err != nil {
+		return actError(err.Error())
+	}
+	if slices.Contains(refusedActCommands, in.Args[0]) {
+		return actError(`run_tnctl does not run "tnctl ` + in.Args[0] + `": that manages this bot, and it is the person's step`)
+	}
+	dir, err := t.actWorkDir()
+	if err != nil {
+		return actError(err.Error())
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return actError("the council cannot find its own tnctl")
+	}
+	wait := t.actApprovalWait()
+	env := append(coder.PassthroughEnv(os.Environ()),
+		"TEKNOIRBOT_TURN="+t.work.ID,
+		"TEKNOIRBOT_CLAIM="+t.work.ClaimID,
+		"TEKNOIRBOT_MEMBER="+r.wire,
+		"TNCTL_APPROVAL_WAIT="+wait.String(),
+	)
+	exit, out, timedOut, err := actExec(t.ctx, exe, in.Args, env, dir, actRunTime+wait)
+	if err != nil {
+		return actError("tnctl did not run: " + err.Error())
+	}
+	res := tools.Output("tnctl", out)
+	lead := fmt.Sprintf("exit %d", exit)
+	if timedOut {
+		lead = fmt.Sprintf("exit %d (timed out)", exit)
+	}
+	switch exit {
+	case 10:
+		lead += "\nWaiting for the person's OK: the person decides in the bot's chat."
+	case 11:
+		lead += "\nThe person said no, or the approval expired."
+	}
+	res.Lead = lead
+	res.Exit = &exit
+	return res
+}
+
+// runHost is the run_host tool: one shell command as root on this bot's own computer, through its
+// host agent.
+func (t *turn) runHost(r *runRole, input json.RawMessage) tools.Result {
+	in, err := parseRunHost(input)
+	if err != nil {
+		return actError(err.Error())
+	}
+	res, err := t.d.hostClient().Run(t.ctx, hostagent.RunRequest{
+		Turn:       t.work.ID,
+		Claim:      t.work.ClaimID,
+		Member:     r.wire,
+		Command:    in.Command,
+		Cwd:        in.Cwd,
+		TimeoutSec: in.TimeoutSec,
+	})
+	if err != nil {
+		if errors.Is(err, hostagent.ErrUnreachable) {
+			return actError("This bot's computer has no host agent yet.")
+		}
+		return actError(err.Error())
+	}
+	switch res.State {
+	case hostagent.StateDone:
+		text := res.Output
+		if res.Truncated {
+			text += "\n(the host agent kept the last 64 KiB of the output)"
+		}
+		out := tools.Output("host", text)
+		exit := res.Exit
+		out.Lead = fmt.Sprintf("exit %d", exit)
+		out.Exit = &exit
+		return out
+	case hostagent.StateWaiting:
+		msg := "Waiting for the person's OK"
+		summary := ""
+		if res.Approval != nil {
+			if res.Approval.ID != "" {
+				msg += " (approval " + res.Approval.ID + ")"
+			}
+			summary = strings.TrimSpace(res.Approval.Summary)
+		}
+		if summary != "" {
+			msg += ": " + summary
+		}
+		msg += ". Call run_host again with the same command to keep waiting."
+		return tools.Result{Text: msg, Digest: msg}
+	case hostagent.StateRefused:
+		msg := strings.TrimSpace(res.Message)
+		if msg == "" {
+			msg = "the host agent refused this command (" + res.Code + ")"
+		}
+		return actError(msg)
+	}
+	msg := strings.TrimSpace(res.Message)
+	if msg == "" {
+		msg = "the host agent answered an unknown state (" + res.State + ")"
+	}
+	return actError(msg)
+}
+
+// hostClient is the daemon's host agent client: the configured one, with the bot's key from the
+// daemon's key file when it has none of its own.
+func (d *Daemon) hostClient() hostagent.Client {
+	c := d.cfg.Host
+	if c.Key == nil && d.cfg.KeyFile != "" {
+		keyFile := d.cfg.KeyFile
+		c.Key = func() (string, error) { return hostagent.KeyFromFile(keyFile) }
+	}
+	return c
+}
+
+// recordAct keeps one of the lead's act calls, for the Critic and for needCritique.
+func (t *turn) recordAct(e evidence) {
+	t.actMu.Lock()
+	t.acts = append(t.acts, e)
+	t.actMu.Unlock()
+}
+
+// actEvidence is a copy of the lead's act calls.
+func (t *turn) actEvidence() []evidence {
+	t.actMu.Lock()
+	defer t.actMu.Unlock()
+	return append([]evidence{}, t.acts...)
+}
+
+// actEvidenceCommand is the head of what an act call ran, for its evidence: the tnctl arguments or
+// the host command, cut to actEvidenceHead bytes.
+func actEvidenceCommand(name string, input json.RawMessage) string {
+	switch name {
+	case toolRunTnctl:
+		var in actInput
+		if json.Unmarshal(input, &in) != nil {
+			return ""
+		}
+		return cutUTF8(strings.Join(in.Args, " "), actEvidenceHead, "")
+	case toolRunHost:
+		var in hostInput
+		if json.Unmarshal(input, &in) != nil {
+			return ""
+		}
+		return cutUTF8(in.Command, actEvidenceHead, "")
+	}
+	return ""
+}

@@ -276,7 +276,7 @@ func TestResultStoreConcurrent(t *testing.T) {
 func TestReadResultErrors(t *testing.T) {
 	turn := &turn{results: newResultStore()}
 	full := "héllo wörld"
-	ref, ok := turn.results.put("list_devices", full)
+	ref, ok := turn.results.put("list_devices", "", full)
 	if !ok {
 		t.Fatal("put refused")
 	}
@@ -309,7 +309,7 @@ func TestReadResultErrors(t *testing.T) {
 func TestReadResultPage(t *testing.T) {
 	turn := &turn{results: newResultStore()}
 	full := strings.Repeat("é", 10000)
-	ref, _ := turn.results.put("list_devices", full)
+	ref, _ := turn.results.put("list_devices", "", full)
 	res := turn.readResult(json.RawMessage(fmt.Sprintf(`{"ref":%q,"offset":0}`, ref)))
 	_, body := pageBody(t, res.Text)
 	if len(body) > maxPage {

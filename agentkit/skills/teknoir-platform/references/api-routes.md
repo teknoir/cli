@@ -1,11 +1,16 @@
 # The fleet API behind `tnctl api`
 
 Every route below is one entry of the platform's TeknoirBot route table, grouped as the source groups
-them. A route a bot may call is `read` (access Read only or Act as me), `creator` (Act as me only) or
-`never` (no bot, whatever its access). A person's rights are their own groups in the teamspace.
+them. A route a bot may call is `read` (access Read only or Act as me), `creator` (Act as me only),
+`confirm` (Act as me, and a person's OK first — the write answers 428, tnctl exits 10, and
+`tnctl approval wait <id>` waits; exit 11 means it was refused or expired) or `never` (no bot,
+whatever its access). A person's rights are their own groups in the teamspace.
 
-Read this file when a `tnctl api` call fails with exit 6, or when you need to know whether a TeknoirBot
-may call a route at all.
+A write whose body sets a resource `off: true` is `confirm` on both the `PATCH` and the `PUT` of
+`config/<target>/overrides/resource`, judged on the validated body.
+
+Read this file when a `tnctl api` call fails with exit 6 or waits for an approval, or when you need
+to know whether a TeknoirBot may call a route at all.
 
 ## Before the table
 
@@ -60,7 +65,7 @@ may call a route at all.
 | GET | `<teamspace>/robots/<robot>` | One robot: phase, nodes, layers, and its secret-free bootstrap plan. | `read` |
 | POST | `<teamspace>/robots` | Create a robot and the device that backs it (201). | `creator` |
 | PATCH | `<teamspace>/robots/<robot>` | Change `labels`, `nodes`, `serverAddress` or `applications`. | `creator` |
-| DELETE | `<teamspace>/robots/<robot>` | Remove a robot; `?deleteDevice=true` removes its own device too. Teamspace admin only. | `never` |
+| DELETE | `<teamspace>/robots/<robot>` | Remove a robot; `?deleteDevice=true` removes its own device too. Teamspace admin only. | `confirm` |
 
 ## Robot types and fleets
 
@@ -69,12 +74,12 @@ may call a route at all.
 | GET | `<teamspace>/types` | Every robot type: roles, baseline applications, robot counts. | `read` |
 | GET | `<teamspace>/types/<type>` | One robot type, with the robots that use it. | `read` |
 | POST | `<teamspace>/types` | Create a robot type. Applies to the whole teamspace, so a unit-limited caller is refused. | `creator` |
-| PUT | `<teamspace>/types/<type>` | Replace a robot type; the name in the body must equal the one in the path. | `creator` |
-| DELETE | `<teamspace>/types/<type>` | Remove a robot type that no robot uses. | `never` |
+| PUT | `<teamspace>/types/<type>` | Replace a robot type; the name in the body must equal the one in the path. | `confirm` |
+| DELETE | `<teamspace>/types/<type>` | Remove a robot type that no robot uses. | `confirm` |
 | GET | `<teamspace>/fleets` | Every fleet: selector, priority, applications, and what it matches. | `read` |
 | POST | `<teamspace>/fleets` | Create a fleet. Applies to the whole teamspace, so a unit-limited caller is refused. | `creator` |
-| PUT | `<teamspace>/fleets/<fleet>` | Replace a fleet; the name in the body must equal the one in the path. | `creator` |
-| DELETE | `<teamspace>/fleets/<fleet>` | Remove a fleet. | `never` |
+| PUT | `<teamspace>/fleets/<fleet>` | Replace a fleet; the name in the body must equal the one in the path. | `confirm` |
+| DELETE | `<teamspace>/fleets/<fleet>` | Remove a fleet. | `confirm` |
 
 ## Devices
 
@@ -82,9 +87,9 @@ may call a route at all.
 |---|---|---|---|
 | GET | `<teamspace>/devices` | Every device in scope. `?label=<key>=<value>` filters (repeat it, at most 20; all must match), and `?unit=<unit id>` narrows it to one org unit. Never carries keys. | `read` |
 | GET | `<teamspace>/devices/<device>` | One device: state, tunnel, configuration hash, placement. | `read` |
-| DELETE | `<teamspace>/devices/<device>` | Remove a device that backs no robot. Teamspace admin only. | `never` |
-| POST | `<teamspace>/devices/<device>/disable` | Disable a device: withdraw its MQTT key, close sessions, turn Tunneling off. | `never` |
-| POST | `<teamspace>/devices/<device>/enable` | Enable it again. | `never` |
+| DELETE | `<teamspace>/devices/<device>` | Remove a device that backs no robot. Teamspace admin only. | `confirm` |
+| POST | `<teamspace>/devices/<device>/disable` | Disable a device: withdraw its MQTT key, close sessions, turn Tunneling off. | `confirm` |
+| POST | `<teamspace>/devices/<device>/enable` | Enable it again. | `confirm` |
 | PUT | `<teamspace>/devices/<device>/desktop` | Set the device's remote desktop. | `never` |
 | POST | `<teamspace>/devices/<device>/credentials` | The device's login: user, SSH key, password. | `never` |
 | POST | `<teamspace>/devices/credentials` | The logins of several devices, by name. | `never` |
@@ -116,18 +121,18 @@ document's field name on the wire is `metricId`.
 | GET | `<teamspace>/config/<target>` | The configuration of a robot or device, by layer. | `read` |
 | GET | `<teamspace>/config/<target>/resource` | One rendered resource: `?id=<Kind>/<namespace>/<name>`. | `read` |
 | GET | `<teamspace>/config/<target>/promote` | The override values as they were typed, secrets included, ready to promote into git. | `creator` |
-| PATCH | `<teamspace>/config/<target>/overrides/resource` | Change values of one resource. `?id=<Kind>/<namespace>/<name>` (required). | `creator` |
-| PUT | `<teamspace>/config/<target>/overrides/resource` | Write the override of one resource. `?id=<Kind>/<namespace>/<name>` (required). | `creator` |
+| PATCH | `<teamspace>/config/<target>/overrides/resource` | Change values of one resource. `?id=<Kind>/<namespace>/<name>` (required). A body that sets the resource `off: true` is held. | `creator` (`confirm` for `off: true`) |
+| PUT | `<teamspace>/config/<target>/overrides/resource` | Write the override of one resource. `?id=<Kind>/<namespace>/<name>` (required). A body that sets the resource `off: true` is held. | `creator` (`confirm` for `off: true`) |
 | DELETE | `<teamspace>/config/<target>/overrides/resource` | Remove the override of one resource. `?id=<Kind>/<namespace>/<name>` (required). | `creator` |
 | PUT | `<teamspace>/config/<target>/overrides/application` | Pin one application to another revision. | `creator` |
 | DELETE | `<teamspace>/config/<target>/overrides/application` | Remove that pin: `?repo_url=<repo>` (required) `&path=<path>`. | `creator` |
-| PATCH | `<teamspace>/config/<target>/overrides/application/off` | Turn every resource of one application off or on, in one write: `?repo_url=<repo>` (required) `&path=<path>`, body `{"off":true}` or `{"off":false}`. Off deletes what the items own. When data would be deleted, the platform answers 409 and asks for `confirm=<text>`, which only a person gives. Use `tnctl config off <robot> --app <path>` instead; for one resource, `tnctl config off <robot> <resource>`. | `creator` |
-| DELETE | `<teamspace>/config/<target>/overrides` | Reset every override at once. | `never` |
+| PATCH | `<teamspace>/config/<target>/overrides/application/off` | Turn every resource of one application off or on, in one write: `?repo_url=<repo>` (required) `&path=<path>`, body `{"off":true}` or `{"off":false}`. Off deletes what the items own. When data would be deleted, the platform answers 409 and asks for `confirm=<text>`; the bot passes it, and the platform holds the write for the person's OK. Use `tnctl config off <robot> --app <path>` instead; for one resource, `tnctl config off <robot> <resource>`. | `confirm` |
+| DELETE | `<teamspace>/config/<target>/overrides` | Reset every override at once. | `confirm` |
 | GET | `<teamspace>/local-kinds` | The kinds a local item may have. | `read` |
 | GET | `<teamspace>/local-kinds/schema` | The JSON schema the platform checks one kind with: `?apiVersion=<apiVersion>&kind=<Kind>`. | `read` |
 | GET | `<teamspace>/config/<target>/local` | One local item as YAML (`.manifest`), secret values replaced by `<hidden>`: `?id=<Kind>/<namespace>/<name>` (required). `tnctl config get <robot>` lists them all. | `read` |
 | PUT | `<teamspace>/config/<target>/local` | Add or replace a local item. A bot is held to a kind list and a pod-security baseline. | `creator` |
-| DELETE | `<teamspace>/config/<target>/local` | Remove a local item: `?id=<Kind>/<namespace>/<name>` (required). | `creator` |
+| DELETE | `<teamspace>/config/<target>/local` | Remove a local item: `?id=<Kind>/<namespace>/<name>` (required). | `confirm` |
 
 `GET …/promote` returns secrets as typed. Treat its answer as sensitive and never copy it elsewhere.
 

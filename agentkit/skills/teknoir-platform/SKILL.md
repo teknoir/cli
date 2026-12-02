@@ -125,6 +125,8 @@ command for `tnctl exec`, which an agent never runs.
 | 7 | `unhealthy` | Applied, but the workload fails: a Helm job failed, CrashLoopBackOff, ImagePullBackOff. | Go to `teknoir-debug`. |
 | 8 | `conflict` | HTTP 409: the item changed under you, or the name already exists. | Retry **only** when the message says someone else changed the item: re-read, re-apply. Never retry a create or an add: the name exists. The exception is `tnctl inspect` when the message says the Shell is starting (the platform's `not_ready`): ask again after 5 s, a few times at most (see `teknoir-debug`). Never retry inspect's `The container has not started yet.` |
 | 9 | `rate_limited` | HTTP 429, inspect `busy` included. | Wait `error.retryAfter` seconds from `-o json`, then retry once. |
+| 10 | — | A risky write waits for the person's OK: the bot acts as its creator, and the approval is shown in the bot's chat. | Tell the person what you asked for. In a council, `tnctl approval wait <id>` keeps waiting; never run the write again. |
+| 11 | — | The person said no, or the approval expired. | Stop; do not repeat the write. |
 
 ## Reading the platform
 
@@ -275,16 +277,32 @@ with these differences.
 |---|---|---|
 | `none` | Off | No platform route at all. Every read and write is refused. |
 | `read` | Read only | Reads: robots, devices, types, fleets, config, overview, problems, Prometheus, MQTT stream. Writes, `inspect` and `config promote` (it returns secrets as typed) are refused. |
-| `creator` | Act as me | The creator's rights inside the bot's unit, minus the always-refused routes. |
+| `creator` | Act as me | The creator's rights inside the bot's unit, with the risky steps waiting for the person's OK (below). |
 
 `.bot.access` is the level you act at; `.bot.configuredAccess` is what your creator set. When the
 second says `creator` and the first says `read`, the creator may only view in the teamspace: tell the
 person a teamspace admin can give them write access, and continue at `read`.
 
-Always refused, whatever the level: deleting robots, devices, types, fleets or bots; disabling or
-enabling either; device credentials; the settings, workspace, Observatory, MQTT dashboard and git
-pages; managing bots; turning Connect access on or off; resetting every override at once. `inspect`
-needs `creator` because it runs through the robot's Shell.
+**What a bot may do.** Branch on `.bot.access` and act on it:
+
+- **Off** — explain that you are off and how to change it; do nothing else.
+- **Read only** — read, answer, and for a change say it needs Act as me (below) and give the person
+  the exact command.
+- **Act as me** — make the change the person asks for, check it, and report it. Do not hand back a
+  command you can run yourself. Some steps wait for the person's OK first: deletes (a robot, a robot
+  type, a fleet, a device), disabling or enabling a device, turning an application or a resource
+  **off**, removing a local item, and replacing a robot type or a fleet (a change to many robots at
+  once). For those, tnctl exits **10** with an approval id and the platform asks the person in the
+  bot's chat; wait with `tnctl approval wait <id>` (never the write again), or tell the person what
+  you asked for and stop. Exit **11** means the person said no or the approval expired. `--yes` and
+  `--confirm <text>` may be passed: the platform itself then asks the person for its own confirmation.
+- **Never, whatever the level** — device credentials and logins; managing bots or changing your own
+  access; Connect access on or off; a device's desktop; turning a robot's Shell on; the teamspace's
+  and the bot's council config, routines and notices; the settings, workspace, Observatory, MQTT
+  dashboard and git pages; resetting every override of a robot at once. `inspect` needs `creator`
+  because it runs through the robot's Shell.
+
+Inside the council pod nothing is held: it is the bot's own sandbox.
 
 Also refused inside a bot, with exit 6: every command that opens a tunnel or holds a device login (`ssh`, `exec`,
 `logs`, `port-forward`, `socks-proxy`, `wg`, `wg-proxy`, `ansible`, `ansible-playbook`, `ansible-inventory`,
@@ -294,6 +312,12 @@ Also refused inside a bot, with exit 6: every command that opens a tunnel or hol
 before the refusal, such as one with an unknown flag or, for some of them, the wrong number of arguments, fails with
 that error instead (exit 2, or 1 for some argument counts). `--wait=applied` and `--wait=ready` need a device shell:
 use `--wait=published`.
+
+Device shells are not available to a bot yet: `ssh`, `exec`, `logs`, `port-forward` and Ansible need grants and a
+device login a bot does not have. Say so and give the person the exact command, rather than pretending to run it.
+
+Never run `tnctl login`; never read, print or copy a key file or a kubeconfig (`$TNCTL_BOT_KEY_FILE`,
+`/etc/rancher/k3s/k3s.yaml` or any other); never turn a robot's Shell on.
 
 **Asking for a different level.** A bot cannot raise its own access. Tell the person, in these words:
 

@@ -910,7 +910,7 @@ func TestCoderPromptHasNoRosterText(t *testing.T) {
 	if len(tasks) != 1 {
 		t.Fatalf("the Coder ran %d times", len(tasks))
 	}
-	want := coderPrompt(work.Prompt, conveneTask{Member: "coder", Task: "t", Why: "w"}, false)
+	want := coderPrompt(work.Prompt, conveneTask{Member: "coder", Task: "t", Why: "w"}, false, coderAccess{Level: "read"})
 	if tasks[0].Prompt != want {
 		t.Errorf("the Coder's prompt is\n%q\nwant\n%q", tasks[0].Prompt, want)
 	}
@@ -1612,7 +1612,7 @@ func TestUnknownPlanSlug(t *testing.T) {
 	if !results[0].report.partial {
 		t.Error("the report of a slug the council has not is not marked partial")
 	}
-	if need, why := needCritique(false, false, false, results); !need || why != "incomplete" {
+	if need, why := needCritique(false, false, false, results, nil); !need || why != "incomplete" {
 		t.Errorf("needCritique = %v, %q, want true, \"incomplete\"", need, why)
 	}
 	p := wp.poster.(*fakePoster)
@@ -1826,7 +1826,7 @@ func TestLeadOwnSkills(t *testing.T) {
 			t.Errorf("the %s digest is not the lead's own guides:\n%s", what, sys)
 		}
 	}
-	if got := readSkillEnum(t, routeLocalTools(c, c.lead, modeCouncil)); !slices.Equal(got, []string{"teknoir-debug"}) {
+	if got := readSkillEnum(t, (&turn{council: c}).routeLocalTools(c.lead, modeCouncil)); !slices.Equal(got, []string{"teknoir-debug"}) {
 		t.Errorf("the lead's read_skill enum = %v", got)
 	}
 }

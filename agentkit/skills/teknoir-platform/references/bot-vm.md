@@ -50,6 +50,30 @@ prints it. It is the bot's whole identity on the platform: anyone who copies it 
 - If a command says the key is missing or empty, the bot's computer predates the agent. A person must
   re-create the bot; you cannot fix it.
 
+## Root on this computer
+
+At Act as me, and only while the bot's creator is a teamspace admin, the council may run one shell
+command at a time as root on this computer, through its host agent:
+
+```bash
+tnctl host run -- systemctl status k3s
+tnctl host run --timeout 5m --cwd /work -- ls -la
+```
+
+Every command is checked by the platform before it runs: the turn must be this bot's and open, the
+bot must act as its creator, and the creator must be a teamspace admin now. A risky command waits for
+the person's OK: the command then exits 10, and running the same `tnctl host run` again keeps waiting.
+Exit 11 means the person said no, or the approval expired. In an unattended routine no one can answer,
+so a risky command is refused.
+
+These paths are always refused, whoever asks: `/etc/teknoir`, `/var/lib/teknoir`, the bot's key file
+(`$TNCTL_BOT_KEY_FILE`, `/run/teknoirbot/`) and `/etc/rancher/k3s/k3s.yaml` — the device's and the
+bot's identity stay where the platform put them, and reading them is never a task. Never echo, copy or
+pass on the key either way.
+
+Inside the council's own pod nothing is held: it is the bot's sandbox, it has no root on the machine,
+and what happens there is rebuilt when the bot's computer is reset.
+
 ## Inside the computer
 
 | Where | What it is |

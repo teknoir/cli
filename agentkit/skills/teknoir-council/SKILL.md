@@ -164,14 +164,16 @@ What a member may change follows the bot's access level:
 | Level | What the members may do |
 |---|---|
 | `none` | Call no platform tool but `whoami`, and change nothing. |
-| `read` | Look at the teamspace and change nothing. |
-| `creator` | Change robots and configuration with its creator's rights; never delete a robot or a device. |
+| `read` | Look at the teamspace, answer, and give the person the exact command for a change. |
+| `creator` | Act as the creator, inside the bot's unit: make the change the person asks for, check it and report it. Risky writes — deletes, disabling or enabling a device, turning an app or resource off, removing a local item, replacing a type or a fleet — wait for the person's OK: the write exits 10 with an approval, shown in the bot's chat, and the bot waits with `tnctl approval wait <id>`. Exit 11 means the person said no or it expired. |
 
 A member's own access ceiling (`ceiling`) and its tool groups (`groups`) can narrow this further;
-`council_roles` shows both, and `level`, the level the member works at.
+`council_roles` shows both, and `level`, the level the member works at. Only a member with the `act`
+group (the Captain of the premade council) has the hands for a platform change; the other members find
+facts and propose.
 
 The Coder always works freely inside its own computer. Pushing an image or code out of it is a person's
-step: give the person the exact command.
+step: give the person the exact command. Device shells are not available to a bot yet.
 
 ## Reading a bot's councils in a terminal
 
@@ -193,8 +195,10 @@ tab or with the commands `tnctl council --help` lists, or ask you to run one.
 
 ## Routines
 
-A bot can have routines: questions its council answers on a schedule. Read them in a terminal, or
-with the `council_routines` tool:
+A bot can have routines: questions its council answers on a schedule. A routine may be set to **Can
+make changes** (only while the bot is at Act as me): it then runs at the bot's level, keeps its Coder,
+and makes the changes its instructions ask for; a risky one waits for the owner's OK in Notices. A
+routine without it runs at read. Read the routines in a terminal, or with the `council_routines` tool:
 
 ```bash
 tnctl routine list --bot <bot> -n <ns> [--json]

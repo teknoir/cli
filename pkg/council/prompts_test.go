@@ -8,6 +8,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/hub"
 )
 
@@ -472,5 +473,151 @@ func TestLanguageRuleIgnoresTheName(t *testing.T) {
 		if strings.Contains(got, "language of the question") {
 			t.Errorf("the %s prompt still has the old, loose language rule", name)
 		}
+	}
+}
+
+// ---------- the level decides what the lead says it may do ----------
+
+// TestLeadActLine: a lead at creator with run_tnctl acts, naming the tools it was offered.
+func TestLeadActLine(t *testing.T) {
+	f := factsOf("creator", nil, "Anders")
+	for _, tc := range []struct {
+		name       string
+		hostAccess bool
+		want       string
+		notWant    string
+	}{
+		{"with host access", true,
+			"You act with your creator's access. When the person asks for a change, make it: run_tnctl for tnctl commands, run_host for commands as root on this bot's own computer, or convene the Coder for code and work of many steps.",
+			""},
+		{"without host access", false,
+			"You act with your creator's access. When the person asks for a change, make it: run_tnctl for tnctl commands, or convene the Coder for code and work of many steps.",
+			"run_host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := actSnapshot(t, tc.hostAccess, toolRunTnctl, toolRunHost)
+			c := actCouncil(t, s, "creator")
+			got := captainRouteSystem(f, "auto", c, testBook())
+			if !strings.Contains(got, tc.want) || !strings.Contains(got, actRules) {
+				t.Errorf("the act line is not in the prompt:\n%s", got)
+			}
+			if strings.Contains(got, readOnlyLineHead) {
+				t.Error("an acting lead still says it only reads")
+			}
+			if tc.notWant != "" && strings.Contains(got, tc.notWant) {
+				t.Errorf("the prompt names %q, which the lead was not offered", tc.notWant)
+			}
+		})
+	}
+}
+
+// TestLeadCreatorCoderOnly: a lead at creator without run_tnctl hands a change to the Coder.
+func TestLeadCreatorCoderOnly(t *testing.T) {
+	s := actSnapshot(t, false)
+	s.Lead.Tools = []string{"inspect_pod", "list_robots", "whoami"}
+	c := actCouncil(t, s, "creator")
+	got := captainRouteSystem(factsOf("creator", nil, "Anders"), "auto", c, testBook())
+	if !strings.Contains(got, creatorCoderOnlyLine) {
+		t.Errorf("a creator lead without act tools does not hand the change to the Coder:\n%s", got)
+	}
+}
+
+// TestLeadReadLineHintsActAsMe: at read or none the lead only reads, and says how to let it act.
+func TestLeadReadLineHintsActAsMe(t *testing.T) {
+	for _, level := range []string{"read", "none"} {
+		c := stdAskCouncilAt(t, level)
+		got := captainRouteSystem(factsOf(level, nil, "Anders"), "auto", c, testBook())
+		want := readOnlyLineHead + "." + readOnlyActHint
+		if !strings.Contains(got, want) {
+			t.Errorf("the %s prompt does not carry the Act as me hint:\n%s", level, got)
+		}
+	}
+}
+
+// TestAnswerSections: an acting lead ends with Done, Waiting and Unverified; a reading one with
+// Done, Proposed and Unverified.
+func TestAnswerSections(t *testing.T) {
+	f := factsOf("creator", nil, "Anders")
+	acting := captainAnswerSystem(f, actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator"), testBook())
+	for _, want := range []string{`"Done" (what changed and how it was checked)`, `"Waiting" (changes waiting for the person's OK`, `"Unverified"`} {
+		if !strings.Contains(acting, want) {
+			t.Errorf("the acting answer prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(acting, `"Proposed"`) {
+		t.Error("the acting answer prompt still asks for proposals")
+	}
+	reading := captainAnswerSystem(factsOf("read", nil, "Anders"), stdAskCouncilAt(t, "read"), testBook())
+	if !strings.Contains(reading, `"Done" (what the members did)`) || !strings.Contains(reading, `"Proposed"`) {
+		t.Errorf("the reading answer prompt changed:\n%s", reading)
+	}
+	if strings.Contains(reading, `"Waiting"`) {
+		t.Error("a reading council asks for Waiting")
+	}
+}
+
+// TestUnattendedMayChangeLine: a routine that may change gets its own line.
+func TestUnattendedMayChangeLine(t *testing.T) {
+	s := actSnapshot(t, false, toolRunTnctl)
+	s.Unattended, s.Thorough = true, true
+	s.MayChange = true
+	c := actCouncil(t, s, "creator")
+	got := captainRouteSystem(factsOf("creator", nil, "Anders"), "council", c, testBook())
+	if !strings.Contains(got, unattendedMayChangeLine) {
+		t.Errorf("the may-change routine prompt lacks its line:\n%s", got)
+	}
+	if strings.Contains(got, unattendedLine) {
+		t.Error("the may-change routine prompt carries the read-only unattended line")
+	}
+	s.MayChange = false
+	c = actCouncil(t, s, "creator")
+	got = captainRouteSystem(factsOf("creator", nil, "Anders"), "council", c, testBook())
+	if !strings.Contains(got, unattendedLine) || strings.Contains(got, unattendedMayChangeLine) {
+		t.Errorf("a routine that may not change has the wrong unattended line:\n%s", got)
+	}
+}
+
+// TestCoderPromptLevel: the Coder's platform rule follows its level and the turn's host access.
+func TestCoderPromptLevel(t *testing.T) {
+	task := conveneTask{Member: memberCoder, Task: "t", Why: "w"}
+	creator := coderPrompt("set the replicas", task, false, coderAccess{Level: "creator"})
+	for _, want := range []string{
+		"You have your creator's access.",
+		"Change the platform (tnctl writes: configuration, robots, robot types, fleets) only when the person's request asks for that change.",
+		"Risky tnctl commands wait for the person's OK: tnctl exits 10 and names an approval; then run `tnctl approval wait <id>` (never the command again); exit 11 means the person said no or it expired.",
+		coderDataRule,
+	} {
+		if !strings.Contains(creator, want) {
+			t.Errorf("the creator's Coder prompt lacks %q:\n%s", want, creator)
+		}
+	}
+	if strings.Contains(creator, "tnctl host run") {
+		t.Error("the creator's Coder prompt without host access names tnctl host run")
+	}
+	withHost := coderPrompt("set the replicas", task, false, coderAccess{Level: "creator", HostAccess: true})
+	if !strings.Contains(withHost, "Commands as root on this bot's own computer: `tnctl host run -- <command>` (risky ones wait for the person's OK the same way: run the same `tnctl host run` again to keep waiting).") {
+		t.Errorf("the host-access Coder prompt lacks its command:\n%s", withHost)
+	}
+	for _, level := range []string{"read", "none"} {
+		got := coderPrompt("set the replicas", task, false, coderAccess{Level: level})
+		if !strings.Contains(got, "This bot is at access level "+level+": you cannot change the platform. If the request needs a change, say which tnctl command the person would run.") {
+			t.Errorf("a %s Coder prompt does not say it cannot change:\n%s", level, got)
+		}
+		if strings.Contains(got, "You have your creator's access") {
+			t.Errorf("a %s Coder prompt claims the creator's access", level)
+		}
+	}
+	routine := coderPrompt("set the replicas", task, false, coderAccess{Level: "creator", MayChange: true})
+	if !strings.Contains(routine, "Nobody is watching: change only what the routine's instructions ask for.") {
+		t.Errorf("a may-change routine's Coder prompt lacks its rule:\n%s", routine)
+	}
+	if strings.Contains(routine, "only when the person's request asks for that change") {
+		t.Error("a may-change routine's Coder prompt still points at the person's request")
+	}
+	// The rules are kept whole when the request is long, host access and all.
+	long := strings.Repeat("r", coder.MaxPromptBytes)
+	got := coderPrompt(long, task, false, coderAccess{Level: "creator", HostAccess: true})
+	if len(got) > coder.MaxPromptBytes || !strings.Contains(got, coderPlatformRule(coderAccess{Level: "creator", HostAccess: true})) || !strings.Contains(got, coderWorkRule) {
+		t.Errorf("a long request cut the rules: %d bytes", len(got))
 	}
 }
