@@ -1,6 +1,6 @@
 {
   "proto": 2,
-  "hash": "sha256:9e8ed5996168632744381381e6cecbc47476ba96d8ca94a38a6f4e89a15762f9",
+  "hash": "sha256:6490dead31d2a3c7f7709fbfda7d2b64a0800fe8a868b44844e4adffe5a4d3f1",
   "roster": {
     "id": "tpl:standard",
     "name": "standard",
@@ -10,10 +10,12 @@
   "level": "creator",
   "thorough": false,
   "unattended": false,
+  "hostAccess": false,
+  "mayChange": false,
   "budget": null,
   "lead": {
     "id": "tpl:captain",
-    "version": 1,
+    "version": 2,
     "slug": "captain",
     "name": "Captain",
     "persona": null,
@@ -29,7 +31,8 @@
       "metrics",
       "mqtt",
       "inspect",
-      "results"
+      "results",
+      "act"
     ],
     "tools": [
       "inspect_pod",

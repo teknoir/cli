@@ -23,6 +23,9 @@ const maxPage = 12288
 type toolResultPage struct {
 	// Tool is the tool whose result it is.
 	Tool string
+	// Source is the untrusted block's source label when it is not "tool:"+Tool, as an act tool's
+	// result has it.
+	Source string
 	// Full is the whole text the tool returned.
 	Full string
 }
@@ -42,9 +45,10 @@ func newResultStore() *resultStore {
 	return &resultStore{byRef: map[string]toolResultPage{}}
 }
 
-// put keeps full for tool and returns its reference. ok is false when the store is full: the model
-// then gets no reference, and its header says the rest is not kept.
-func (s *resultStore) put(tool, full string) (ref string, ok bool) {
+// put keeps full for tool and returns its reference. source is the untrusted block's label when it
+// is not "tool:"+tool. ok is false when the store is full: the model then gets no reference, and
+// its header says the rest is not kept.
+func (s *resultStore) put(tool, source, full string) (ref string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.bytes+len(full) > maxTurnResults {
@@ -53,7 +57,7 @@ func (s *resultStore) put(tool, full string) (ref string, ok bool) {
 	s.count++
 	s.bytes += len(full)
 	ref = "r" + strconv.Itoa(s.count)
-	s.byRef[ref] = toolResultPage{Tool: tool, Full: full}
+	s.byRef[ref] = toolResultPage{Tool: tool, Source: source, Full: full}
 	return ref, true
 }
 
@@ -120,7 +124,11 @@ func (t *turn) readResult(input json.RawMessage) tools.Result {
 	} else {
 		head = fmt.Sprintf("PAGE: bytes %d..%d of %d (ref %s); nextOffset %d", offset, end, len(full), in.Ref, end)
 	}
-	body := tools.Untrusted("tool:"+page.Tool+" ref:"+in.Ref, []byte(full), full[offset:end])
+	source := page.Source
+	if source == "" {
+		source = "tool:" + page.Tool
+	}
+	body := tools.Untrusted(source+" ref:"+in.Ref, []byte(full), full[offset:end])
 	return tools.Result{
 		Text:   head + "\n" + body,
 		Digest: head + "\n" + cutUTF8(full[offset:end], 1024, "…"),

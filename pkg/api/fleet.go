@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/teknoir/cli/pkg/auth"
@@ -114,7 +116,9 @@ func botKey(keyFile string) (string, error) {
 // routes to bots as well; tnctl does not even ask.
 var ErrBotNoDeviceLogin = errors.New("a TeknoirBot cannot read device logins: it cannot open tunnels or hold device logins")
 
-// Do calls path (relative to Base, no leading slash) and returns the raw JSON of a 2xx.
+// Do calls path (relative to Base, no leading slash) and returns the raw JSON of a 2xx. A bot's call
+// that the platform holds for a person's OK (HTTP 428) waits for that answer when the approval is
+// live, and the answer is the stored request's own result (see waitApproval).
 func (f *Fleet) Do(ctx context.Context, method, path string, query url.Values, body any) (json.RawMessage, error) {
 	token, err := f.Token(ctx)
 	if err != nil {
@@ -124,7 +128,13 @@ func (f *Fleet) Do(ctx context.Context, method, path string, query url.Values, b
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
-	return doRaw(ctx, method, u, token, body)
+	raw, err := f.do(ctx, method, u, token, body)
+	if ap, ok := err.(*ApprovalPending); ok && ap.Live {
+		if wait := approvalWait(); wait > 0 {
+			return f.waitApproval(ctx, method, u, ap.ID, wait)
+		}
+	}
+	return raw, err
 }
 
 // DoRoot calls path relative to Root, the routes whose path names the teamspace (for example
@@ -134,8 +144,68 @@ func (f *Fleet) DoRoot(ctx context.Context, method, path string, body any) (json
 	if err != nil {
 		return nil, err
 	}
-	return doRaw(ctx, method, f.rootURL()+"/"+strings.TrimPrefix(path, "/"), token, body)
+	u := f.rootURL() + "/" + strings.TrimPrefix(path, "/")
+	raw, err := f.do(ctx, method, u, token, body)
+	if ap, ok := err.(*ApprovalPending); ok && ap.Live {
+		if wait := approvalWait(); wait > 0 {
+			return f.waitApproval(ctx, method, u, ap.ID, wait)
+		}
+	}
+	return raw, err
 }
+
+// do is doRaw for this client: a bot's requests carry the turn, claim, member and intent headers,
+// and a 428 with an approval body is an *ApprovalPending. A person's requests are unchanged.
+func (f *Fleet) do(ctx context.Context, method, rawURL, token string, body any) (json.RawMessage, error) {
+	var header http.Header
+	if f.bot {
+		header = botHeaders()
+	}
+	raw, err := doRawHeaders(ctx, method, rawURL, token, header, body)
+	if err != nil && f.bot {
+		var ae *Error
+		if errors.As(err, &ae) && ae.Status == http.StatusPreconditionRequired {
+			if ap, ok := parseApprovalPending(ae.Body); ok {
+				return nil, ap
+			}
+		}
+	}
+	return raw, err
+}
+
+// botHeaders are the headers of every request a bot's fleet client sends: the turn and claim the
+// platform links an approval to, the member, and the command line as the person's card shows it.
+// Each is sent only when its variable holds the form the platform takes.
+func botHeaders() http.Header {
+	h := http.Header{}
+	if v := os.Getenv(envTurn); turnPattern.MatchString(v) {
+		h.Set("x-teknoir-turn", v)
+	}
+	if v := os.Getenv(envClaim); claimPattern.MatchString(v) {
+		h.Set("x-teknoir-claim", v)
+	}
+	if v := os.Getenv(envMember); memberPattern.MatchString(v) {
+		h.Set("x-teknoir-member", v)
+	}
+	if v := Intent(os.Args[1:]); v != "" {
+		h.Set("x-teknoir-intent", v)
+	}
+	return h
+}
+
+// The environment the council daemon gives a bot's agent for one turn. The daemon sets the first
+// three (the claim id is known only to the daemon that holds the turn); a person's shell sets none.
+const (
+	envTurn   = "TEKNOIRBOT_TURN"
+	envClaim  = "TEKNOIRBOT_CLAIM"
+	envMember = "TEKNOIRBOT_MEMBER"
+)
+
+var (
+	turnPattern   = regexp.MustCompile(`^trn_[A-Za-z0-9_-]{1,64}$`)
+	claimPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	memberPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9:_-]{0,63}$`)
+)
 
 func decode[T any](raw json.RawMessage, err error) (T, json.RawMessage, error) {
 	var out T

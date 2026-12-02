@@ -19,6 +19,7 @@ import (
 	"github.com/teknoir/cli/pkg/council/hub"
 	"github.com/teknoir/cli/pkg/council/model"
 	"github.com/teknoir/cli/pkg/council/tools"
+	"github.com/teknoir/cli/pkg/hostagent"
 )
 
 // memberCaptain is the lead's wire id (D9).
@@ -138,6 +139,17 @@ type Config struct {
 	// KeyFile is the file the bot's key is read from, named in the log when the key is missing or
 	// empty. Empty takes $TNCTL_BOT_KEY_FILE, the variable cmd/council.go reads the key from.
 	KeyFile string
+	// WorkRoot holds the Coder's work directories, one per thread; run_tnctl runs in the turn's own.
+	// Empty is coder.DefaultWorkRoot.
+	WorkRoot string
+	// Host is the bot's host agent client, for run_host. A zero value reads the address from
+	// $TEKNOIR_HOST_AGENT or the agent's default, and the key from KeyFile.
+	Host hostagent.Client
+	// ResolveCommand resolves a run_tnctl argument list to the command's path below tnctl's root
+	// ("robots get"), the way cobra finds it, flags included. It lets the council refuse the
+	// commands a turn may not run whatever flags come first, and tell a read from a change. nil
+	// falls back to the first argument.
+	ResolveCommand func(args []string) (path []string, err error)
 	// Skills is the kit the council's guides come from: skills/<name>/SKILL.md. nil is KitFS of
 	// DefaultKitDir, the bot's own kit directory first and tnctl's embedded kit second. Tests set it
 	// to a fixed FS, so what the prompts say does not depend on the machine.
@@ -179,6 +191,9 @@ func (c *Config) defaults() {
 	if c.KeyFile == "" {
 		// The same variable cmd/council.go reads the bot's key from: bot mode's TNCTL_BOT_KEY_FILE.
 		c.KeyFile = strings.TrimSpace(os.Getenv("TNCTL_BOT_KEY_FILE"))
+	}
+	if c.WorkRoot == "" {
+		c.WorkRoot = coder.DefaultWorkRoot
 	}
 	if c.Skills == nil {
 		c.Skills = KitFS(DefaultKitDir)

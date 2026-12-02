@@ -326,6 +326,7 @@ func TestBadTasks(t *testing.T) {
 		{"empty turn", Task{ThreadID: testThread, Prompt: "hi"}},
 		{"bad thread", Task{TurnID: testTurn, ThreadID: "thr_short", Prompt: "hi"}},
 		{"thread is a turn", Task{TurnID: testTurn, ThreadID: testTurn, Prompt: "hi"}},
+		{"bad claim", Task{TurnID: testTurn, ThreadID: testThread, Claim: "clm 1", Prompt: "hi"}},
 		{"empty prompt", Task{TurnID: testTurn, ThreadID: testThread}},
 		{"long prompt", Task{TurnID: testTurn, ThreadID: testThread, Prompt: long}},
 		{"invalid UTF-8", Task{TurnID: testTurn, ThreadID: testThread, Prompt: "hi\xff"}},

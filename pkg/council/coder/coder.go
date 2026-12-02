@@ -171,6 +171,12 @@ type Task struct {
 	TurnID string
 	// ThreadID is "thr_" and 22 base64url characters.
 	ThreadID string
+	// Claim is the id of the turn's claim, 1 to 128 letters, digits, '_' or '-'; it is passed to the
+	// child as TEKNOIRBOT_CLAIM and never logged.
+	Claim string
+	// ApprovalWait is what TNCTL_APPROVAL_WAIT gets, a Go duration ("0s" for no wait); empty leaves
+	// the variable unset, and tnctl's own default applies.
+	ApprovalWait string
 	// Prompt is the coder task, 1 to MaxPromptBytes bytes of UTF-8.
 	Prompt string
 	// Effort is "low", "medium" or "high"; anything else means "high".
@@ -241,6 +247,7 @@ func (r Report) MarshalJSON() ([]byte, error) {
 var (
 	turnPattern    = regexp.MustCompile(`^trn_[A-Za-z0-9_-]{22}$`)
 	threadPattern  = regexp.MustCompile(`^thr_[A-Za-z0-9_-]{22}$`)
+	claimPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 	sessionPattern = regexp.MustCompile(`^ses_[A-Za-z0-9]{1,64}$`)
 )
 
@@ -270,6 +277,23 @@ var passSet = func() map[string]bool {
 	}
 	return m
 }()
+
+// PassthroughEnv is those variables of environ that a child of the daemon inherits, in environ's
+// order, each name once: the environment of another child the daemon runs itself, tnctl through the
+// council's run_tnctl.
+func PassthroughEnv(environ []string) []string {
+	out := make([]string, 0, len(passthrough))
+	seen := make(map[string]bool, len(passthrough))
+	for _, kv := range environ {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok || !passSet[name] || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, kv)
+	}
+	return out
+}
 
 // Runner runs one OpenCode process at a time.
 type Runner struct {
@@ -375,7 +399,7 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 		return rep
 	}
 
-	env := r.environment(turn)
+	env := r.environment(task)
 	dir, err := r.workDir(thread)
 	if err != nil {
 		rep.Reason = ReasonStart
@@ -824,8 +848,8 @@ func effortOf(effort string) string {
 // directories, and the coder's own, and nothing else. OpenCode reads only the image's config: a
 // project config in the work directory would let the coder change where its key is sent, and the
 // skills come from that config's own paths instead of the work directory.
-func (r *Runner) environment(turn string) []string {
-	env := make([]string, 0, len(passthrough)+10)
+func (r *Runner) environment(task Task) []string {
+	env := make([]string, 0, len(passthrough)+12)
 	seen := make(map[string]bool, len(passthrough))
 	for _, kv := range r.cfg.Environ() {
 		name, _, ok := strings.Cut(kv, "=")
@@ -836,7 +860,7 @@ func (r *Runner) environment(turn string) []string {
 		env = append(env, kv)
 	}
 	home := r.cfg.Home
-	return append(env,
+	env = append(env,
 		"HOME="+home,
 		"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"),
 		"XDG_STATE_HOME="+filepath.Join(home, ".local", "state"),
@@ -844,9 +868,14 @@ func (r *Runner) environment(turn string) []string {
 		"XDG_CONFIG_HOME="+r.cfg.ConfigHome,
 		"OPENCODE_CONFIG="+r.cfg.ConfigFile,
 		"OPENCODE_DISABLE_PROJECT_CONFIG=1",
-		"TEKNOIRBOT_TURN="+turn,
+		"TEKNOIRBOT_TURN="+task.TurnID,
+		"TEKNOIRBOT_CLAIM="+task.Claim,
 		"TEKNOIRBOT_MEMBER=coder",
 	)
+	if task.ApprovalWait != "" {
+		env = append(env, "TNCTL_APPROVAL_WAIT="+task.ApprovalWait)
+	}
+	return env
 }
 
 // validateTask refuses a task that may not be run at all.
@@ -856,6 +885,8 @@ func validateTask(task Task) error {
 		return errors.New("turn id is not trn_ followed by 22 base64url characters")
 	case !threadPattern.MatchString(task.ThreadID):
 		return errors.New("thread id is not thr_ followed by 22 base64url characters")
+	case task.Claim != "" && !claimPattern.MatchString(task.Claim):
+		return errors.New("claim id is not 1 to 128 letters, digits, '_' or '-'")
 	case len(task.Prompt) == 0:
 		return errors.New("the prompt is empty")
 	case len(task.Prompt) > MaxPromptBytes:

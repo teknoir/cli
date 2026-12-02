@@ -17,7 +17,8 @@ func mcpRoutineView(name, display, state string, unread int) string {
 		`"timeZone":"Europe/Stockholm","text":"Weekdays 06:00"},"council":{"roster":null,"members":null},`+
 		`"nextRunAt":1000,"lastRun":null,"consecutiveFailures":0,"consecutiveRunCaps":0,`+
 		`"tokens":{"lastRun":12,"avg10":10,"today":30},"budget":{"maxTokens":250000,"hardCap":400000},`+
-		`"expiresAt":2000,"notify":"always","unread":%d,"version":1,"canEdit":{"ok":true}}`, name, name, display, state, unread)
+		`"expiresAt":2000,"notify":"always","mayChange":false,"mayChangeActive":{"on":false,"reason":null},`+
+		`"unread":%d,"version":1,"canEdit":{"ok":true}}`, name, name, display, state, unread)
 }
 
 // mcpRoutinesList is the list's answer with the given routines and summary.
@@ -67,6 +68,12 @@ func TestMCPCouncilRoutines(t *testing.T) {
 	if schedule, _ := first["schedule"].(map[string]any); schedule["text"] != "Weekdays 06:00" {
 		t.Errorf("schedule %v", first["schedule"])
 	}
+	if first["mayChange"] != false {
+		t.Errorf("mayChange %v, want false", first["mayChange"])
+	}
+	if active, _ := first["mayChangeActive"].(map[string]any); active == nil || active["on"] != false {
+		t.Errorf("mayChangeActive %v", first["mayChangeActive"])
+	}
 	runs, _ := first["runs"].([]any)
 	if len(runs) != 2 {
 		t.Fatalf("%d runs, want 2", len(runs))
@@ -109,6 +116,41 @@ func TestMCPCouncilRoutines(t *testing.T) {
 		}
 	}
 	p.mu.Unlock()
+}
+
+// A routine that may make changes carries mayChange and why it runs read-only now; the tool only
+// reads them and offers no way to set one.
+func TestMCPCouncilRoutinesMayChange(t *testing.T) {
+	p := newChatAPI(t)
+	view := strings.Replace(mcpRoutineView("replicas", "Replicas", "active", 0),
+		`"mayChange":false,"mayChangeActive":{"on":false,"reason":null}`,
+		`"mayChange":true,"mayChangeActive":{"on":false,"reason":"The bot is no longer at Act as me."}`, 1)
+	p.on("GET", "/bots/scout/routines", 200, mcpRoutinesList([]string{view},
+		`{"active":1,"activeLimit":5,"runsLastHour":0,"runsPerHourLimit":10,`+
+			`"pool":{"tokensToday":0,"perDay":100000,"heldUntil":null},"nextRunAt":1000,"attention":0}`))
+	p.on("GET", "/bots/scout/routines/replicas/runs", 200, mcpRoutineRuns(nil))
+	cs := councilHarness(t, p)
+
+	got := mcpMap(t, mcpCall(t, cs, "council_routines", map[string]any{"bot": "scout"}))
+	routines, _ := got["routines"].([]any)
+	if len(routines) != 1 {
+		t.Fatalf("%d routines, want 1", len(routines))
+	}
+	r, _ := routines[0].(map[string]any)
+	if r["mayChange"] != true {
+		t.Errorf("mayChange %v, want true", r["mayChange"])
+	}
+	active, _ := r["mayChangeActive"].(map[string]any)
+	if active == nil || active["on"] != false || active["reason"] != "The bot is no longer at Act as me." {
+		t.Errorf("mayChangeActive %v", r["mayChangeActive"])
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, req := range p.reqs {
+		if req.Method != http.MethodGet {
+			t.Errorf("%s %s: council_routines wrote", req.Method, req.Path)
+		}
+	}
 }
 
 // A bot without routines answers an empty list and the summary.

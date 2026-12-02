@@ -1,6 +1,6 @@
 {
   "proto": 2,
-  "hash": "sha256:2fe3888d64a9aad7468ac681c10885e435be4cd15c77e1d63cd37994ad389d34",
+  "hash": "sha256:f8ca59e1672133ef085a1db75519eedaf0e6d2d469a9b8872fea15ee7f10b688",
   "roster": {
     "id": "tpl:standard",
     "name": "standard",
@@ -10,10 +10,12 @@
   "level": "none",
   "thorough": false,
   "unattended": false,
+  "hostAccess": false,
+  "mayChange": false,
   "budget": null,
   "lead": {
     "id": "tpl:captain",
-    "version": 1,
+    "version": 2,
     "slug": "captain",
     "name": "Captain",
     "persona": null,
@@ -29,7 +31,8 @@
       "metrics",
       "mqtt",
       "inspect",
-      "results"
+      "results",
+      "act"
     ],
     "tools": [
       "whoami"

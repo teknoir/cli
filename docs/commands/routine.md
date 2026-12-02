@@ -1,9 +1,12 @@
 # `tnctl routine`
 
 A routine is a question a TeknoirBot's council answers on a schedule: a prompt, when it runs (a cron
-in a time zone, or only when you run it), and the council that answers. Each run is read-only, runs in
-a chat of its own, and is checked by the council's reviewer; a routine stops at its expiry unless it
-is renewed. The web UI documents routines in its Council routines page (`council-routines`).
+in a time zone, or only when you run it), and the council that answers. Each run happens in a chat of
+its own and is checked by the council's reviewer; a routine stops at its expiry unless it is renewed.
+A routine runs read-only unless it is set to **Can make changes** (`--may-change` at create, or
+`mayChange: true` in the YAML `apply` reads): it then runs at the bot's level, and its risky changes
+wait for the owner's OK in Notices. Only a bot at Act as me may run one. The web UI documents
+routines in its Council routines page (`council-routines`).
 
 `tnctl routine` is a person's group: a TeknoirBot cannot run any of its subcommands, and every one
 needs `--bot <bot>`, because tnctl has no default bot. Inside a TeknoirBot each command is refused
@@ -22,7 +25,8 @@ tnctl routine list --bot <bot> [--json]
 tnctl routine get <name> --bot <bot> [-o json|yaml]
 tnctl routine create <name> --bot <bot> [--template <name>] [--prompt "…" | --prompt-file <file|->]
                             [--cron "0 6 * * 1-5" | --manual] [--tz <zone>] [--roster <name>]
-                            [--members <a,b>] [--max-tokens <n>] [--no-notify] [--expires-in <days>] [--dry-run]
+                            [--members <a,b>] [--max-tokens <n>] [--no-notify] [--expires-in <days>]
+                            [--may-change] [--dry-run]
 tnctl routine apply -f <file|->
 tnctl routine export <name> --bot <bot> [--version <n>]
 tnctl routine run <name> --bot <bot> [--wait] [--timeout DUR]
@@ -40,9 +44,10 @@ tnctl routine notices --bot <bot> [--unread]
 
 List a bot's routines: each one's `NAME`, `STATE` (`active`, `paused` with the reason in brackets, or
 `expired`), `SCHEDULE`, `NEXT` and `LAST` run, `TOKENS` (the last run and the average of the last ten),
-`OWNER` and `ATTENTION` (unread notices, or a pause only a person can lift). A line on stderr sums up
-the bot's routines: how many are active, the next run, the routine tokens spent today and the runs of
-the last hour.
+`OWNER`, `CHANGES` (whether the routine may make changes: `yes`, `read-only` when the setting is on
+but cannot act now, or `-` for no) and `ATTENTION` (unread notices, or a pause only a person can
+lift). A line on stderr sums up the bot's routines: how many are active, the next run, the routine
+tokens spent today and the runs of the last hour.
 
 ```bash
 tnctl routine list --bot scout
@@ -51,8 +56,8 @@ tnctl routine list --bot scout
 stdout:
 
 ```text
-NAME           STATE   SCHEDULE        NEXT                  LAST  TOKENS  OWNER  ATTENTION
-fleet-digest   active  Weekdays 06:00  2030-01-01 10:00 UTC  -     -/-     anna   ●●
+NAME           STATE   SCHEDULE        NEXT                  LAST  TOKENS  OWNER  CHANGES  ATTENTION
+fleet-digest   active  Weekdays 06:00  2030-01-01 10:00 UTC  -     -/-     anna   -        ●●
 ```
 
 `--json` prints the routines as the platform sent them, as JSON, and no line on stderr: the summary
@@ -62,8 +67,10 @@ is ignored here: `--json` is this command's machine-readable form.
 ## `routine get`
 
 Show one routine: its state and owner, the schedule with the next 5 runs and the daylight-saving
-note, the council and any pinned members, the budget, the tokens spent, the expiry, the version, its
-template, and the prompt when you may drive the bot. `-o json` prints the routine as the platform
+note, the council and any pinned members, whether it may make changes, the budget, the tokens spent,
+the expiry, the version, its template, and the prompt when you may drive the bot. `may change: yes`
+with `runs read-only: <reason>` says the setting is on but the bot is no longer at Act as me (or its
+council is older), so its runs make no changes. `-o json` prints the routine as the platform
 answered it, and `-o yaml` its export file, as [`routine export`](#routine-export) prints it.
 
 ```bash
@@ -94,6 +101,16 @@ default), `--expires-in` stops it after 1 to 90 days (30 by default; `renew` ext
 council needs a reviewer, and routines never run the Coder. A field the platform refuses is printed as
 `path: message`, one per line, with exit 5.
 
+`--may-change` sets the routine's **Can make changes**: it runs at the bot's level, makes the changes
+its prompt asks for, and a risky one waits for the owner's OK in Notices. The draft prints
+`may change: yes`, and the setting goes in with the save (the platform's draft route does not take
+it). Only a bot at Act as me may run such a routine: otherwise the save is refused with
+`needs_creator` and the platform's sentence, exit 5. A routine without the flag never makes changes.
+
+To turn it on or off for an existing routine, export it, change `mayChange` in the file and apply it
+back: `tnctl routine export <name> --bot <bot>`, then `tnctl routine apply -f`. The hub writes
+`mayChange: true` only when it is on, and a file without the field is a routine that does not.
+
 ## `routine apply`
 
 Apply a routine file, the same command as `tnctl council apply` (and `tnctl council role apply`): the
@@ -106,8 +123,9 @@ tnctl routine apply -f morning.yaml
 ## `routine export`
 
 Print one routine as the council YAML file it was made from: its spec and its status, as the platform
-exports it. `--version` exports an older version; the current one is exported without it. Edit the
-file and write it back with `tnctl routine apply -f`.
+exports it. `--version` exports an older version; the current one is exported without it. A routine
+that may make changes carries `mayChange: true` in its spec; one that does not carries no such field.
+Edit the file and write it back with `tnctl routine apply -f`.
 
 ```bash
 tnctl routine export fleet-digest --bot scout > fleet-digest.yaml
@@ -210,7 +228,7 @@ error first (exit 2); other wrong flags, such as `list` without `--bot`, get the
 | 2 | Wrong arguments: a missing `--bot`, a name that is not a routine's name, `--cron` with `--manual`, `--prompt` with `--prompt-file`, a missing schedule or prompt, a `--tz` that is not a zone, an out-of-range `--days`, `--expires-in` or `--max-tokens`, `pause-all` without `--yes`, or `delete` without `--yes` and without a terminal. |
 | 3 | No bot of that name, no such routine, or a bot outside your organisation units; `routines_off`: the hub's routines are turned off. |
 | 4 | `run --wait`: the run did not start within `--timeout` (11m by default), or the chat stream ended before the run did; the run goes on, and `tnctl routine runs` reads how it ended. |
-| 5 | The platform refused the change: `too_soon`, `limit`, `routine_paused`, `run_open`, `run_starting`, `not_owner` or `routine_invalid`, with the hub's own words. |
+| 5 | The platform refused the change: `too_soon`, `limit`, `routine_paused`, `run_open`, `run_starting`, `not_owner`, `routine_invalid` or `needs_creator` (`--may-change` on a bot below Act as me), with the hub's own words. |
 | 6 | Not allowed: not logged in or a dead login; `council_edit_not_allowed`, `chat_not_allowed` or `not_admin`; and, inside a TeknoirBot, every `tnctl routine …`. |
 | 8 | `takeover`: someone changed the routine meanwhile; run it again. |
 

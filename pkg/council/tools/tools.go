@@ -245,6 +245,27 @@ type Result struct {
 	// UpstreamTotal is how many items the whole result had, when the tool said so: the counts inside
 	// a cut wrapper are the tool's own, and the header names this one instead.
 	UpstreamTotal int
+	// Source is the untrusted block's source label when it is not the tool's own ("tool:"+name): an
+	// act tool says where its text came from ("tnctl", "host").
+	Source string
+	// Lead is a line the council itself writes above the untrusted block, outside it: how a command
+	// an act tool ran ended. Empty for a tool result.
+	Lead string
+	// Exit is the exit code of a command an act tool ran; nil when no command ran.
+	Exit *int
+}
+
+// Output is the result of a command a council tool ran itself (tnctl, the host agent): text that
+// came from outside is untrusted, kept whole for the turn's result store and cut to the model's
+// limit exactly as an MCP tool's result is.
+func Output(source, text string) Result {
+	out := Result{Text: text, Full: text, Source: source}
+	if len(text) > maxText {
+		// 1 KiB less than the limit leaves room for the header and the wrapper.
+		out.Cut = resultcut.Cut(text, maxText-1024)
+		out.Truncated = true
+	}
+	return out
 }
 
 // Call runs one tool for a member at level whose own list is allow. A tool that is unknown, or not
@@ -481,6 +502,14 @@ func errorResult(text string) Result {
 // the transcript's summary: the header and the head of what is shown.
 func Render(name string, r Result, ref string) (text, digest string) {
 	header := renderHeader(r, ref)
+	if r.Lead != "" {
+		// The council's own line, above the wrapper: what the command was and how it ended.
+		if header != "" {
+			header = r.Lead + "\n" + header
+		} else {
+			header = r.Lead
+		}
+	}
 	shown := r.Text
 	if r.Cut.Truncated {
 		shown = r.Cut.Shown
@@ -491,7 +520,11 @@ func Render(name string, r Result, ref string) (text, digest string) {
 	}
 	body := shown
 	if r.Full != "" {
-		body = Untrusted("tool:"+name, []byte(r.Full), shown)
+		source := r.Source
+		if source == "" {
+			source = "tool:" + name
+		}
+		body = Untrusted(source, []byte(r.Full), shown)
 	}
 	if header != "" {
 		text = header + "\n" + body

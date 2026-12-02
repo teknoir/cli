@@ -38,7 +38,7 @@ type mcpCouncilRoutinesResult struct {
 
 // councilRoutinesDescription is council_routines' description: what it returns, that it changes
 // nothing, and who makes or runs a routine. The number is councilRoutineRuns.
-const councilRoutinesDescription = "The routines of a TeknoirBot: the questions its councils answer on a schedule, each with its state, schedule, next and last run, owner, token use and what needs attention, and its last %d runs; with a summary of the bot's routines (how many are active, the next run, today's routine tokens and the runs of the last hour). It changes nothing: it carries no prompt, and there is no tool that creates, changes or runs a routine. A person makes, changes or runs a routine with tnctl routine. " + mcpCouncilPeopleNote
+const councilRoutinesDescription = "The routines of a TeknoirBot: the questions its councils answer on a schedule, each with its state, schedule, next and last run, owner, token use, whether it may make changes (mayChange, and mayChangeActive with the reason when it cannot act now) and what needs attention, and its last %d runs; with a summary of the bot's routines (how many are active, the next run, today's routine tokens and the runs of the last hour). It changes nothing and sets nothing: it carries no prompt, mayChange can only be set by a person, and there is no tool that creates, changes or runs a routine. A person makes, changes or runs a routine with tnctl routine. " + mcpCouncilPeopleNote
 
 // addCouncilRoutinesTool adds council_routines to s. It only reads: the list, and the last runs of
 // each routine.

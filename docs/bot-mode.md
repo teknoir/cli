@@ -81,6 +81,13 @@ A write that waits on the robot itself (`config … --wait`, and a bare `--wait`
 device shell, so in bot mode it works only with `--wait=published`: `applied` and `ready` are refused
 before anything is written (exit 6).
 
+A bot's **risky writes** wait for its creator's OK: a delete, a device disable, or turning a
+resource off answers with the approval's id and **exit 10** (`-o json` code `approval_pending`), and
+`tnctl approval wait <id>` ([`approval`](commands/approval.md)) waits for the answer, printing the
+write's own result. A refusal is **exit 11** (`approval_declined`). A command run as root on the
+bot's own computer goes through [`tnctl host run`](commands/host.md), which follows the same
+protocol.
+
 Use [`tnctl inspect`](commands/inspect.md) for logs and pods, and the fleet API through
 [`tnctl api`](commands/api.md) for anything no command covers.
 

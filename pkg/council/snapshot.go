@@ -168,7 +168,8 @@ func validateSnapshot(s *hub.Snapshot, work *hub.WorkTurn, names func(level stri
 }
 
 // validateUnattended checks the rules of a routine's turn (design 8, C1 item 2; S6): nobody watches
-// it, so nothing in it may change the platform. The check fails closed, as validateSnapshot does.
+// it, so nothing in it may change the platform unless the routine was made one that may change. The
+// check fails closed, as validateSnapshot does.
 func validateUnattended(s *hub.Snapshot, work *hub.WorkTurn) error {
 	// The turn runs its own mode: a thorough snapshot sent with a quick or auto turn would let the
 	// lead answer alone and skip the reviewer.
@@ -190,6 +191,10 @@ func validateUnattended(s *hub.Snapshot, work *hub.WorkTurn) error {
 	}
 	roles = append(roles, s.Reviewer)
 	for _, r := range roles {
+		if s.MayChange {
+			// A routine that may change runs at the bot's level, and keeps its Coder.
+			continue
+		}
 		if r.Runtime == runtimeCoder {
 			return fmt.Errorf("%s: the council is unattended, and an unattended council has no member that runs code", roleLabel(r.Kind, r))
 		}
@@ -263,7 +268,10 @@ func validateRole(r *hub.RoleSnapshot, snapshotLevel string, names func(level st
 			return fmt.Errorf("%s: tools names %q twice", label, cutUTF8(name, 64, "…"))
 		}
 		tools[name] = true
-		if !allowed[name] {
+		// The act tools are the daemon's own, not the MCP server's: a role names them beside its MCP
+		// tools, and only at the level that may run them.
+		actOK := isActTool(name) && r.Level == "creator"
+		if !allowed[name] && !actOK {
 			return fmt.Errorf("%s: tools names %q, which is not a tool at level %q", label, cutUTF8(name, 64, "…"), r.Level)
 		}
 	}

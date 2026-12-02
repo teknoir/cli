@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -42,7 +43,7 @@ inside its computer).`,
 		RunE: func(cmd *cobra.Command, args []string) error { return cmd.Help() },
 		Args: councilGroupArgs,
 	}
-	c.AddCommand(newCouncilServeCmd(e), newCouncilRoleCmd(e), newCouncilApplyCmd(e), newCouncilRosterCmd(e))
+	c.AddCommand(newCouncilServeCmd(e), newCouncilRoleCmd(e), newCouncilApplyCmd(e), newCouncilRosterCmd(e), newCouncilHostAgentCmd(e))
 	return c
 }
 
@@ -116,14 +117,17 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 		return who.Bot.Access, raw, nil
 	}
 	d, err := council.New(council.Config{
-		Hub:      council.HubOf(h),
-		Model:    m,
-		Tools:    ts,
-		Coder:    runner,
-		Whoami:   whoami,
-		Skills:   council.KitFS(kitDir),
-		MaxTurns: maxTurns,
-		Logf:     logf,
+		Hub:            council.HubOf(h),
+		Model:          m,
+		Tools:          ts,
+		Coder:          runner,
+		Whoami:         whoami,
+		Skills:         council.KitFS(kitDir),
+		WorkRoot:       workDir,
+		KeyFile:        keyFile,
+		MaxTurns:       maxTurns,
+		Logf:           logf,
+		ResolveCommand: resolveTnctlCommand,
 	})
 	if err != nil {
 		return err
@@ -140,9 +144,32 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 }
 
 // councilCaps is what this computer announces on every K1: the tools its MCP server offers, the
-// guides its own book carries and the kit it installed.
+// act tools it runs itself, the guides its own book carries and the kit it installed.
 func councilCaps(ts *tools.Set, d *council.Daemon) hub.Caps {
-	return hub.Caps{Proto: 2, Kit: agentkit.Version, Tools: ts.Names(tools.LevelCreator), Skills: d.SkillNames()}
+	return hub.Caps{
+		Proto:  2,
+		Kit:    agentkit.Version,
+		Tools:  append(ts.Names(tools.LevelCreator), council.ActToolNames()...),
+		Skills: d.SkillNames(),
+	}
+}
+
+// resolveTnctlCommand is the command path tnctl's own root finds for an argument list, without the
+// flags: the council's run_tnctl needs to know which command it runs whatever flags come first.
+func resolveTnctlCommand(args []string) ([]string, error) {
+	c, _, err := rootCmd.Find(args)
+	if err != nil {
+		return nil, err
+	}
+	var path []string
+	for x := c; x != nil && x.Parent() != nil; x = x.Parent() {
+		name, _, _ := strings.Cut(x.Name(), " ")
+		path = append([]string{name}, path...)
+	}
+	if len(path) == 0 {
+		return nil, fmt.Errorf("unknown tnctl command")
+	}
+	return path, nil
 }
 
 func init() { rootCmd.AddCommand(newCouncilCmd(defaultEnv)) }

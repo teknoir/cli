@@ -118,6 +118,17 @@ func TestCouncilCapsAreValid(t *testing.T) {
 	if len(caps.Tools) == 0 {
 		t.Fatal("the caps announce no tools")
 	}
+	// The act tools the daemon runs itself are advertised beside its MCP tools: the platform checks
+	// a council's roles against this list before it queues a turn.
+	advertised := map[string]bool{}
+	for _, name := range caps.Tools {
+		advertised[name] = true
+	}
+	for _, name := range council.ActToolNames() {
+		if !advertised[name] {
+			t.Errorf("the caps do not announce %s", name)
+		}
+	}
 	if got := len(caps.Skills); got != 7 {
 		t.Errorf("the caps announce %d guides, want the embedded kit's seven", got)
 	}

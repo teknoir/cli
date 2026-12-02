@@ -7,6 +7,7 @@ import (
 
 	"github.com/teknoir/cli/pkg/api"
 	"github.com/teknoir/cli/pkg/config"
+	"github.com/teknoir/cli/pkg/hostagent"
 )
 
 // cliEnv is what the robots, config, exec, logs, ns, devices and device commands reach the outside world
@@ -14,6 +15,10 @@ import (
 type cliEnv struct {
 	// fleet returns the fleet API client plus the domain and namespace it talks to.
 	fleet func() (client *api.Fleet, domain, namespace string, err error)
+	// hostRun calls a bot's host agent when a test replaces it; nil for the real one.
+	hostRun func(ctx context.Context, req hostagent.RunRequest) (hostagent.RunResult, error)
+	// botFleet returns the bot's fleet client when a test replaces it; nil for the real one.
+	botFleet func(apiBase, ns, keyFile string) *api.Fleet
 	// domainFleet returns a fleet API client for the routes that name no teamspace (the teamspace
 	// list), so `tnctl ns` works before a namespace is chosen.
 	domainFleet func() (client *api.Fleet, domain string, err error)

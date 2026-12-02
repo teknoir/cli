@@ -14,8 +14,16 @@ import (
 	"github.com/teknoir/cli/pkg/config"
 )
 
-// Exit codes of the commands that agents drive (robots, config, exec, logs). They are part of
-// the interface: scripts branch on them. Listed in `tnctl config --help`.
+// Exit codes of the commands that agents drive (robots, config, exec, logs, approval, host). They
+// are part of the interface: scripts branch on them. Listed in `tnctl config --help` and
+// `tnctl approval --help`.
+//
+// 10 and 11 are the approval codes: 10 means a risky write waits for a person's OK (live: run
+// "tnctl approval wait <id>"; not live: it runs when they approve it), 11 means the person said no
+// or the approval expired, including a write refused a moment after their no (a 429
+// ApprovalDeclinedRecently). "tnctl host run" is the one command whose result is another command's
+// exit code: it turns a command's own 6, 8, 9, 10 or 11 into 1, so those codes always mean the
+// refusals and approvals they mean for tnctl.
 const (
 	codeOK        = 0
 	codeError     = 1 // anything else
@@ -27,6 +35,11 @@ const (
 	codeUnhealthy = 7 // applied, but the workload fails (Job failed, CrashLoopBackOff, ImagePullBackOff)
 	codeConflict  = 8 // someone else changed the same thing; try again
 	codeRateLimit = 9 // too many requests: wait the Retry-After time and run it again
+	// codeWaiting is a risky write the platform holds for a person's OK: the bot waits, or asks again
+	// later with "tnctl approval wait".
+	codeWaiting = 10
+	// codeDeclined is an approval the person said no to, or one that expired before anyone answered.
+	codeDeclined = 11
 )
 
 var codeNames = map[int]string{
@@ -39,10 +52,19 @@ var codeNames = map[int]string{
 	codeUnhealthy: "unhealthy",
 	codeConflict:  "conflict",
 	codeRateLimit: "rate_limited",
+	codeWaiting:   "approval_pending",
+	codeDeclined:  "approval_declined",
 }
 
 // codeSessionExpiredName is the JSON error code of an expired login (exit code codeAuth).
 const codeSessionExpiredName = "session_expired"
+
+// approvalDeclinedRecentlyName is the platform's error name of a write refused because the person
+// said no to the same request a moment ago (a 429, exit code codeDeclined).
+const approvalDeclinedRecentlyName = "ApprovalDeclinedRecently"
+
+// msgApprovalDeclinedRecently is what tnctl prints for that refusal.
+const msgApprovalDeclinedRecently = "The person said no to this a moment ago; ask them before you try again."
 
 // codeDeviceDisabledName is the JSON error code of a device that a teamspace admin disabled.
 const codeDeviceDisabledName = "device_disabled"
@@ -92,6 +114,12 @@ func classify(err error) error {
 		// or its API address fixed.
 		return &cliError{code: codeAuth, err: err}
 	}
+	var af *api.ApprovalFailed
+	if errors.As(err, &af) {
+		// An approved write the platform ran and refused: its stored status picks the code as for a
+		// normal write, and it is never the "re-create the bot" advice, whatever the status is.
+		return &cliError{code: approvalFailureCode(af.Status), err: af}
+	}
 	if on, _, _, _ := botEnabled(); on {
 		var ae *api.Error
 		if errors.As(err, &ae) && ae.Status == http.StatusUnauthorized {
@@ -103,6 +131,20 @@ func classify(err error) error {
 			return newErr(codeAuth, "the bot API did not accept the bot's key: ask a person to re-create the bot")
 		}
 	}
+	var ap *api.ApprovalPending
+	if errors.As(err, &ap) {
+		return &cliError{code: codeWaiting, err: err}
+	}
+	var aa *api.ApprovalApproved
+	if errors.As(err, &aa) {
+		// A host approval the person approved: the same host command, asked again, runs it. Exit 10,
+		// as for a write still waiting, with its own message.
+		return &cliError{code: codeWaiting, err: err}
+	}
+	var ad *api.ApprovalDeclined
+	if errors.As(err, &ad) {
+		return &cliError{code: codeDeclined, err: err}
+	}
 	var up *api.UnsupportedPlatformError
 	if errors.As(err, &up) {
 		// not a mistake in the arguments, but the exit code scripts expect for "this cannot work as asked"
@@ -110,6 +152,11 @@ func classify(err error) error {
 	}
 	var ae *api.Error
 	if errors.As(err, &ae) {
+		if ae.Status == http.StatusTooManyRequests && ae.Code == approvalDeclinedRecentlyName {
+			// The person said no to this request a moment ago: the same answer as their no, and never
+			// the plain 429's wait-and-retry.
+			return newErr(codeDeclined, "%s", msgApprovalDeclinedRecently)
+		}
 		code := codeError
 		switch {
 		case ae.IsAuth():
@@ -135,6 +182,25 @@ func classify(err error) error {
 		return &cliError{code: codeTimeout, err: fmt.Errorf("the request timed out: %w", err)}
 	}
 	return err
+}
+
+// approvalFailureCode is the exit code of a failed replay's stored status, as the same status
+// answers for a normal write: 404 is 3, 400 and 422 are 5, 401 and 403 are 6, 409 is 8, 429 is 9,
+// anything else 1.
+func approvalFailureCode(status int) int {
+	switch status {
+	case http.StatusNotFound:
+		return codeNotFound
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return codeRejected
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return codeAuth
+	case http.StatusConflict:
+		return codeConflict
+	case http.StatusTooManyRequests:
+		return codeRateLimit
+	}
+	return codeError
 }
 
 // exitCodeOf is the process exit code for an error returned by a command.

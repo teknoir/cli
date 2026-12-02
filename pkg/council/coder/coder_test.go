@@ -115,6 +115,7 @@ func TestHappyPath(t *testing.T) {
 		"OPENCODE_CONFIG=" + b.ConfigFile,
 		"OPENCODE_DISABLE_PROJECT_CONFIG=1",
 		"TEKNOIRBOT_TURN=" + testTurn,
+		"TEKNOIRBOT_CLAIM=",
 		"TEKNOIRBOT_MEMBER=coder",
 	} {
 		if !hasEnv(env, wantLine) {
@@ -131,7 +132,7 @@ func TestHappyPath(t *testing.T) {
 	}
 	for _, name := range []string{
 		"HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
-		"OPENCODE_CONFIG", "OPENCODE_DISABLE_PROJECT_CONFIG", "TEKNOIRBOT_TURN", "TEKNOIRBOT_MEMBER",
+		"OPENCODE_CONFIG", "OPENCODE_DISABLE_PROJECT_CONFIG", "TEKNOIRBOT_TURN", "TEKNOIRBOT_CLAIM", "TEKNOIRBOT_MEMBER",
 	} {
 		allowed[name] = true
 	}
@@ -905,7 +906,7 @@ func TestDefaultConfigHome(t *testing.T) {
 		// A config home and a project-config flag the bot's own environment sets: neither travels.
 		return []string{"XDG_CONFIG_HOME=/home/someone/.config", "OPENCODE_DISABLE_PROJECT_CONFIG=0"}
 	}})
-	env := r.environment(testTurn)
+	env := r.environment(Task{TurnID: testTurn})
 	for _, wantLine := range []string{
 		"XDG_CONFIG_HOME=" + DefaultConfigHome,
 		"OPENCODE_DISABLE_PROJECT_CONFIG=1",
@@ -913,6 +914,22 @@ func TestDefaultConfigHome(t *testing.T) {
 		if !hasEnv(strings.Join(env, "\n"), wantLine) {
 			t.Errorf("the environment lacks %q: %q", wantLine, env)
 		}
+	}
+}
+
+// TestEnvironmentClaimAndApprovalWait: the claim reaches the child in TEKNOIRBOT_CLAIM, and an
+// unattended turn's approval wait is TNCTL_APPROVAL_WAIT=0s; an empty wait leaves the variable unset.
+func TestEnvironmentClaimAndApprovalWait(t *testing.T) {
+	r := New(Config{Environ: func() []string { return nil }})
+	env := strings.Join(r.environment(Task{TurnID: testTurn, Claim: "clm_1", ApprovalWait: "0s"}), "\n")
+	for _, want := range []string{"TEKNOIRBOT_CLAIM=clm_1", "TNCTL_APPROVAL_WAIT=0s"} {
+		if !hasEnv(env, want) {
+			t.Errorf("the environment lacks %q: %q", want, env)
+		}
+	}
+	env = strings.Join(r.environment(Task{TurnID: testTurn}), "\n")
+	if strings.Contains(env, "TNCTL_APPROVAL_WAIT") {
+		t.Errorf("an empty approval wait set the variable: %q", env)
 	}
 }
 

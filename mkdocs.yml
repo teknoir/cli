@@ -33,6 +33,8 @@ nav:
       - council role: commands/council-roles.md
       - council roster: commands/council-roster.md
       - routine: commands/routine.md
+      - approval: commands/approval.md
+      - host: commands/host.md
       - mqtt: commands/mqtt.md
       - mcp: commands/mcp.md
       - config: commands/config.md

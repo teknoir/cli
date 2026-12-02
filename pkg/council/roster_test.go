@@ -443,14 +443,16 @@ func TestNewTurnCouncilLegacyIsolation(t *testing.T) {
 	}
 }
 
-// The embedded Standard council decodes, and it is the creator fixture byte for byte.
+// The embedded Standard council decodes, and it is the Stage 2 creator fixture byte for byte: an
+// older hub (proto 1) never offers the act tools, so the legacy council stays as it was before
+// Stage 3 (standard_snapshot_creator_s2.json is the hub's creator fixture of Stage 2, kept here).
 func TestLegacyStandardEmbedded(t *testing.T) {
-	raw, err := os.ReadFile("testdata/standard_snapshot_creator.json")
+	raw, err := os.ReadFile("testdata/standard_snapshot_creator_s2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(legacyStandardJSON, raw) {
-		t.Error("legacy_standard.json is not byte-equal to testdata/standard_snapshot_creator.json")
+		t.Error("legacy_standard.json is not byte-equal to testdata/standard_snapshot_creator_s2.json")
 	}
 	s, err := decodeLegacyStandard()
 	if err != nil {
@@ -910,7 +912,7 @@ func TestCoderPromptHasNoRosterText(t *testing.T) {
 	if len(tasks) != 1 {
 		t.Fatalf("the Coder ran %d times", len(tasks))
 	}
-	want := coderPrompt(work.Prompt, conveneTask{Member: "coder", Task: "t", Why: "w"}, false)
+	want := coderPrompt(work.Prompt, conveneTask{Member: "coder", Task: "t", Why: "w"}, false, coderAccess{Level: "read"})
 	if tasks[0].Prompt != want {
 		t.Errorf("the Coder's prompt is\n%q\nwant\n%q", tasks[0].Prompt, want)
 	}
@@ -1256,7 +1258,7 @@ func TestPinnedRoleInstructions(t *testing.T) {
 	s.Members[0].Version = 4
 	s.Members[0].Instructions = "This is version 4's way of reading a pod."
 	c := customCouncilWith(t, s, "creator")
-	got := memberSystem(c.members[0], factsOf("creator", testFacts("scout", "teknoir-demo"), "Anders"), "creator", testBook())
+	got := memberSystem(c.members[0], factsOf("creator", testFacts("scout", "teknoir-demo"), "Anders"), "creator", false, testBook())
 	if !strings.Contains(got, "This is version 4's way of reading a pod.") {
 		t.Errorf("the pinned role's instructions are not in its prompt:\n%s", got)
 	}
@@ -1612,7 +1614,7 @@ func TestUnknownPlanSlug(t *testing.T) {
 	if !results[0].report.partial {
 		t.Error("the report of a slug the council has not is not marked partial")
 	}
-	if need, why := needCritique(false, false, false, results); !need || why != "incomplete" {
+	if need, why := needCritique(false, false, false, results, nil); !need || why != "incomplete" {
 		t.Errorf("needCritique = %v, %q, want true, \"incomplete\"", need, why)
 	}
 	p := wp.poster.(*fakePoster)
@@ -1826,7 +1828,7 @@ func TestLeadOwnSkills(t *testing.T) {
 			t.Errorf("the %s digest is not the lead's own guides:\n%s", what, sys)
 		}
 	}
-	if got := readSkillEnum(t, routeLocalTools(c, c.lead, modeCouncil)); !slices.Equal(got, []string{"teknoir-debug"}) {
+	if got := readSkillEnum(t, (&turn{council: c}).routeLocalTools(c.lead, modeCouncil)); !slices.Equal(got, []string{"teknoir-debug"}) {
 		t.Errorf("the lead's read_skill enum = %v", got)
 	}
 }

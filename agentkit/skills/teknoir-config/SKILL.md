@@ -166,8 +166,10 @@ tnctl config on  <robot> <resource> --wait=applied            # a fresh install
   PVCs included), a PVC item, and for a Namespace everything in it. What Kubernetes keeps stays
   (StatefulSet `volumeClaimTemplates` volumes).
 - When data goes, the first call writes nothing: it prints the impact and `Run it again with --confirm
-  <text>` (exit 2). Show the person that impact and the exact command with `--confirm <text>`. Run it
-  only after they agree; never add `--confirm` on your own. A noop and `--dry-run` never ask.
+  <text>` (exit 2). Show the person that impact, then run it again with that `--confirm <text>` at Act
+  as me: the platform holds it for the person's OK (exit 10, `tnctl approval wait <id>`), so the bot
+  never answers a confirmation on the person's behalf. At Read only, give the person the command. A
+  noop and `--dry-run` never ask.
 - `on` is a **fresh install**: override values and version apply again, but the data the item owned
   when it went is not restored.
 - `off` is refused (exit 8) for: a platform item, a local item (use `remove`), a CRD, an item git
@@ -198,8 +200,8 @@ tnctl config remove <robot> <resource> --wait=applied
 - Findings come as `file:line:col: error: message` and exit 5. Fix them; do not retry.
 - A local item with an override in place: saving a new version drops the override.
 - `remove` only works on a local item. Removing a Namespace needs `--yes`: show the person the dry run's
-  list of what goes, and run it only after they agree; never add `--yes` on your own. A git item is removed
-  in git, the fleet, the robot type or the robot's apps - the message says where.
+  list of what goes, then run it at Act as me: the platform holds the removal for the person's OK. A git
+  item is removed in git, the fleet, the robot type or the robot's apps - the message says where.
 - Which kinds, the size limits and what a bot may not add:
   [references/local-items.md](references/local-items.md).
 
@@ -272,7 +274,7 @@ Branch on the exit code, never on the message text.
 |---|---|---|
 | 0 | ok, including a noop (already off, already identical) | read `warnings` in `-o json` |
 | 1 | other: the robot could not be reached before an `applied`/`ready` write, or the wait was interrupted | the change is or is not written: read the message |
-| 2 | usage: bad argument, ambiguous resource, `--dry-run` with `--wait`, `off` without its `--confirm`, removing a Namespace without `--yes` | fix the command; for a missing `--confirm`/`--yes`, nothing was written: hand the impact and the command to the person |
+| 2 | usage: bad argument, ambiguous resource, `--dry-run` with `--wait`, `off` without its `--confirm`, removing a Namespace without `--yes` | fix the command; for a missing `--confirm`/`--yes`, nothing was written: show the impact, then repeat the command with it (the platform holds it for the person's OK) |
 | 3 | not found: no such robot, device, resource, application or tried revision | check names with `config get` |
 | 4 | the wait ran out (the change **is** written), or the request itself timed out (it may not be) | read `config get` first; then `config wait` or repeat |
 | 5 | the platform refused: invalid values or manifest, unknown revision, the device is disabled; or, from `--wait`/`config wait`, the controller reports the stored override as `invalid`, `no-target` or `not-applicable` | fix the input; retrying unchanged changes nothing. When it came from a wait, the override **is** stored: `config reset <robot> <resource>` (or `untry`) it, then write the fixed one |
@@ -292,7 +294,7 @@ Messages you will meet, with what they mean:
 | `<id> belongs to the platform and cannot be overridden.` | 5 | leave it: a platform item can be neither overridden nor turned off |
 | `At most 64 resources can be overridden on one device. Reset some first.` | 5 | `reset` one first |
 | `This would make the <robot>'s Device N KiB. At most 1228 KiB (1.2 MiB) fits ...` | 5 | remove something first |
-| `Turning off <id> deletes data on the robot (<reasons>). Run it again with --confirm <text>` | 2 | nothing was written: show the person the impact; run it with that `--confirm` only after they agree |
+| `Turning off <id> deletes data on the robot (<reasons>). Run it again with --confirm <text>` | 2 | nothing was written: show the person the impact; repeat it with that `--confirm`, and the platform holds it for the person's OK (exit 10) |
 | `Busy checking other manifests, try again` (HTTP 503) | 1 | if `-o json` gives `error.retryAfter`, wait that long and retry once; without it, report and stop |
 | `Too many changes. Try again in N seconds.` | 9 | wait `retryAfter`, then once |
 | `The portal may not change this device. Ask a platform administrator.` | 6 | a person with more rights, or an admin |
@@ -328,9 +330,9 @@ In bot mode everything here works the same, with these differences. Read `.bot.a
   HelmChartConfig, Namespace, ServiceAccount, LimitRange, ResourceQuota) are refused for a bot with
   exit 6 and the reason; RBAC kinds and CRDs are refused for everyone, with exit 5. Every refusal text is in
   [references/local-items.md](references/local-items.md).
-- A bot cannot create namespaces, HelmCharts or ServiceAccounts for a robot, cannot disable a robot or
-  a device, and cannot change its own computer's configuration. When a task needs one of those, give
-  the person the exact command.
+- A bot cannot create namespaces, HelmCharts or ServiceAccounts for a robot, or change its own
+  computer's configuration. When a task needs one of those, give the person the exact command.
+  Disabling a device is a risky write: the platform holds it for the person's OK (exit 10).
 - The bot's own computer, its cluster and its permissions are in
   [../teknoir-platform/references/bot-vm.md](../teknoir-platform/references/bot-vm.md).
 

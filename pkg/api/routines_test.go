@@ -123,6 +123,45 @@ func TestRoutineGetRoute(t *testing.T) {
 	}
 }
 
+// TestRoutineMayChangeDecode checks "Can make changes" and whether it acts now: a hub that sends
+// them, one that leaves them out (an older hub: false and nil), and an on setting that cannot act.
+func TestRoutineMayChangeDecode(t *testing.T) {
+	var calls []routineCall
+	f := routineServer(t, 200, `{"routine":{"id":"rout_1","name":"fleet-digest","state":"active",`+
+		`"mayChange":true,"mayChangeActive":{"on":false,"reason":"The bot is no longer at Act as me."}}}`, &calls)
+	d, _, err := f.Routine(context.Background(), "scout", "fleet-digest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.MayChange || d.MayChangeActive == nil || d.MayChangeActive.On {
+		t.Fatalf("mayChange %v, active %+v", d.MayChange, d.MayChangeActive)
+	}
+	if d.MayChangeActive.Reason == nil || *d.MayChangeActive.Reason != "The bot is no longer at Act as me." {
+		t.Errorf("reason %v", d.MayChangeActive.Reason)
+	}
+
+	// An older hub sends neither: false, and no active block.
+	f = routineServer(t, 200, `{"routine":{"id":"rout_1","name":"fleet-digest","state":"active"}}`, &calls)
+	d, _, err = f.Routine(context.Background(), "scout", "fleet-digest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.MayChange || d.MayChangeActive != nil {
+		t.Errorf("an older hub gave mayChange %v, active %+v", d.MayChange, d.MayChangeActive)
+	}
+
+	// On and acting: the reason is null.
+	f = routineServer(t, 200, `{"routine":{"id":"rout_1","name":"fleet-digest","state":"active",`+
+		`"mayChange":true,"mayChangeActive":{"on":true,"reason":null}}}`, &calls)
+	d, _, err = f.Routine(context.Background(), "scout", "fleet-digest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.MayChange || d.MayChangeActive == nil || !d.MayChangeActive.On || d.MayChangeActive.Reason != nil {
+		t.Errorf("mayChange %v, active %+v", d.MayChange, d.MayChangeActive)
+	}
+}
+
 // TestRoutinePathsAreEscaped checks a routine name with characters that need escaping in a path.
 func TestRoutinePathsAreEscaped(t *testing.T) {
 	var calls []routineCall

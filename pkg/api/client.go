@@ -122,6 +122,12 @@ func RequestWithBody(ctx context.Context, method, url, token string, body any, r
 
 // doRaw performs the request and returns the raw response body of a 2xx.
 func doRaw(ctx context.Context, method, rawURL, token string, body any) (json.RawMessage, error) {
+	return doRawHeaders(ctx, method, rawURL, token, nil, body)
+}
+
+// doRawHeaders is doRaw with headers of the caller's own (a bot's turn, claim, member and intent).
+// The caller's headers are set after the fixed ones and never replace the bearer token.
+func doRawHeaders(ctx context.Context, method, rawURL, token string, header http.Header, body any) (json.RawMessage, error) {
 	debugf("Request: %s %s", method, rawURL)
 
 	var bodyReader io.Reader
@@ -146,6 +152,11 @@ func doRaw(ctx context.Context, method, rawURL, token string, body any) (json.Ra
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", UserAgent())
+	for k, vs := range header {
+		for _, v := range vs {
+			req.Header.Set(k, v)
+		}
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

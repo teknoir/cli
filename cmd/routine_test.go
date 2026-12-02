@@ -31,6 +31,87 @@ const routineDetailBody = `{"routine":{"id":"rout_1","name":"fleet-digest","disp
 "dstNote":null,"versions":[{"version":2,"createdBy":"a@x","createdAt":1}],"createdBy":"a@x","updatedBy":"a@x","updatedAt":2,
 "templateRef":null,"warnings":[]}}`
 
+// routineDetailWith inserts hub fields the base detail body does not carry, before its unread count.
+func routineDetailWith(extra string) string {
+	return strings.Replace(routineDetailBody, `"notify":"never",`, `"notify":"never",`+extra+`,`, 1)
+}
+
+// A routine that may make changes sends mayChange in its spec PUT (the draft route does not take it);
+// the draft itself carries no mayChange, and the dry run says the routine will make changes.
+func TestRoutineCreateMayChange(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/draft", 200, `{"name":"fleet-digest","spec":{"displayName":"Fleet digest",
+"prompt":"Raise the replicas to three.","schedule":{"kind":"cron","cron":"0 6 * * 1-5","timeZone":"Europe/Stockholm","catchUp":"latest"},
+"budget":{"maxTokens":250000},"notify":"always","expiresInDays":30,"council":{"rosterId":null,"members":null},"templateRef":null},
+"nextRuns":[],"dstNote":null,"estimate":{"tokensPerRun":250000,"perDay":250000,"poolShare":0.2,"source":"budget"},"warnings":[],"fields":[]}`)
+	p.on("PUT", "/bots/scout/routines/fleet-digest", 200, `{"routine":`+routineViewBody+`,"action":"created"}`)
+	out, errs, err := routineArgs(t, p.env(t), "create", "fleet-digest", "--bot", "scout",
+		"--prompt", "Raise the replicas to three.", "--cron", "0 6 * * 1-5", "--may-change")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if !strings.Contains(out, "may change: yes\n") {
+		t.Errorf("stdout %s", out)
+	}
+	draft := p.seen("POST", "/bots/scout/routines/draft")[0]
+	if strings.Contains(draft.Body, "mayChange") {
+		t.Errorf("the draft request carries mayChange: %s", draft.Body)
+	}
+	put := p.seen("PUT", "/bots/scout/routines/fleet-digest")[0]
+	if !strings.Contains(put.Body, `"mayChange":true`) {
+		t.Errorf("the PUT does not carry mayChange: %s", put.Body)
+	}
+	wantReqs(t, p, "POST /bots/scout/routines/draft", "PUT /bots/scout/routines/fleet-digest")
+}
+
+// A routine without --may-change sends no mayChange: the hub's own default is false.
+func TestRoutineCreateWithoutMayChange(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/draft", 200, `{"name":"fleet-digest","spec":{"displayName":"Fleet digest",
+"prompt":"Summarize yesterday.","schedule":{"kind":"cron","cron":"0 6 * * 1-5","timeZone":"Europe/Stockholm","catchUp":"latest"},
+"budget":{"maxTokens":250000},"notify":"always","expiresInDays":30,"council":{"rosterId":null,"members":null},"templateRef":null},
+"nextRuns":[],"dstNote":null,"estimate":{"tokensPerRun":250000,"perDay":250000,"poolShare":0.2,"source":"budget"},"warnings":[],"fields":[]}`)
+	p.on("PUT", "/bots/scout/routines/fleet-digest", 200, `{"routine":`+routineViewBody+`,"action":"created"}`)
+	out, errs, err := routineArgs(t, p.env(t), "create", "fleet-digest", "--bot", "scout",
+		"--prompt", "Summarize yesterday.", "--cron", "0 6 * * 1-5")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if strings.Contains(out, "may change") {
+		t.Errorf("stdout names may change: %s", out)
+	}
+	put := p.seen("PUT", "/bots/scout/routines/fleet-digest")[0]
+	if strings.Contains(put.Body, "mayChange") {
+		t.Errorf("the PUT carries mayChange: %s", put.Body)
+	}
+}
+
+// A bot below Act as me may not run a routine that makes changes: the hub's needs_creator sentence,
+// exit 5.
+func TestRoutineCreateMayChangeNeedsCreator(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/draft", 200, `{"name":"fleet-digest","spec":{"displayName":"Fleet digest",
+"prompt":"Raise the replicas.","schedule":{"kind":"cron","cron":"0 6 * * 1-5","timeZone":"Europe/Stockholm","catchUp":"latest"},
+"budget":{"maxTokens":250000},"notify":"always","expiresInDays":30,"council":{"rosterId":null,"members":null},"templateRef":null},
+"nextRuns":[],"dstNote":null,"estimate":{"tokensPerRun":250000,"perDay":250000,"poolShare":0.2,"source":"budget"},"warnings":[],"fields":[]}`)
+	p.on("PUT", "/bots/scout/routines/fleet-digest", 422, `{"code":"needs_creator","message":"Only a bot at Act as me may run routines that make changes.",
+"error":{"name":"needs_creator","message":"Only a bot at Act as me may run routines that make changes."}}`)
+	_, _, err := routineArgs(t, p.env(t), "create", "fleet-digest", "--bot", "scout",
+		"--prompt", "Raise the replicas.", "--cron", "0 6 * * 1-5", "--may-change")
+	if err == nil {
+		t.Fatal("the needs_creator refusal was accepted")
+	}
+	if code := exitCodeOf(err); code != codeRejected {
+		t.Errorf("exit %d, want %d: %v", code, codeRejected, err)
+	}
+	if want := "Only a bot at Act as me may run routines that make changes."; err.Error() != want {
+		t.Errorf("error %q, want %q", err.Error(), want)
+	}
+}
+
 func TestRoutineNeedsBot(t *testing.T) {
 	noBotMode(t)
 	p := newChatAPI(t)
@@ -72,8 +153,8 @@ func TestRoutineList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, errs)
 	}
-	want := "NAME          STATE   SCHEDULE        NEXT                  LAST  TOKENS  OWNER  ATTENTION\n" +
-		"fleet-digest  active  Weekdays 06:00  2030-01-01 10:00 UTC  -     -/-     a@x    -\n"
+	want := "NAME          STATE   SCHEDULE        NEXT                  LAST  TOKENS  OWNER  CHANGES  ATTENTION\n" +
+		"fleet-digest  active  Weekdays 06:00  2030-01-01 10:00 UTC  -     -/-     a@x    -        -\n"
 	if out != want {
 		t.Errorf("stdout:\n%q\nwant:\n%q", out, want)
 	}
@@ -205,6 +286,7 @@ func TestRoutineGet(t *testing.T) {
 		"state:      active\n",
 		"schedule:   Weekdays 06:00 (0 6 * * 1-5, Europe/Stockholm)\n",
 		"council:    Standard · pinned: fleet\n",
+		"may change: no\n",
 		"budget:     250k tokens a run (hard cap 266k)\n",
 		"prompt:     Summarize yesterday's fleet faults.\n",
 		"2030-01-01 10:00 UTC\n",
@@ -227,6 +309,95 @@ func TestRoutineGetJSON(t *testing.T) {
 	}
 	if !strings.Contains(out, `"threadId": "thr_9"`) {
 		t.Errorf("stdout %s", out)
+	}
+}
+
+// routine get shows "Can make changes" as yes or no, and why a routine that may change runs read-only.
+func TestRoutineGetMayChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, extra, want string
+	}{
+		{"off", `"mayChange":false,"mayChangeActive":{"on":false,"reason":null}`, "may change: no\n"},
+		{"on", `"mayChange":true,"mayChangeActive":{"on":true,"reason":null}`, "may change: yes\n"},
+		{"inactive", `"mayChange":true,"mayChangeActive":{"on":false,"reason":"The bot is no longer at Act as me."}`,
+			"may change: yes (runs read-only: The bot is no longer at Act as me.)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			noBotMode(t)
+			p := newChatAPI(t)
+			p.on("GET", "/bots/scout/routines/fleet-digest", 200, routineDetailWith(tc.extra))
+			out, errs, err := routineArgs(t, p.env(t), "get", "fleet-digest", "--bot", "scout")
+			if err != nil {
+				t.Fatalf("%v\n%s", err, errs)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("stdout does not hold %q:\n%s", tc.want, out)
+			}
+			noTrailingSpaces(t, out)
+		})
+	}
+}
+
+// routine list's CHANGES column: "-" for no, "yes", and "read-only" when the setting cannot act now.
+func TestRoutineListMayChange(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	views := []string{
+		strings.Replace(routineViewBody, `"notify":"always",`, `"notify":"always","mayChange":false,"mayChangeActive":{"on":false,"reason":null},`, 1),
+		strings.Replace(routineViewBody, `"notify":"always",`, `"notify":"always","mayChange":true,"mayChangeActive":{"on":true,"reason":null},`, 1),
+		strings.Replace(routineViewBody, `"notify":"always",`, `"notify":"always","mayChange":true,"mayChangeActive":{"on":false,"reason":"The bot's council is older and cannot make changes yet."},`, 1),
+	}
+	p.on("GET", "/bots/scout/routines", 200, `{"routines":[`+strings.Join(views, ",")+`],"summary":{"active":3,"activeLimit":10,
+"runsLastHour":0,"runsPerHourLimit":12,"pool":{"tokensToday":0,"perDay":0,"heldUntil":null},"nextRunAt":null,"attention":0},
+"templates":[],"canCreate":{"ok":true}}`)
+	out, errs, err := routineArgs(t, p.env(t), "list", "--bot", "scout")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("stdout:\n%s", out)
+	}
+	if !strings.Contains(lines[0], "OWNER") || strings.Index(lines[0], "CHANGES") < strings.Index(lines[0], "OWNER") {
+		t.Fatalf("the table has no CHANGES column after OWNER:\n%s", out)
+	}
+	// CHANGES is the cell right after OWNER, whichever way NEXT's time was split.
+	for i, want := range []string{"-", "yes", "read-only"} {
+		fields := strings.Fields(lines[i+1])
+		at := -1
+		for j, f := range fields {
+			if f == "a@x" {
+				at = j
+			}
+		}
+		if at < 0 || at+1 >= len(fields) || fields[at+1] != want {
+			t.Errorf("line %d's CHANGES, want %q in %v:\n%s", i+1, want, fields, out)
+		}
+	}
+}
+
+// An export keeps mayChange as the hub wrote it, and routine apply sends the file as it is.
+func TestRoutineMayChangeExportAndApply(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	const yaml = "apiVersion: council.teknoir.org/v1alpha1\nkind: CouncilRoutine\nmetadata:\n  name: fleet-digest\nspec:\n" +
+		"  bot: scout\n  prompt: Raise the replicas.\n  mayChange: true\n"
+	p.on("GET", "/bots/scout/routines/fleet-digest/export", 200, yaml)
+	out, errs, err := routineArgs(t, p.env(t), "export", "fleet-digest", "--bot", "scout")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if out != yaml {
+		t.Errorf("stdout %q, want %q", out, yaml)
+	}
+	p.on("POST", "/council/apply", 200, applyOK)
+	_, errs, err = routineArgs(t, p.env(t), "apply", "-f", councilFile(t, yaml))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	req := p.seen("POST", "/council/apply")[0]
+	if !strings.Contains(req.Body, "mayChange: true") {
+		t.Errorf("apply body %s", req.Body)
 	}
 }
 

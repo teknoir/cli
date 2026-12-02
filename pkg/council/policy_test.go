@@ -102,7 +102,7 @@ func TestNeedCritique(t *testing.T) {
 			[]memberResult{{report: cleanReport()}, {report: proposalReport()}}, true, "proposal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, why := needCritique(tc.thorough, tc.unattended, tc.truncated, tc.reports)
+			got, why := needCritique(tc.thorough, tc.unattended, tc.truncated, tc.reports, nil)
 			if got != tc.want || why != tc.why {
 				t.Errorf("needCritique(%v, %v, %v, %d reports) = %v, %q, want %v, %q",
 					tc.thorough, tc.unattended, tc.truncated, len(tc.reports), got, why, tc.want, tc.why)

@@ -57,6 +57,14 @@ type RoutineBudget struct {
 	HardCap   int64 `json:"hardCap"`
 }
 
+// RoutineMayChangeActive is whether a routine that may make changes can act now, and why not when it
+// cannot (the bot is no longer at Act as me, or its council is older). Older hubs send neither this
+// nor MayChange.
+type RoutineMayChangeActive struct {
+	On     bool    `json:"on"`
+	Reason *string `json:"reason"`
+}
+
 // RoutineView is one routine as the list shows it, never its prompt.
 type RoutineView struct {
 	ID                  string          `json:"id"`
@@ -76,9 +84,14 @@ type RoutineView struct {
 	Budget              RoutineBudget   `json:"budget"`
 	ExpiresAt           int64           `json:"expiresAt"`
 	Notify              string          `json:"notify"` // always or never
-	Unread              int             `json:"unread"`
-	Version             int             `json:"version"`
-	CanEdit             CouncilCanEdit  `json:"canEdit"`
+	// MayChange is the routine's "Can make changes": it runs at the bot's level, and its risky
+	// changes wait for the owner's OK in Notices. False on an older hub that does not send it.
+	MayChange bool `json:"mayChange"`
+	// MayChangeActive is whether that setting acts now, and why not; nil on an older hub.
+	MayChangeActive *RoutineMayChangeActive `json:"mayChangeActive"`
+	Unread          int                     `json:"unread"`
+	Version         int                     `json:"version"`
+	CanEdit         CouncilCanEdit          `json:"canEdit"`
 }
 
 // RoutineVersion is one saved version of a routine.
