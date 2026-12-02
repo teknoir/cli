@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -492,25 +493,56 @@ func jsonQ(s string) string {
 	return string(b)
 }
 
+// routineRunJSON is one run as the hub sends it: the 202 answer's run is pending with no turn yet
+// (turnId and turnState null).
+func routineRunJSON(id, state, turnID, reason, waitGate string) string {
+	field := func(s string) string {
+		if s == "" {
+			return "null"
+		}
+		return jsonQ(s)
+	}
+	turnState := "null"
+	if turnID != "" {
+		turnState = jsonQ("queued")
+	}
+	return `{"id":` + jsonQ(id) + `,"trigger":"manual","slotAt":null,"missedBefore":0,"attempt":1,"retryOf":null,
+"retryRunId":null,"state":` + jsonQ(state) + `,"turnState":` + turnState + `,"reason":` + field(reason) + `,"class":null,
+"partial":false,"error":null,"turnId":` + field(turnID) + `,"tokens":0,"calls":0,"createdAt":1,"dispatchedAt":null,
+"settledAt":null,"durationMs":null,"requestedBy":null,"waitGate":` + field(waitGate) + `,"roles":[]}`
+}
+
+// routineRunsPage is one list answer with this run in it.
+func routineRunsPage(run string) string { return `{"runs":[` + run + `],"next":null}` }
+
+// fastRoutineStartPoll shortens run --wait's poll for a run that has no turn yet.
+func fastRoutineStartPoll(t *testing.T) {
+	t.Helper()
+	old := routineStartPollInterval
+	routineStartPollInterval = time.Millisecond
+	t.Cleanup(func() { routineStartPollInterval = old })
+}
+
+// The hub only queues the run (pending, no turn); --wait polls until it gets its turn on the second
+// poll, follows it, and exits 0.
 func TestRoutineRunWaitSucceeded(t *testing.T) {
 	noBotMode(t)
 	setTTY(t, false, false)
+	fastRoutineStartPoll(t)
 	p := newChatAPI(t)
-	p.on("POST", "/bots/scout/routines/fleet-digest/run", 202, `{"run":{"id":"run_1","trigger":"manual","slotAt":null,
-"missedBefore":0,"attempt":1,"retryOf":null,"retryRunId":null,"state":"pending","turnState":"queued","reason":null,"class":null,
-"partial":false,"error":null,"turnId":"trn_1","tokens":0,"calls":0,"createdAt":1,"dispatchedAt":null,"settledAt":null,
-"durationMs":null,"requestedBy":null,"waitGate":null,"roles":[]}}`)
+	p.on("POST", "/bots/scout/routines/fleet-digest/run", 202, `{"run":`+routineRunJSON("run_1", "pending", "", "", "")+`}`)
+	p.onSeq("GET", "/bots/scout/routines/fleet-digest/runs",
+		chatReply{200, routineRunsPage(routineRunJSON("run_1", "pending", "", "", ""))},
+		chatReply{200, routineRunsPage(routineRunJSON("run_1", "dispatched", "trn_1", "", ""))},
+		chatReply{200, routineRunsPage(routineRunJSON("run_1", "succeeded", "trn_1", "", ""))})
 	p.on("GET", "/bots/scout/routines/fleet-digest", 200, routineDetailBody)
-	p.on("GET", "/bots/scout/routines/fleet-digest/runs", 200, `{"runs":[{"id":"run_1","trigger":"manual","slotAt":null,
-"missedBefore":0,"attempt":1,"retryOf":null,"retryRunId":null,"state":"succeeded","turnState":null,"reason":null,"class":null,
-"partial":false,"error":null,"turnId":"trn_1","tokens":41000,"calls":6,"createdAt":1,"dispatchedAt":1,"settledAt":2,
-"durationMs":1000,"requestedBy":null,"waitGate":null,"roles":[]}],"next":null}`)
 	routineStream(t, p, "thr_9", "trn_1", "done", "Three faults on line 2.")
 	out, errs, err := routineArgs(t, p.env(t), "run", "fleet-digest", "--bot", "scout", "--wait")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, errs)
 	}
-	if !strings.Contains(out, "run run_1 (turn trn_1)\n") || !strings.Contains(out, "Three faults on line 2.\n") {
+	if !strings.Contains(out, "run run_1 (turn -)\n") || !strings.Contains(out, "run run_1 (turn trn_1)\n") ||
+		!strings.Contains(out, "Three faults on line 2.\n") {
 		t.Errorf("stdout %q", out)
 	}
 }
@@ -518,16 +550,14 @@ func TestRoutineRunWaitSucceeded(t *testing.T) {
 func TestRoutineRunWaitFailed(t *testing.T) {
 	noBotMode(t)
 	setTTY(t, false, false)
+	fastRoutineStartPoll(t)
 	p := newChatAPI(t)
-	p.on("POST", "/bots/scout/routines/fleet-digest/run", 202, `{"run":{"id":"run_1","trigger":"manual","slotAt":null,
-"missedBefore":0,"attempt":1,"retryOf":null,"retryRunId":null,"state":"pending","turnState":"queued","reason":null,"class":null,
-"partial":false,"error":null,"turnId":"trn_1","tokens":0,"calls":0,"createdAt":1,"dispatchedAt":null,"settledAt":null,
-"durationMs":null,"requestedBy":null,"waitGate":null,"roles":[]}}`)
+	p.on("POST", "/bots/scout/routines/fleet-digest/run", 202, `{"run":`+routineRunJSON("run_1", "pending", "", "", "")+`}`)
+	p.onSeq("GET", "/bots/scout/routines/fleet-digest/runs",
+		chatReply{200, routineRunsPage(routineRunJSON("run_1", "pending", "", "", ""))},
+		chatReply{200, routineRunsPage(routineRunJSON("run_1", "dispatched", "trn_1", "", ""))},
+		chatReply{200, routineRunsPage(routineRunJSON("run_1", "failed", "trn_1", "infra", ""))})
 	p.on("GET", "/bots/scout/routines/fleet-digest", 200, routineDetailBody)
-	p.on("GET", "/bots/scout/routines/fleet-digest/runs", 200, `{"runs":[{"id":"run_1","trigger":"manual","slotAt":null,
-"missedBefore":0,"attempt":1,"retryOf":null,"retryRunId":null,"state":"failed","turnState":null,"reason":"infra","class":null,
-"partial":false,"error":{"code":"model_unavailable","message":"x"},"turnId":"trn_1","tokens":0,"calls":1,"createdAt":1,
-"dispatchedAt":1,"settledAt":2,"durationMs":1000,"requestedBy":null,"waitGate":null,"roles":[]}],"next":null}`)
 	routineStream(t, p, "thr_9", "trn_1", "failed", "")
 	_, _, err := routineArgs(t, p.env(t), "run", "fleet-digest", "--bot", "scout", "--wait")
 	if err == nil {
@@ -538,5 +568,65 @@ func TestRoutineRunWaitFailed(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "ended failed: infra") {
 		t.Errorf("error %q", err)
+	}
+}
+
+// A run skipped before it gets a turn exits 1 with its wait gate.
+func TestRoutineRunWaitSkippedBeforeTurn(t *testing.T) {
+	noBotMode(t)
+	setTTY(t, false, false)
+	fastRoutineStartPoll(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/fleet-digest/run", 202, `{"run":`+routineRunJSON("run_1", "pending", "", "", "")+`}`)
+	p.onSeq("GET", "/bots/scout/routines/fleet-digest/runs",
+		chatReply{200, routineRunsPage(routineRunJSON("run_1", "pending", "", "", "bot offline"))},
+		chatReply{200, routineRunsPage(routineRunJSON("run_1", "skipped", "", "", "bot offline"))})
+	_, _, err := routineArgs(t, p.env(t), "run", "fleet-digest", "--bot", "scout", "--wait")
+	if err == nil {
+		t.Fatal("a skipped run exited 0")
+	}
+	if code := exitCodeOf(err); code != codeError {
+		t.Errorf("exit %d, want %d", code, codeError)
+	}
+	if !strings.Contains(err.Error(), "ended skipped: bot offline") {
+		t.Errorf("error %q", err)
+	}
+}
+
+// --timeout bounds the wait for the run to start: exit 4, and the run goes on.
+func TestRoutineRunWaitStartTimeout(t *testing.T) {
+	noBotMode(t)
+	setTTY(t, false, false)
+	fastRoutineStartPoll(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/fleet-digest/run", 202, `{"run":`+routineRunJSON("run_1", "pending", "", "", "")+`}`)
+	p.on("GET", "/bots/scout/routines/fleet-digest/runs", 200, routineRunsPage(routineRunJSON("run_1", "pending", "", "", "")))
+	_, _, err := routineArgs(t, p.env(t), "run", "fleet-digest", "--bot", "scout", "--wait", "--timeout", "5ms")
+	if err == nil {
+		t.Fatal("a run that never started exited 0")
+	}
+	if code := exitCodeOf(err); code != codeTimeout {
+		t.Errorf("exit %d, want %d: %v", code, codeTimeout, err)
+	}
+	if !strings.Contains(err.Error(), "has not started") || !strings.Contains(err.Error(), "tnctl routine runs fleet-digest --bot scout") {
+		t.Errorf("error %q", err)
+	}
+}
+
+// Without --wait, the queued run is printed with no turn and nothing else is asked.
+func TestRoutineRunWithoutWait(t *testing.T) {
+	noBotMode(t)
+	setTTY(t, false, false)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/fleet-digest/run", 202, `{"run":`+routineRunJSON("run_1", "pending", "", "", "")+`}`)
+	out, errs, err := routineArgs(t, p.env(t), "run", "fleet-digest", "--bot", "scout")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if out != "run run_1 (turn -)\n" {
+		t.Errorf("stdout %q", out)
+	}
+	if len(p.reqs) != 1 {
+		t.Errorf("requests sent: %+v", p.reqs)
 	}
 }

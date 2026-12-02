@@ -25,7 +25,7 @@ tnctl routine create <name> --bot <bot> [--template <name>] [--prompt "…" | --
                             [--members <a,b>] [--max-tokens <n>] [--no-notify] [--expires-in <days>] [--dry-run]
 tnctl routine apply -f <file|->
 tnctl routine export <name> --bot <bot> [--version <n>]
-tnctl routine run <name> --bot <bot> [--wait]
+tnctl routine run <name> --bot <bot> [--wait] [--timeout DUR]
 tnctl routine pause <name> --bot <bot>
 tnctl routine resume <name> --bot <bot>
 tnctl routine renew <name> --bot <bot> [--days <n>]
@@ -115,9 +115,12 @@ tnctl routine export fleet-digest --bot scout > fleet-digest.yaml
 
 ## `routine run`
 
-Start a run of a routine now, and print its id and its turn. With `--wait` tnctl follows the turn as
-`tnctl chat` does, prints the answer, and exits 0 when the run succeeded and 1 when it failed, was
-skipped or was cancelled.
+Start a run of a routine now, and print its id and its turn. The hub only queues the run (it is
+`pending` with no turn yet) and a later tick dispatches it, once the bot is online. With `--wait`
+tnctl first waits for the run to start, printing `run <id> (turn <turn>)` when it does; `--timeout`
+bounds that wait (11m by default). Then it follows the turn as `tnctl chat` does, prints the answer,
+and exits 0 when the run succeeded and 1 when it failed, was skipped or was cancelled. A run that ends
+before it gets a turn exits 1 with its state and reason.
 
 ```bash
 tnctl routine run fleet-digest --bot scout --wait
@@ -206,7 +209,7 @@ error first (exit 2); other wrong flags, such as `list` without `--bot`, get the
 | 1 | `run --wait`: the run ended other than succeeded (failed, skipped or cancelled); its state and reason are printed. |
 | 2 | Wrong arguments: a missing `--bot`, a name that is not a routine's name, `--cron` with `--manual`, `--prompt` with `--prompt-file`, a missing schedule or prompt, a `--tz` that is not a zone, an out-of-range `--days`, `--expires-in` or `--max-tokens`, `pause-all` without `--yes`, or `delete` without `--yes` and without a terminal. |
 | 3 | No bot of that name, no such routine, or a bot outside your organisation units; `routines_off`: the hub's routines are turned off. |
-| 4 | `run --wait`: the chat stream ended before the run did; the run goes on, and `tnctl routine runs` reads how it ended. |
+| 4 | `run --wait`: the run did not start within `--timeout` (11m by default), or the chat stream ended before the run did; the run goes on, and `tnctl routine runs` reads how it ended. |
 | 5 | The platform refused the change: `too_soon`, `limit`, `routine_paused`, `run_open`, `run_starting`, `not_owner` or `routine_invalid`, with the hub's own words. |
 | 6 | Not allowed: not logged in or a dead login; `council_edit_not_allowed`, `chat_not_allowed` or `not_admin`; and, inside a TeknoirBot, every `tnctl routine …`. |
 | 8 | `takeover`: someone changed the routine meanwhile; run it again. |

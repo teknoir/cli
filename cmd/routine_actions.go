@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -19,18 +20,24 @@ var errRoutineStreamLost = errors.New("the chat stream ended before the turn did
 
 // ---------- routine run ----------
 
+// defaultRoutineStartTimeout is how long run --wait waits for a queued run to start.
+const defaultRoutineStartTimeout = 11 * time.Minute
+
 func newRoutineRunCmd(e *cliEnv) *cobra.Command {
 	var bot string
 	var wait bool
+	var timeout time.Duration
 	c := &cobra.Command{
 		Use:   "run <name> --bot <bot>",
 		Short: "Run a routine now, and with --wait follow its answer",
 		Long: `Start a run of one of a bot's routines now. tnctl prints the run's id and its turn; with --wait
-it follows the turn as tnctl chat does, prints the answer, and exits 0 when the run succeeded and 1
-when it failed, was skipped or was cancelled.
+it first waits for the run to start (the hub queues the run and a later tick dispatches it, once the
+bot is online), then follows the turn as tnctl chat does, prints the answer, and exits 0 when the run
+succeeded and 1 when it failed, was skipped or was cancelled.
 
-The platform refuses a run that is too soon after the last one, while another run is open, while
-the routine is paused, or when the bot's run limits are used up (exit 5, with the hub's words).`,
+--timeout bounds the wait for the run to start (11m by default): exit 4 when it runs out, and the run
+goes on. The platform refuses a run that is too soon after the last one, while another run is open,
+while the routine is paused, or when the bot's run limits are used up (exit 5, with the hub's words).`,
 		Example: "  tnctl routine run morning-fleet-digest --bot scout --wait\n" +
 			"  tnctl routine run morning-fleet-digest --bot scout",
 		SilenceUsage: true,
@@ -51,21 +58,109 @@ the routine is paused, or when the bot's run limits are used up (exit 5, with th
 			if err != nil {
 				return routineError(err)
 			}
+			turnID := ""
 			turn := "-"
 			if run.TurnID != nil && *run.TurnID != "" {
-				turn = escapeLine(*run.TurnID)
+				turnID = *run.TurnID
+				turn = escapeLine(turnID)
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "run %s (turn %s)\n", escapeLine(run.ID), turn)
-			if !wait || run.TurnID == nil || *run.TurnID == "" {
+			if !wait {
 				return nil
 			}
-			return runRoutineWait(cmd, fl, bot, name, run.ID, *run.TurnID)
+			if turnID == "" {
+				// The hub only queues the run (a pending run has no turn); a later tick dispatches it.
+				if turnID, err = waitRoutineStart(cmd, e, fl, bot, name, run.ID, timeout); err != nil {
+					return err
+				}
+				if turnID == "" {
+					return nil // settled without a turn: a success that needed none
+				}
+			}
+			return runRoutineWait(cmd, fl, bot, name, run.ID, turnID)
 		},
 	}
 	c.Flags().StringVar(&bot, "bot", "", "the TeknoirBot whose routine to run")
-	c.Flags().BoolVar(&wait, "wait", false, "follow the run's turn, print its answer and exit by its outcome")
+	c.Flags().BoolVar(&wait, "wait", false, "wait for the run to start, follow its turn, print its answer and exit by its outcome")
+	c.Flags().DurationVar(&timeout, "timeout", defaultRoutineStartTimeout, "how long --wait waits for the run to start (exit code 4 when it runs out)")
 	return c
+}
+
+// routineStartPollInterval is how often run --wait polls a queued run for its turn; tests shorten it.
+var routineStartPollInterval = 3 * time.Second
+
+// waitRoutineStart polls a run the hub only queued until it gets a turn, reporting the turn's id, or
+// the run's own end (invoked before it would start) as exit 1. A run that settles succeeded without a
+// turn returns "", nil. A run that drops out of the newest page is an error.
+func waitRoutineStart(cmd *cobra.Command, e *cliEnv, fl *api.Fleet, bot, name, runID string, timeout time.Duration) (string, error) {
+	ctx := cmd.Context()
+	deadline := e.clock().Add(timeout)
+	for {
+		if !e.clock().Before(deadline) {
+			return "", newErr(codeTimeout, "the run %s has not started yet; it goes on: tnctl routine runs %s --bot %s",
+				escapeLine(runID), escapeLine(name), escapeLine(bot))
+		}
+		pause := routineStartPollInterval
+		if left := deadline.Sub(e.clock()); left < pause {
+			pause = left
+		}
+		if err := e.sleepFor(ctx, pause); err != nil {
+			return "", newErr(codeError, "interrupted while waiting for the run %s to start; it goes on: tnctl routine runs %s --bot %s",
+				escapeLine(runID), escapeLine(name), escapeLine(bot))
+		}
+		runs, _, err := fl.RoutineRuns(ctx, bot, name, 20, "")
+		if err != nil {
+			return "", routineError(err)
+		}
+		var run *api.RunView
+		for i := range runs.Runs {
+			if runs.Runs[i].ID == runID {
+				run = &runs.Runs[i]
+				break
+			}
+		}
+		if run == nil {
+			return "", newErr(codeError, "the run %s is no longer among the newest runs of %s: tnctl routine runs %s --bot %s",
+				escapeLine(runID), escapeLine(name), escapeLine(name), escapeLine(bot))
+		}
+		if run.TurnID != nil && *run.TurnID != "" {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "run %s (turn %s)\n", escapeLine(run.ID), escapeLine(*run.TurnID))
+			return *run.TurnID, nil
+		}
+		if !routineRunAwaitingTurn(run.State) {
+			return "", routineRunEndedBeforeTurn(run)
+		}
+	}
+}
+
+// routineRunAwaitingTurn reports whether a run may still get a turn: pending, or dispatched.
+func routineRunAwaitingTurn(state string) bool {
+	return state == "pending" || state == "dispatched"
+}
+
+// routineRunEndedBeforeTurn turns a run that settled without a turn into the command's exit: nil for
+// a success that needed no turn, and exit 1 with the run's state and why (its reason, its wait gate or
+// its error) for any other.
+func routineRunEndedBeforeTurn(run *api.RunView) error {
+	if run.State == "succeeded" {
+		return nil
+	}
+	detail := ""
+	switch {
+	case run.Reason != nil && *run.Reason != "":
+		detail = escapeLine(*run.Reason)
+	case run.WaitGate != nil && *run.WaitGate != "":
+		detail = escapeLine(*run.WaitGate)
+	case run.Error != nil && run.Error.Message != "":
+		detail = terminalText(cleanBotText(run.Error.Message))
+	case run.Error != nil && run.Error.Code != "":
+		detail = escapeLine(run.Error.Code)
+	}
+	if detail != "" {
+		return newErr(codeError, "the run %s ended %s: %s", escapeLine(run.ID), escapeLine(run.State), detail)
+	}
+	return newErr(codeError, "the run %s ended %s", escapeLine(run.ID), escapeLine(run.State))
 }
 
 // runRoutineWait follows the turn of a run the hub started and exits by the run's outcome.
