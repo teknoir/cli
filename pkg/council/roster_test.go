@@ -443,14 +443,16 @@ func TestNewTurnCouncilLegacyIsolation(t *testing.T) {
 	}
 }
 
-// The embedded Standard council decodes, and it is the creator fixture byte for byte.
+// The embedded Standard council decodes, and it is the Stage 2 creator fixture byte for byte: an
+// older hub (proto 1) never offers the act tools, so the legacy council stays as it was before
+// Stage 3 (standard_snapshot_creator_s2.json is the hub's creator fixture of Stage 2, kept here).
 func TestLegacyStandardEmbedded(t *testing.T) {
-	raw, err := os.ReadFile("testdata/standard_snapshot_creator.json")
+	raw, err := os.ReadFile("testdata/standard_snapshot_creator_s2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(legacyStandardJSON, raw) {
-		t.Error("legacy_standard.json is not byte-equal to testdata/standard_snapshot_creator.json")
+		t.Error("legacy_standard.json is not byte-equal to testdata/standard_snapshot_creator_s2.json")
 	}
 	s, err := decodeLegacyStandard()
 	if err != nil {
