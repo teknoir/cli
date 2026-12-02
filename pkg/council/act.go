@@ -102,7 +102,9 @@ func (t *turn) actReads(name string, input json.RawMessage) bool {
 	return readVerbs[path[len(path)-1]]
 }
 
-// runTnctlTool is the run_tnctl tool, whose input is the tnctl arguments after "tnctl".
+// runTnctlTool is the run_tnctl tool, whose input is the tnctl arguments after "tnctl". Strict tool
+// schemas take no length, count or range keywords (the API refuses the request), so the limits are in
+// the descriptions and parseRunTnctl/parseRunHost enforce them.
 func runTnctlTool() anthropic.ToolUnionParam {
 	return anthropic.ToolUnionParam{OfTool: &anthropic.ToolParam{
 		Name:        toolRunTnctl,
@@ -110,12 +112,11 @@ func runTnctlTool() anthropic.ToolUnionParam {
 		InputSchema: anthropic.ToolInputSchemaParam{
 			Properties: map[string]any{
 				"args": map[string]any{
-					"type":     "array",
-					"items":    map[string]any{"type": "string", "minLength": 1, "maxLength": maxActArgBytes},
-					"minItems": 1,
-					"maxItems": maxActArgs,
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": fmt.Sprintf("The tnctl arguments after \"tnctl\": 1 to %d, each 1 to %d bytes.", maxActArgs, maxActArgBytes),
 				},
-				"why": map[string]any{"type": "string", "minLength": 1, "maxLength": maxActWhy},
+				"why": map[string]any{"type": "string", "description": fmt.Sprintf("Why, in one sentence for the person (at most %d bytes).", maxActWhy)},
 			},
 			Required: []string{"args", "why"},
 			ExtraFields: map[string]any{
@@ -133,10 +134,10 @@ func runHostTool() anthropic.ToolUnionParam {
 		Description: anthropic.String("Run one shell command as root on this bot's own computer, through its host agent. Risky commands wait for the person's OK and say so."),
 		InputSchema: anthropic.ToolInputSchemaParam{
 			Properties: map[string]any{
-				"command":    map[string]any{"type": "string", "minLength": 1, "maxLength": maxActCommand},
-				"cwd":        map[string]any{"type": "string", "maxLength": maxActCwd},
-				"timeoutSec": map[string]any{"type": "integer", "minimum": minActTimeout, "maximum": maxActTimeout},
-				"why":        map[string]any{"type": "string", "minLength": 1, "maxLength": maxActWhy},
+				"command":    map[string]any{"type": "string", "description": fmt.Sprintf("The shell command (at most %d bytes).", maxActCommand)},
+				"cwd":        map[string]any{"type": "string", "description": fmt.Sprintf("Working directory (optional, at most %d bytes).", maxActCwd)},
+				"timeoutSec": map[string]any{"type": "integer", "description": fmt.Sprintf("Timeout in seconds (optional, %d to %d).", minActTimeout, maxActTimeout)},
+				"why":        map[string]any{"type": "string", "description": fmt.Sprintf("Why, in one sentence for the person (at most %d bytes).", maxActWhy)},
 			},
 			Required: []string{"command", "why"},
 			ExtraFields: map[string]any{
