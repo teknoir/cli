@@ -240,9 +240,22 @@ func leadTail(c *turnCouncil, book *skillBook) []string {
 	return out
 }
 
+// unattendedLine tells the lead that nobody is watching a routine's turn: it must answer from what
+// it can verify, and never propose a change (design 8, C1 item 3).
+const unattendedLine = "Nobody is reading this live and nobody can answer a question: use what you can verify, mark the rest Unverified, and never propose to change anything yourself."
+
+// leadUnattended is the lead's unattended paragraph, when the turn is a routine's.
+func leadUnattended(c *turnCouncil) []string {
+	if c.unattended() {
+		return []string{unattendedLine}
+	}
+	return nil
+}
+
 // captainRouteSystem is the lead's prompt before it routes or answers.
 func captainRouteSystem(f promptFacts, mode string, c *turnCouncil, book *skillBook) string {
 	out := leadParagraphs(f, c)
+	out = append(out, leadUnattended(c)...)
 	out = append(out, modeRule(mode, c))
 	out = append(out, leadTail(c, book)...)
 	return strings.Join(out, "\n\n")
@@ -254,6 +267,7 @@ const theCouncilHasReported = `The council has reported. Answer the person's que
 // captainAnswerSystem is the lead's prompt once the council has reported.
 func captainAnswerSystem(f promptFacts, c *turnCouncil, book *skillBook) string {
 	out := leadParagraphs(f, c)
+	out = append(out, leadUnattended(c)...)
 	out = append(out, theCouncilHasReported)
 	out = append(out, leadTail(c, book)...)
 	return strings.Join(out, "\n\n")

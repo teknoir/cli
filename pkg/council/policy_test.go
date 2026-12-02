@@ -366,13 +366,14 @@ func TestNoReviewerAutoTurnSkipsTheCritic(t *testing.T) {
 	}
 }
 
-// TestUnattendedTurnRunsTheCritic: the clean auto turn of TestCriticSkippedWhenTheTurnNeedsItNot,
-// on a council that is unattended.
+// TestUnattendedTurnRunsTheCritic: the clean turn of TestCriticSkippedWhenTheTurnNeedsItNot, on a
+// council that is unattended (an unattended turn is always mode council: validateUnattended).
 func TestUnattendedTurnRunsTheCritic(t *testing.T) {
 	work := newWork(kindAsk, "", "how many robots are degraded?")
-	work.Council = customSnapshot(t, func(s *hub.Snapshot) { s.Unattended = true })
+	work.Options.Mode = modeCouncil
+	work.Council = unattendedSnapshot(t)
 	h := goldenHarness(t, work)
-	h.whoamiAt("creator")
+	h.whoamiAt("read")
 	h.model.push(roleRoute, toolStep("tool_use", conveneCall("tu_1", taskOf(slugFleet, "the facts", "x"))))
 	h.model.push(roleFleet, textStep(reportJSON("one robot is degraded"), "end_turn"))
 	h.model.push(roleCritic, textStep(critiqueAnswer(), "end_turn"))

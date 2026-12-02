@@ -540,6 +540,78 @@ func TestValidateSnapshotRules(t *testing.T) {
 	}
 }
 
+// validUnattendedAsk is a routine's ask snapshot: the Standard council at read, thorough, with a
+// reviewer and without its coder member.
+func validUnattendedAsk() *hub.Snapshot {
+	s := validAskSnapshot()
+	s.Thorough = true
+	s.Unattended = true
+	kept := make([]hub.RoleSnapshot, 0, len(s.Members))
+	for _, m := range s.Members {
+		if m.Runtime == runtimeCoder {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	s.Members = kept
+	return s
+}
+
+// TestValidateSnapshotUnattended: an unattended council is read-only (design 8, C1 item 2), and the
+// same content is accepted when the turn is attended.
+func TestValidateSnapshotUnattended(t *testing.T) {
+	names, skills := fakeCatalog()
+	ask := newWork(kindAsk, "", "summarize the fleet")
+	ask.Options.Mode = modeCouncil
+	if err := validateSnapshot(validUnattendedAsk(), ask, names, skills); err != nil {
+		t.Fatalf("a valid unattended snapshot was refused: %v", err)
+	}
+	// The turn's own mode counts, not only the snapshot's thorough flag: auto or quick would let the
+	// lead answer alone.
+	for _, mode := range []string{"", modeAuto, modeQuick} {
+		w := newWork(kindAsk, "", "summarize the fleet")
+		w.Options.Mode = mode
+		err := validateSnapshot(validUnattendedAsk(), w, names, skills)
+		if err == nil || !strings.Contains(err.Error(), "mode council") {
+			t.Errorf("mode %q: %v, want the unattended mode refusal", mode, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(s *hub.Snapshot)
+		all  []string
+	}{
+		{"a coder member", func(s *hub.Snapshot) { s.Members = append(s.Members, validAskSnapshot().Members[1]) }, []string{"unattended", "runs code"}},
+		{"a role above read", func(s *hub.Snapshot) { s.Level, s.Lead.Level = "creator", "creator" }, []string{"unattended", "read or below"}},
+		{"no reviewer", func(s *hub.Snapshot) { s.Reviewer = nil }, []string{"unattended", "reviewer"}},
+		{"not thorough", func(s *hub.Snapshot) { s.Thorough = false }, []string{"unattended", "thorough"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := validUnattendedAsk()
+			tc.edit(s)
+			err := validateSnapshot(s, ask, names, skills)
+			if err == nil {
+				t.Fatal("the snapshot was accepted")
+			}
+			for _, want := range tc.all {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the reason %q does not hold %q", err.Error(), want)
+				}
+			}
+		})
+	}
+	// The same content, attended: a coder member, no reviewer and no thorough mode are what the
+	// daemon accepted before C1, and still does.
+	attended := validUnattendedAsk()
+	attended.Unattended = false
+	attended.Thorough = false
+	attended.Reviewer = nil
+	attended.Members = validAskSnapshot().Members
+	if err := validateSnapshot(attended, newWork(kindAsk, "", "summarize the fleet"), names, skills); err != nil {
+		t.Fatalf("the attended snapshot was refused: %v", err)
+	}
+}
+
 // memberTurnWork is a member turn for Fleet.
 func memberTurnWork() *hub.WorkTurn {
 	return newWork(kindMember, "fleet", "which robots are degraded?")

@@ -168,6 +168,12 @@ type Usage struct {
 	CacheRead  int64 `json:"cacheRead"`
 	CacheWrite int64 `json:"cacheWrite"`
 	Ms         int64 `json:"ms"`
+	// Limit is what refused a call of the turn, "calls" or "tokens"; empty when nothing was
+	// refused. It lets the platform settle a partial run exactly (C1, design 4.1).
+	Limit string `json:"limit,omitempty"`
+	// Degraded is why the answer was composed without the model: "model_error", "budget" or "time";
+	// empty when the model wrote the answer. The platform settles the run from it (C1, design 4.1).
+	Degraded string `json:"degraded,omitempty"`
 }
 
 // The event types a council member may emit. Anything else is dropped by Emit: the server's set is

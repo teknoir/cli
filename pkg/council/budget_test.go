@@ -40,6 +40,71 @@ func TestBudgetTokenLine(t *testing.T) {
 	}
 }
 
+// TestBudgetBeginCritique: the unattended Critic's gate does not check tokens (C1, design 5.3,
+// gate check Y3), and one call always stays for the answer; the attended critique keeps begin(false),
+// which refuses once the spend is past the token line.
+func TestBudgetBeginCritique(t *testing.T) {
+	b := newBudget(capsCouncil)
+	b.add(model.Usage{Input: 490_000}) // past 500 000 − 20 000
+	if ok, what := b.begin(false); ok || what != "tokens" {
+		t.Fatalf("the attended critique = %v, %q, want it refused with tokens", ok, what)
+	}
+	if ok, what := b.beginCritique(); !ok {
+		t.Fatalf("the unattended critique was refused with %q", what)
+	}
+	if ok, what := b.begin(true); !ok {
+		t.Fatalf("the answer call was refused with %q", what)
+	}
+
+	// One call always stays for the answer: with three calls, two critiques fit and the third does
+	// not, and the answer still has its call.
+	b = newBudget(caps{calls: 3, tokens: 100_000})
+	for i := 0; i < 2; i++ {
+		if ok, what := b.beginCritique(); !ok {
+			t.Fatalf("critique %d was refused with %q", i+1, what)
+		}
+	}
+	if ok, what := b.beginCritique(); ok || what != "calls" {
+		t.Fatalf("the third critique = %v, %q, want it refused with calls", ok, what)
+	}
+	if ok, what := b.begin(true); !ok {
+		t.Fatalf("the answer call was refused with %q", what)
+	}
+}
+
+// TestBudgetLimitAndDegraded: what refused a call and why the answer was composed are kept for K3
+// (C1, design 8), the first refusal as its limit.
+func TestBudgetLimitAndDegraded(t *testing.T) {
+	b := newBudget(capsQuick)
+	if got := b.limitKind(); got != "" {
+		t.Errorf("limit = %q before any refusal, want none", got)
+	}
+	if ok, _ := b.begin(false); !ok {
+		t.Fatal("a phase call was refused")
+	}
+	if got := b.limitKind(); got != "" {
+		t.Errorf("limit = %q after an allowed call, want none", got)
+	}
+	b.add(model.Usage{Input: 150_000}) // past the quick cap and its reserve
+	if ok, what := b.begin(false); ok || what != "tokens" {
+		t.Fatalf("the phase call = %v, %q, want it refused with tokens", ok, what)
+	}
+	if got := b.limitKind(); got != "tokens" {
+		t.Errorf("limit = %q, want tokens", got)
+	}
+	b.refused("calls")
+	if got := b.limitKind(); got != "tokens" {
+		t.Errorf("limit = %q after a second refusal, want the first (tokens)", got)
+	}
+	if got := b.degradedCause(); got != "" {
+		t.Errorf("degraded = %q before a composed answer, want none", got)
+	}
+	b.degrade("budget")
+	if got := b.degradedCause(); got != "budget" {
+		t.Errorf("degraded = %q, want budget", got)
+	}
+}
+
 func TestBudgetStep(t *testing.T) {
 	b := newBudget(capsMember)
 	if !b.step(model.Usage{Input: 100_000}) {

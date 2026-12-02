@@ -33,6 +33,12 @@ type budget struct {
 	spent  int64
 	use    model.Usage
 	onces  map[string]bool
+	// limit is what refused a call of this turn: "calls" or "tokens". K3 reports it, so the platform
+	// can settle a partial run exactly (C1, design 8). "" while nothing was refused.
+	limit string
+	// degraded is why the answer was composed without the model: "model_error", "budget" or "time".
+	// K3 reports it; "" while the model wrote the answer.
+	degraded string
 }
 
 // newBudget returns the budget of a turn with the caps c.
@@ -44,24 +50,78 @@ func newBudget(c caps) *budget {
 // calls < c.calls-1 and tokens < c.tokens minus the reserve (20 000, or a quarter of the cap when
 // that is less); the answer call (answer true) while calls < c.calls (tokens are not checked for
 // it). An allowed call is counted at once. When it is refused, what is "calls" or "tokens" (the
-// first that refused).
+// first that refused), and the refusal is kept for K3's usage ("limit").
 func (b *budget) begin(answer bool) (ok bool, what string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if answer {
 		if b.calls >= b.c.calls {
+			b.refusedLocked("calls")
 			return false, "calls"
 		}
 	} else {
 		if b.calls >= b.c.calls-1 {
+			b.refusedLocked("calls")
 			return false, "calls"
 		}
 		if b.spent >= b.c.tokens-b.reserveLocked() {
+			b.refusedLocked("tokens")
 			return false, "tokens"
 		}
 	}
 	b.calls++
 	return true, ""
+}
+
+// beginCritique asks for the unattended Critic's call: allowed while calls < c.calls-1, so one call
+// always stays for the answer, and tokens are not checked. A routine's critique is a final call
+// that the proxy admits under the run's hard cap (design 5.3, gate check Y3): the daemon must not
+// refuse it first. An attended turn keeps begin(false).
+func (b *budget) beginCritique() (ok bool, what string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.calls >= b.c.calls-1 {
+		b.refusedLocked("calls")
+		return false, "calls"
+	}
+	b.calls++
+	return true, ""
+}
+
+// refusedLocked records what refused a call of the turn, the first refusal: K3 reports it as
+// "limit".
+func (b *budget) refusedLocked(what string) {
+	if b.limit == "" {
+		b.limit = what
+	}
+}
+
+// refused records a call the proxy refused against a budget ("tokens"): K3 reports it as "limit".
+func (b *budget) refused(what string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refusedLocked(what)
+}
+
+// limitKind is what refused a call of the turn, "" when nothing did.
+func (b *budget) limitKind() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.limit
+}
+
+// degrade records why the answer was composed without the model: K3 reports it as "degraded".
+func (b *budget) degrade(cause string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.degraded = cause
+}
+
+// degradedCause is why the answer was composed without the model, "" when the model wrote it.
+func (b *budget) degradedCause() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.degraded
 }
 
 // reserveLocked is what the phase calls leave for the answer call: 20 000 tokens, or a quarter of the

@@ -194,6 +194,26 @@ func TestStandardGolden(t *testing.T) {
 	}
 }
 
+// TestStandardGoldenUnattended records a routine's turn: an unattended council, thorough at read,
+// without a Coder member. Its request is the only one whose prompts carry the unattended line (C1,
+// item 3); it is compared, and written, on its own.
+func TestStandardGoldenUnattended(t *testing.T) {
+	h := scenarioUnattendedRoutine(t)
+	h.start(t)
+	p := h.waitFinish(t)
+	h.stop(t)
+	if left := h.model.leftover(); len(left) > 0 {
+		t.Fatalf("the fake model was not asked for every scripted answer: %v left over", left)
+	}
+	checkGolden(t, "unattended", goldenDoc{
+		Requests:   recordRequests(t, h.model),
+		CoderTasks: recordCoderTasks(h.coder),
+		ToolCalls:  recordToolCalls(t, h.tools),
+		Events:     recordEvents(t, p),
+		Finish:     recordFinish(p),
+	}, true)
+}
+
 // TestStandardGoldenAccessDrop is the daemon's defence in depth (spec 4.5): a platform that claimed
 // a council at one level and a bot that answers another runs it at the lower one, filtering tools
 // rather than failing the turn. Each scenario is compared to its unchanged file, exactly as the
@@ -553,6 +573,24 @@ func scenarioAutoAnswerAtNone(t *testing.T) *testHarness {
 	h := goldenHarness(t, newWork(kindAsk, "", "how many robots are degraded?"))
 	h.whoamiAt("none")
 	h.model.pushUsed(roleRoute, textStep("I cannot see the robots at this access level", "end_turn"))
+	return h
+}
+
+// scenarioUnattendedRoutine is a routine's turn (design 3.3): an unattended council at read,
+// thorough, with a reviewer and without a Coder member. The Captain convenes Fleet, the Critic reads
+// its report, and the Captain answers.
+func scenarioUnattendedRoutine(t *testing.T) *testHarness {
+	work := newWork(kindAsk, "", "summarize the fleet's health")
+	work.Options.Mode = modeCouncil
+	work.Council = unattendedSnapshot(t)
+	h := goldenHarness(t, work)
+	h.model.pushUsed(roleRoute, toolStep("tool_use", conveneCall("tu_1",
+		taskOf(slugFleet, "the fleet's health", "the routine asks for a summary"))))
+	h.model.pushUsed(roleFleet,
+		toolStep("tool_use", apiCall{id: "tu_call_1", name: "list_robots", input: map[string]any{}}),
+		textStep(reportJSON("one robot is degraded", "tu_call_1"), "end_turn"))
+	h.model.pushUsed(roleCritic, textStep(critiqueAnswer(), "end_turn"))
+	h.model.pushUsed(roleAnswer, textStep("one robot is degraded", "end_turn"))
 	return h
 }
 

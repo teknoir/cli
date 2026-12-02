@@ -113,6 +113,29 @@ func TestCaptainAnswerSystem(t *testing.T) {
 	}
 }
 
+// TestUnattendedLine: a routine's turn tells its lead that nobody reads it, on both of the lead's
+// prompts; an attended turn's prompts do not carry the line.
+func TestUnattendedLine(t *testing.T) {
+	f := factsOf("read", testFacts("bot-two", "team-two"), "Person")
+	attended := stdAskCouncil(t, "read")
+	if strings.Contains(captainRouteSystem(f, "council", attended, testBook()), unattendedLine) ||
+		strings.Contains(captainAnswerSystem(f, attended, testBook()), unattendedLine) {
+		t.Fatal("an attended turn's prompts carry the unattended line")
+	}
+	work := newWork(kindAsk, "", "summarize the fleet")
+	work.Council = unattendedSnapshot(t)
+	c, err := councilFor(t, work, "read")
+	if err != nil {
+		t.Fatalf("newTurnCouncil: %v", err)
+	}
+	if got := captainRouteSystem(f, "council", c, testBook()); !strings.Contains(got, unattendedLine) {
+		t.Error("the unattended route prompt does not carry the unattended line")
+	}
+	if got := captainAnswerSystem(f, c, testBook()); !strings.Contains(got, unattendedLine) {
+		t.Error("the unattended answer prompt does not carry the unattended line")
+	}
+}
+
 func TestFleetSystem(t *testing.T) {
 	f := factsOf("creator", testFacts("bot-three", "team-three"), "Person")
 	got := memberSystem(stdRole(t, "creator", "fleet"), f, "creator", testBook())
