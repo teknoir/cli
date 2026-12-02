@@ -1,8 +1,8 @@
 package cmd
 
-// The council half of tnctl mcp: the five tools a person's own AI agent uses to hand work to a
-// TeknoirBot's council. council_ask and council_run are the only tools of the server that start
-// something on the platform.
+// The council half of tnctl mcp: the six tools a person's own AI agent uses to hand work to a
+// TeknoirBot's council, and to read its routines. council_ask and council_run are the only tools of
+// the server that start something on the platform.
 
 import (
 	"context"
@@ -553,10 +553,12 @@ func (s *councilState) snapshot(t *councilTurn) councilSnapshot {
 
 // ---------- the server's five tools ----------
 
-// addCouncilTools adds council_info, council_roles, council_ask, council_run and council_result to s.
-// st is this server's memory of the conversations it started.
+// addCouncilTools adds council_info, council_roles, council_routines, council_ask, council_run and
+// council_result to s. st is this server's memory of the conversations it started.
 func addCouncilTools(s *mcp.Server, e *cliEnv) {
 	st := newCouncilState()
+
+	addCouncilRoutinesTool(s, e)
 
 	addTool(s, "council_info", "Who may chat with a TeknoirBot and its councils: the bot's state, whether you may chat (and why not), the default council's members with their models, today's token budget, and the bot's councils (council.roster is the default council with its members; council.rosters lists every council by name, for council_run's roster). Call it before council_ask or council_run. "+mcpCouncilPeopleNote,
 		func(ctx context.Context, _ *mcp.CallToolRequest, in mcpCouncilInfoInput) (*mcp.CallToolResult, any, error) {

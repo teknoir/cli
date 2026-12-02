@@ -489,7 +489,7 @@ func newMCPServerWith(e *cliEnv, council bool) *mcp.Server {
 	return newMCPServerOpts(e, mcpServerOptions{Council: council})
 }
 
-// newMCPServerOpts builds the server: the 19 read tools, and with council the five council tools too.
+// newMCPServerOpts builds the server: the 19 read tools, and with council the six council tools too.
 // It calls neither e.fleet nor e.domainFleet: every handler resolves its client on each call, so the
 // server starts without a login and a login made while the agent runs counts on the next call.
 func newMCPServerOpts(e *cliEnv, opts mcpServerOptions) *mcp.Server {
@@ -1004,10 +1004,11 @@ problems, metrics, the MQTT messages of its devices, and the pods, logs and rele
 It runs as whoever tnctl is: your stored login, or the TeknoirBot's key inside a bot.
 
 With --council it also offers council_info, council_roles, council_ask, council_run and
-council_result: they hand work to a TeknoirBot's council, so that your own agent can lead while the
-bot's members do the work, or ask one of the bot's councils to answer. council_ask and council_run
-start work on the bot and spend its token budget; council_info, council_roles and council_result
-only read. --council is for a person's own agent; a TeknoirBot cannot drive a council.
+council_result, which hand work to a TeknoirBot's council, so that your own agent can lead while the
+bot's members do the work, or ask one of the bot's councils to answer, and council_routines, which
+lists the bot's routines with their last runs. council_ask and council_run start work on the bot and
+spend its token budget; council_info, council_roles, council_result and council_routines only read.
+--council is for a person's own agent; a TeknoirBot cannot drive a council.
 
 Nothing else it offers changes anything, and it never writes to stdout but the protocol itself.
 "tnctl agent install --mcp" registers it with the agent.`,
@@ -1024,7 +1025,7 @@ Nothing else it offers changes anything, and it never writes to stdout but the p
 			return runMCPWith(ctx, e, &mcp.StdioTransport{}, council)
 		},
 	}
-	c.Flags().BoolVar(&council, "council", false, "also offer the five council tools: hand work to a TeknoirBot's council (a person's own agent only)")
+	c.Flags().BoolVar(&council, "council", false, "also offer the six council tools: hand work to a TeknoirBot's council, and list its routines (a person's own agent only)")
 	return c
 }
 
