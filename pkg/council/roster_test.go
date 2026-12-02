@@ -88,6 +88,24 @@ func catalogNames(level string) []string {
 	return names(level)
 }
 
+// unattendedSnapshot is the snapshot a routine's turn runs on (design 3.3): the Standard council at
+// read, thorough, with a reviewer and without its coder member, and unattended.
+func unattendedSnapshot(t *testing.T) *hub.Snapshot {
+	t.Helper()
+	s := stdSnapshot(t, "read")
+	s.Thorough = true
+	s.Unattended = true
+	kept := make([]hub.RoleSnapshot, 0, len(s.Members))
+	for _, m := range s.Members {
+		if m.Runtime == runtimeCoder {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	s.Members = kept
+	return s
+}
+
 // customSnapshot decodes the creator snapshot and hands it to edit, which shapes a roster of the
 // test's own. The creator snapshot is the one to start from: a role at creator may run below it
 // after an access drop, which the read and none ones cannot test.

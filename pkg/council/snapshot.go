@@ -161,6 +161,42 @@ func validateSnapshot(s *hub.Snapshot, work *hub.WorkTurn, names func(level stri
 			return err
 		}
 	}
+	if s.Unattended {
+		return validateUnattended(s, work)
+	}
+	return nil
+}
+
+// validateUnattended checks the rules of a routine's turn (design 8, C1 item 2; S6): nobody watches
+// it, so nothing in it may change the platform. The check fails closed, as validateSnapshot does.
+func validateUnattended(s *hub.Snapshot, work *hub.WorkTurn) error {
+	// The turn runs its own mode: a thorough snapshot sent with a quick or auto turn would let the
+	// lead answer alone and skip the reviewer.
+	if work != nil && (work.Kind != kindAsk || modeOf(work) != modeCouncil) {
+		return errors.New("the council is unattended, and an unattended turn is an ask in mode council")
+	}
+	if !s.Thorough {
+		return errors.New("the council is unattended, and an unattended turn is thorough (mode council)")
+	}
+	if s.Reviewer == nil {
+		return errors.New("the council is unattended, and an unattended council has a reviewer")
+	}
+	roles := make([]*hub.RoleSnapshot, 0, len(s.Members)+2)
+	if s.Lead != nil {
+		roles = append(roles, s.Lead)
+	}
+	for i := range s.Members {
+		roles = append(roles, &s.Members[i])
+	}
+	roles = append(roles, s.Reviewer)
+	for _, r := range roles {
+		if r.Runtime == runtimeCoder {
+			return fmt.Errorf("%s: the council is unattended, and an unattended council has no member that runs code", roleLabel(r.Kind, r))
+		}
+		if levelRank(r.Level) > levelRank("read") {
+			return fmt.Errorf("%s: level is %q, and every role of an unattended council runs at read or below", roleLabel(r.Kind, r), r.Level)
+		}
+	}
 	return nil
 }
 

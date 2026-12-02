@@ -184,6 +184,59 @@ func TestStreamRequestPathAndHeaders(t *testing.T) {
 	}
 }
 
+func TestStreamRoleHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		role string
+		want string
+	}{
+		{"captain", "captain", "captain"},
+		{"a member", "fleet", "fleet"},
+		{"the reviewer", "critic", "critic"},
+		{"an invalid slug", "Fleet 2", ""},
+		{"too long", strings.Repeat("a", 25), ""},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProxy(t, nil)
+			c := newClient(t, p.base(), keyFile(t, "k"))
+			req := simple()
+			req.Role = tc.role
+			if _, _, err := c.Stream(context.Background(), req, nil); err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			if got := p.requests()[0].header.Get("x-teknoir-role"); got != tc.want {
+				t.Errorf("x-teknoir-role = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStreamCallHeader(t *testing.T) {
+	for _, tc := range []struct {
+		call string
+		want string
+	}{
+		{CallPhase, "phase"},
+		{CallFinal, "final"},
+		{"", ""},
+		{"later", ""},
+	} {
+		t.Run(tc.call, func(t *testing.T) {
+			p := newProxy(t, nil)
+			c := newClient(t, p.base(), keyFile(t, "k"))
+			req := simple()
+			req.Call = tc.call
+			if _, _, err := c.Stream(context.Background(), req, nil); err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			if got := p.requests()[0].header.Get("x-teknoir-call"); got != tc.want {
+				t.Errorf("x-teknoir-call = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestStreamTurnHeaderOmittedForBadValue(t *testing.T) {
 	p := newProxy(t, nil)
 	c := newClient(t, p.base(), keyFile(t, "k"))

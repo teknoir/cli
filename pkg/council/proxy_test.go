@@ -2,6 +2,7 @@ package council
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -90,6 +91,23 @@ func proxyErrorWith(t *testing.T, status int, body string, headers map[string]st
 	return serr
 }
 
+// proxyStatusError is the error the SDK reports for an answer with status and body, built without a
+// server: headers are the answer's own, as the proxy sent them.
+func proxyStatusError(t *testing.T, status int, body string, headers map[string]string) error {
+	t.Helper()
+	var ae anthropic.Error
+	if err := json.Unmarshal([]byte(body), &ae); err != nil {
+		t.Fatalf("the error body is not JSON: %v", err)
+	}
+	ae.StatusCode = status
+	h := http.Header{}
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	ae.Response = &http.Response{Header: h}
+	return &ae
+}
+
 // TestModelErrorOutcomeProxy: the proxy's own refusals are told apart from a model that could not
 // be reached, and its message reaches the person.
 func TestModelErrorOutcomeProxy(t *testing.T) {
@@ -131,6 +149,18 @@ func TestModelErrorOutcomeProxy(t *testing.T) {
 			name: "tokens for today", status: http.StatusTooManyRequests,
 			body: `{"type":"error","error":{"type":"rate_limit_error","message":"` + today + `"}}`,
 			code: codeModelBudget, msg: today,
+		},
+		{
+			name: "the day budget, by its header", status: http.StatusTooManyRequests,
+			body:    `{"type":"error","error":{"type":"rate_limit_error","message":"This bot spent its daily budget."}}`,
+			headers: map[string]string{"x-teknoir-budget": "day", "x-should-retry": "false"},
+			code:    codeModelBudget, msg: "This bot spent its daily budget.",
+		},
+		{
+			name: "a 503 that does not rule out a retry", status: http.StatusServiceUnavailable,
+			body:    `{"type":"error","error":{"type":"api_error","message":"Routine metering is unavailable."}}`,
+			headers: retried,
+			code:    codeModelError, msg: "The model could not be reached (status 503): Routine metering is unavailable.",
 		},
 		{
 			name: "busy", status: http.StatusTooManyRequests,

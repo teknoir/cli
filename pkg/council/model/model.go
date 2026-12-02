@@ -30,11 +30,31 @@ const (
 // MaxTokensLimit is the largest answer the council asks for.
 const MaxTokensLimit = 32000
 
-// turnHeader carries the council turn a request belongs to, so the platform's logs show it.
-const turnHeader = "x-teknoir-turn"
+// The headers a request carries, so that the platform's logs and its budget can tell one call of a
+// turn from another.
+const (
+	// turnHeader is the council turn a request belongs to.
+	turnHeader = "x-teknoir-turn"
+	// roleHeader is the council role a request is made for: "captain" for the lead, else the role's
+	// slug.
+	roleHeader = "x-teknoir-role"
+	// callHeader is what kind of call a request is: "phase" for a call that gathers or plans, "final"
+	// for one whose answer ends the turn.
+	callHeader = "x-teknoir-call"
+)
 
 // turnPattern is what a turn id must look like to travel in a header.
 var turnPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// rolePattern is what a role slug must look like to travel in a header: the platform's own slug
+// rule, so the two sides agree on what a valid value is.
+var rolePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,23}$`)
+
+// The call kinds a request may carry.
+const (
+	CallPhase = "phase"
+	CallFinal = "final"
+)
 
 // Config is what a model client is built from.
 type Config struct {
@@ -71,6 +91,12 @@ type Request struct {
 	// Turn is the council turn the request belongs to. It is sent as the x-teknoir-turn header when
 	// it is a valid header value, and not sent otherwise.
 	Turn string
+	// Role is the council role the request is made for: "captain" for the lead, else the role's slug.
+	// It is sent as the x-teknoir-role header when it matches the platform's slug rule, and not sent
+	// otherwise.
+	Role string
+	// Call is CallPhase or CallFinal. It is sent as the x-teknoir-call header, and not sent otherwise.
+	Call string
 	// Model is ModelSonnet or ModelHaiku.
 	Model string
 	// Effort is "low", "medium" or "high".
@@ -190,6 +216,12 @@ func (c *Client) Stream(ctx context.Context, req Request, onText func(string)) (
 	var opts []option.RequestOption
 	if turnPattern.MatchString(req.Turn) {
 		opts = append(opts, option.WithHeader(turnHeader, req.Turn))
+	}
+	if rolePattern.MatchString(req.Role) {
+		opts = append(opts, option.WithHeader(roleHeader, req.Role))
+	}
+	if req.Call == CallPhase || req.Call == CallFinal {
+		opts = append(opts, option.WithHeader(callHeader, req.Call))
 	}
 
 	stream := c.client.Messages.NewStreaming(ctx, params, opts...)

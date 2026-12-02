@@ -1205,6 +1205,10 @@ func TestSynthesisModelError(t *testing.T) {
 	if !strings.Contains(res.Final, "(model error)") || !strings.Contains(res.Final, "the fleet's report") {
 		t.Errorf("the composed answer: %q", res.Final)
 	}
+	// A composed answer says in K3 why the model did not write it (C1, item 8).
+	if res.Usage.Degraded != "model_error" {
+		t.Errorf("usage degraded %q, want model_error", res.Usage.Degraded)
+	}
 }
 
 func TestQuickRefusal(t *testing.T) {

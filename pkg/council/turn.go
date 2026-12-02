@@ -85,18 +85,79 @@ func (e *closedError) Error() string { return "turn closed: " + e.reason }
 // errShutdown is the cause of a turn the bot's stop cancelled.
 var errShutdown = errors.New("the bot is shutting down")
 
-// budgetRefusal is a model call the turn's budget did not allow.
-type budgetRefusal struct{ what string }
+// budgetRefusal is a model call the turn's budget did not allow: the daemon's own (proxy nil), or,
+// on a routine's turn, the proxy's 429 against the run (proxy is that error).
+type budgetRefusal struct {
+	what  string
+	proxy error
+}
 
 func (e *budgetRefusal) Error() string { return "budget: " + e.what }
 
-// refusedByBudget is the budget's reason when err is a refusal.
+// refusedByBudget is the budget's reason when err is a refusal: the turn's own, or, on a routine's
+// turn, the proxy's 429 against the run (callGated turns that into a budgetRefusal).
 func refusedByBudget(err error) (string, bool) {
 	var b *budgetRefusal
 	if errors.As(err, &b) {
 		return b.what, true
 	}
 	return "", false
+}
+
+// refusedByProxy reports whether err is the proxy's refusal of a routine's call against the run.
+func refusedByProxy(err error) bool {
+	var b *budgetRefusal
+	return errors.As(err, &b) && b.proxy != nil
+}
+
+// budgetHeader names, in the proxy's 429, the budget that refused a call: "run", "pool" and
+// "teamspace" (a routine's run, its pool, the routines' share of the teamspace cap), "day" and
+// "teamspace-day" (the bot's day budget, the teamspace cap of every source), or "metering".
+const budgetHeader = "x-teknoir-budget"
+
+// proxyBudgetRefusal reports whether err is the proxy's 429 against a routine run's token budget,
+// and which: run, pool and teamspace are the run's ("tokens"). Day refusals are model_budget, and
+// metering unavailability is not a refusal at all. Only a routine's calls can get these.
+func proxyBudgetRefusal(err error) (string, bool) {
+	var ae *anthropic.Error
+	if !errors.As(err, &ae) || ae.StatusCode != http.StatusTooManyRequests {
+		return "", false
+	}
+	switch strings.ToLower(proxyHeader(ae, budgetHeader)) {
+	case "run", "pool", "teamspace":
+		return "tokens", true
+	}
+	return "", false
+}
+
+// dayBudget reports whether an x-teknoir-budget value is a day budget that chat spends too.
+func dayBudget(v string) bool {
+	switch strings.ToLower(v) {
+	case "day", "teamspace-day":
+		return true
+	}
+	return false
+}
+
+// proxyHeader is one header of the proxy's answer, "" when the error carries no response.
+func proxyHeader(ae *anthropic.Error, name string) string {
+	if ae.Response == nil {
+		return ""
+	}
+	return strings.TrimSpace(ae.Response.Header.Get(name))
+}
+
+// msgTurnOver is the proxy's 403 for a council turn that has ended elsewhere (design 5.1, step 2).
+const msgTurnOver = "This council turn is over."
+
+// turnOverError reports whether err is the proxy's 403 for a turn that is over: the turn then ends
+// quietly as closed, not as a rejected model request (C1, item 5).
+func turnOverError(err error) bool {
+	var ae *anthropic.Error
+	if !errors.As(err, &ae) || ae.StatusCode != http.StatusForbidden {
+		return false
+	}
+	return proxyMessage(ae) == msgTurnOver
 }
 
 // outcome is how a turn ends: the state K3 gets and what goes with it.
@@ -132,18 +193,28 @@ func modelErrorOutcome(err error) outcome {
 		msg := proxyMessage(ae)
 		noRetry := noRetry(ae)
 		switch {
-		case ae.StatusCode == http.StatusServiceUnavailable:
-			// A 503 is the proxy saying the bot has no model, or a gateway in front of it saying
-			// it is down: only the proxy's own answer, which carries a message or says not to
-			// retry, is the first.
-			if msg == "" && !noRetry {
-				return failedOutcome(codeModelError, fmt.Sprintf("The model could not be reached (status %d).", ae.StatusCode))
-			}
+		case ae.StatusCode == http.StatusServiceUnavailable && noRetry:
+			// The proxy's own refusal, and it said a retry would not help: the bot has no model.
 			if msg == "" {
 				msg = "The model is not available."
 			}
 			return failedOutcome(codeModelUnavailable, msg)
+		case ae.StatusCode == http.StatusServiceUnavailable:
+			// A 503 without x-should-retry: false is a passing failure — the metering proxy, a
+			// key-read blip, a gateway — whatever its message says: it is retried (C1, item 7).
+			if msg == "" {
+				return failedOutcome(codeModelError, fmt.Sprintf("The model could not be reached (status %d).", ae.StatusCode))
+			}
+			return failedOutcome(codeModelError, fmt.Sprintf("The model could not be reached (status %d): %s", ae.StatusCode, msg))
+		case ae.StatusCode == http.StatusTooManyRequests && dayBudget(proxyHeader(ae, budgetHeader)):
+			// The bot's day budget or the teamspace's (C1, item 4); a routine's run, pool and
+			// teamspace refusals are this run's, and callGated has already taken them.
+			if msg == "" {
+				msg = "This bot used its tokens for today."
+			}
+			return failedOutcome(codeModelBudget, msg)
 		case ae.StatusCode == http.StatusTooManyRequests && strings.Contains(msg, "tokens for today"):
+			// An older hub's day refusal, which carries no x-teknoir-budget header.
 			return failedOutcome(codeModelBudget, msg)
 		case ae.StatusCode == http.StatusTooManyRequests:
 			if msg == "" {
@@ -349,6 +420,12 @@ func (t *turn) finishAt(deadline time.Time, o outcome) {
 	if o.state == stateDone && strings.TrimSpace(o.final) == "" {
 		o.final = t.noAnswer()
 	}
+	// A routine's answer after the run's budget stopped a call says so, whether the model or the
+	// daemon wrote it: the synthesis ran on what was there (design 5.3).
+	if o.state == stateDone && t.council.unattended() && t.budget.limitKind() != "" {
+		marker := "\n\n" + msgBudgetUnverified
+		o.final = cutUTF8(o.final, maxFinal-len(marker), "") + marker
+	}
 	closed := false
 	var ce *closedError
 	if errors.As(context.Cause(t.ctx), &ce) {
@@ -368,13 +445,16 @@ func (t *turn) finishAt(deadline time.Time, o outcome) {
 		t.work.ID, o.state, o.errCode, usage.Calls, t.budget.tokens(), usage.Ms)
 }
 
-// usageNow is the turn's usage so far, with how long the turn has taken.
+// usageNow is the turn's usage so far, with how long the turn has taken and, when they apply, what
+// refused a call and why the answer was composed without the model (C1, design 8).
 func (t *turn) usageNow() hub.Usage {
 	u := t.budget.usage()
 	return hub.Usage{
 		Calls: u.Calls, Input: u.Input, Output: u.Output,
 		CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
-		Ms: t.d.cfg.Now().Sub(t.start).Milliseconds(),
+		Ms:       t.d.cfg.Now().Sub(t.start).Milliseconds(),
+		Limit:    t.budget.limitKind(),
+		Degraded: t.budget.degradedCause(),
 	}
 }
 
@@ -588,6 +668,8 @@ type routeResult struct {
 func (t *turn) route(level string, facts json.RawMessage, mode string) routeResult {
 	lead := t.council.lead
 	req := model.Request{
+		Role:   memberCaptain,
+		Call:   model.CallPhase,
 		Model:  modelID(lead),
 		Effort: effortOf(t.work.Options.Effort, lead.Effort),
 		System: captainRouteSystem(factsOf(level, facts, personOf(t.work)), mode, t.council, t.d.book),
@@ -620,6 +702,12 @@ func (t *turn) route(level string, facts json.RawMessage, mode string) routeResu
 			}
 			if what, refused := refusedByBudget(err); refused {
 				t.emitBudget(what)
+				if rounds == 0 && refusedByProxy(err) {
+					// A routine whose route was refused before it learned anything has no answer to
+					// give: the run fails, and R1 classes it by the proxy's record (design 4.1).
+					o := failedOutcome(codeModelBudget, refusalMessage(err))
+					return routeResult{terminal: &o}
+				}
 				return t.routeAnswer(req)
 			}
 			o := modelErrorOutcome(err)
@@ -813,6 +901,7 @@ func (t *turn) routeAnswer(req model.Request) routeResult {
 	defer cancel()
 	r := req
 	r.ToolChoiceNone = true
+	r.Call = model.CallFinal
 	msg, _, err := t.call(ctx, true, r, t.merge.write)
 	if err != nil {
 		if o, stopped := t.stopped(ctx); stopped {
@@ -820,6 +909,7 @@ func (t *turn) routeAnswer(req model.Request) routeResult {
 		}
 		if t.whyOf(ctx) == whyTime {
 			// The answer call was cut at D + AnswerGrace: there is no text to answer with.
+			t.budget.degrade("time")
 			return routeResult{quick: t.noAnswer()}
 		}
 		if _, refused := refusedByBudget(err); refused {
@@ -909,13 +999,20 @@ func (t *turn) until(at time.Time) time.Duration {
 }
 
 // call makes one model call: it asks the budget, takes a slot, and adds what the call spent. The
-// error is the model's, the budget's refusal, or the context's.
+// error is the model's, the budget's refusal, or the context's. A phase call (answer false) leaves
+// the answer's call; the answer call (answer true) does not check tokens.
 func (t *turn) call(ctx context.Context, answer bool, req model.Request, onText func(string)) (*anthropic.Message, model.Usage, error) {
+	return t.callGated(ctx, func() (bool, string) { return t.budget.begin(answer) }, req, onText)
+}
+
+// callGated is call whose budget gate is given: the unattended Critic asks with beginCritique (C1,
+// design 5.3), every other call with begin.
+func (t *turn) callGated(ctx context.Context, gate func() (bool, string), req model.Request, onText func(string)) (*anthropic.Message, model.Usage, error) {
 	if ctx.Err() != nil {
 		// A call whose phase is already over: it must not start, and it does not spend a call.
 		return nil, model.Usage{}, context.Cause(ctx)
 	}
-	if ok, what := t.budget.begin(answer); !ok {
+	if ok, what := gate(); !ok {
 		return nil, model.Usage{}, &budgetRefusal{what: what}
 	}
 	select {
@@ -932,6 +1029,19 @@ func (t *turn) call(ctx context.Context, answer bool, req model.Request, onText 
 	req.Turn = t.work.ID
 	msg, u, err := t.d.cfg.Model.Stream(ctx, req, onText)
 	t.budget.add(u)
+	if err != nil {
+		// On a routine's turn, a 429 against the run's budget is a budget refusal like the daemon's
+		// own, so the phase stops and K3 reports the limit (C1, items 4 and 8). Chat never gets one.
+		if what, refused := proxyBudgetRefusal(err); refused && t.council.unattended() {
+			t.budget.refused(what)
+			err = &budgetRefusal{what: what, proxy: err}
+		}
+		// The proxy's 403 for a turn that is over ends the turn as closed: the hub already dropped
+		// it, and a failed finish would only fight it (C1, item 5).
+		if turnOverError(err) {
+			t.cancel(&closedError{reason: hub.ClosedTurnClosed})
+		}
+	}
 	return msg, u, err
 }
 
@@ -1429,6 +1539,7 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 	}
 
 	req := model.Request{
+		Role: role.Slug, Call: model.CallPhase,
 		Model: modelID(role), Effort: effort, System: memberSystem(role, factsF, role.runLevel, t.d.book),
 		Messages: t.memberMessages(task), Tools: withLocal(t.d.cfg.Tools.For(role.runLevel, role.Tools), localReadTools(role)...),
 		MaxTokens: 8000, Format: reportSchema,
@@ -1683,7 +1794,12 @@ func (t *turn) critique(reports []memberResult) (critique, *outcome) {
 	}
 
 	rev := t.council.reviewer
+	// A routine's critique is a final call, admitted by the proxy under the run's hard cap, and
+	// the daemon leaves it its call even past the soft cap (C1, design 5.3). An attended turn's
+	// critique is a phase call.
+	unattended := t.council.unattended()
 	req := model.Request{
+		Role: rev.Slug, Call: model.CallPhase,
 		Model:  modelID(rev),
 		Effort: effortOf(t.work.Options.Effort, rev.Effort),
 		System: reviewerSystem(rev),
@@ -1692,7 +1808,12 @@ func (t *turn) critique(reports []memberResult) (critique, *outcome) {
 		},
 		MaxTokens: 16000, Format: critiqueSchema,
 	}
-	msg, _, err := t.call(ctx, false, req, nil)
+	gate := func() (bool, string) { return t.budget.begin(false) }
+	if unattended {
+		req.Call = model.CallFinal
+		gate = t.budget.beginCritique
+	}
+	msg, _, err := t.callGated(ctx, gate, req, nil)
 	if err != nil {
 		if o, stopped := t.stopped(ctx); stopped {
 			return critique{}, &o
@@ -1718,7 +1839,7 @@ func (t *turn) critique(reports []memberResult) (critique, *outcome) {
 		retry.Messages = append(retry.Messages, anthropic.NewUserMessage(anthropic.NewTextBlock(
 			"That was not a valid critique: "+perr.Error()+". Answer again with the critique JSON only.")))
 		retry.ToolChoiceNone = true
-		msg2, _, err2 := t.call(ctx, false, retry, nil)
+		msg2, _, err2 := t.callGated(ctx, gate, retry, nil)
 		switch {
 		case err2 != nil:
 			if o, stopped := t.stopped(ctx); stopped {
@@ -1815,6 +1936,8 @@ func (t *turn) synthesize(level string, facts json.RawMessage, reports []memberR
 
 	lead := t.council.lead
 	req := model.Request{
+		Role:   memberCaptain,
+		Call:   model.CallPhase,
 		Model:  modelID(lead),
 		Effort: effortOf(t.work.Options.Effort, lead.Effort),
 		System: captainAnswerSystem(factsOf(level, facts, personOf(t.work)), t.council, t.d.book),
@@ -1846,6 +1969,9 @@ func (t *turn) synthesize(level string, facts json.RawMessage, reports []memberR
 			if what, refused := refusedByBudget(err); refused {
 				t.emitBudget(what)
 				return t.synthesisAnswer(req, reports)
+			}
+			if o, day := t.dayBudgetOutcome(err); day {
+				return o
 			}
 			return t.composedAnswer("model error", reports)
 		}
@@ -1887,6 +2013,7 @@ func (t *turn) synthesisAnswer(req model.Request, reports []memberResult) outcom
 	defer cancel()
 	r := req
 	r.ToolChoiceNone = true
+	r.Call = model.CallFinal
 	msg, _, err := t.call(ctx, true, r, t.merge.write)
 	if err != nil {
 		if o, stopped := t.stopped(ctx); stopped {
@@ -1897,6 +2024,9 @@ func (t *turn) synthesisAnswer(req model.Request, reports []memberResult) outcom
 		}
 		if _, refused := refusedByBudget(err); refused {
 			return t.composedAnswer("budget", reports)
+		}
+		if o, day := t.dayBudgetOutcome(err); day {
+			return o
 		}
 		return t.composedAnswer("model error", reports)
 	}
@@ -1914,8 +2044,50 @@ func (t *turn) synthesisAnswer(req model.Request, reports []memberResult) outcom
 	return doneOutcome(answer)
 }
 
-// composedAnswer is the answer written without a model: what went wrong, then the reports.
+// msgBudgetUnverified marks a routine's answer after the run's budget stopped a call.
+const msgBudgetUnverified = "Unverified: this run reached its token limit."
+
+// maxFinal is how much of an answer the hub keeps (its MAX_FINAL, in characters; a byte cut here
+// is never longer).
+const maxFinal = 64 * 1024
+
+// dayBudgetOutcome is, on a routine's turn, the failed model_budget outcome of a day-budget
+// refusal: chat spent the day, so the run is classed budget_day rather than a model error that
+// retries and counts (design 4.1). An attended turn composes its answer as before.
+func (t *turn) dayBudgetOutcome(err error) (outcome, bool) {
+	if !t.council.unattended() {
+		return outcome{}, false
+	}
+	if o := modelErrorOutcome(err); o.errCode == codeModelBudget {
+		return o, true
+	}
+	return outcome{}, false
+}
+
+// refusalMessage is the proxy's own words for a refusal, or a plain one.
+func refusalMessage(err error) string {
+	var b *budgetRefusal
+	var ae *anthropic.Error
+	if errors.As(err, &b) && errors.As(b.proxy, &ae) {
+		if msg := proxyMessage(ae); msg != "" {
+			return msg
+		}
+	}
+	return "This routine run reached its token limit."
+}
+
+// composedAnswer is the answer written without a model: what went wrong, then the reports. Its
+// cause is reported in K3's usage as "degraded", so the platform settles the run exactly (C1,
+// design 4.1 and 8).
 func (t *turn) composedAnswer(why string, reports []memberResult) outcome {
+	switch why {
+	case "time":
+		t.budget.degrade("time")
+	case "model error", "no text", "refused":
+		t.budget.degrade("model_error")
+	case "budget":
+		t.budget.degrade("budget")
+	}
 	var b strings.Builder
 	b.WriteString("The " + t.leadName() + " could not write the answer (" + why + "). The members' reports:")
 	for _, r := range reports {

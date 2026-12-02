@@ -71,6 +71,11 @@ type runRole struct {
 	// The promoted Level is the claim-time ceiling: only validateSnapshot (via validateRole) and newTurnCouncil (via legacyRole) read it.
 }
 
+// unattended reports whether the turn is a routine's: nobody watches it, and it may change nothing.
+func (c *turnCouncil) unattended() bool {
+	return c != nil && c.snap != nil && c.snap.Unattended
+}
+
 // newTurnCouncil is the council a turn runs: the one it was sent, or the embedded Standard council
 // rebuilt for this turn. botLevel is the bot's own access level, levelOrNone'd here.
 func newTurnCouncil(work *hub.WorkTurn, botLevel string, names func(level string) []string, skills []string) (*turnCouncil, error) {
