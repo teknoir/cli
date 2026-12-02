@@ -198,7 +198,10 @@ tab or with the commands `tnctl council --help` lists, or ask you to run one.
 A bot can have routines: questions its council answers on a schedule. A routine may be set to **Can
 make changes** (only while the bot is at Act as me): it then runs at the bot's level, keeps its Coder,
 and makes the changes its instructions ask for; a risky one waits for the owner's OK in Notices. A
-routine without it runs at read. Read the routines in a terminal, or with the `council_routines` tool:
+routine without it runs at read. The flag is `tnctl routine create --may-change` (a person's
+command); for an existing routine it is `mayChange: true` in the YAML `tnctl routine apply` reads.
+`tnctl routine get` and `list` show it, and `council_routines` returns it as `mayChange` and
+`mayChangeActive`. Read the routines in a terminal, or with the `council_routines` tool:
 
 ```bash
 tnctl routine list --bot <bot> -n <ns> [--json]

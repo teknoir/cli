@@ -137,7 +137,9 @@ var councilErrorCode = map[string]int{
 	"run_open":        codeRejected,
 	"run_starting":    codeRejected,
 	"not_owner":       codeRejected,
-	"routines_off":    codeNotFound,
+	// A routine that makes changes needs the bot at Act as me (the hub answers 422).
+	"needs_creator": codeRejected,
+	"routines_off":  codeNotFound,
 
 	"not_admin":                codeAuth,
 	"council_edit_not_allowed": codeAuth,

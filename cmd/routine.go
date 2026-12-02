@@ -208,6 +208,34 @@ func routineState(v api.RoutineView) string {
 	return state
 }
 
+// routineMayChangeText is a routine's "Can make changes" for routine get: yes or no, and when the
+// setting is on but cannot act now, why it runs read-only.
+func routineMayChangeText(v api.RoutineView) string {
+	if !v.MayChange {
+		return "no"
+	}
+	if v.MayChangeActive != nil && !v.MayChangeActive.On {
+		if v.MayChangeActive.Reason != nil && *v.MayChangeActive.Reason != "" {
+			return "yes (runs read-only: " + escapeLine(*v.MayChangeActive.Reason) + ")"
+		}
+		return "yes (runs read-only)"
+	}
+	return "yes"
+}
+
+// routineMayChangeCell is the LIST's CHANGES cell: "-" when the routine does not make changes, "yes"
+// when it may, "read-only" when it may but cannot act now (the bot left Act as me, or its council is
+// older).
+func routineMayChangeCell(v api.RoutineView) string {
+	if !v.MayChange {
+		return "-"
+	}
+	if v.MayChangeActive != nil && !v.MayChangeActive.On {
+		return "read-only"
+	}
+	return "yes"
+}
+
 // routineCouncilText is a routine's council: the roster's display name, the pinned members, or the
 // bot's default.
 func routineCouncilText(c api.RoutineCouncil) string {
@@ -305,12 +333,12 @@ func printRoutineList(out, errw io.Writer, l *api.RoutinesList, bot string) erro
 		return nil
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintf(tw, "NAME\tSTATE\tSCHEDULE\tNEXT\tLAST\tTOKENS\tOWNER\tATTENTION\n")
+	_, _ = fmt.Fprintf(tw, "NAME\tSTATE\tSCHEDULE\tNEXT\tLAST\tTOKENS\tOWNER\tCHANGES\tATTENTION\n")
 	for _, v := range l.Routines {
 		tokens := routineTokenOr(v.Tokens.LastRun) + "/" + routineTokenOr(v.Tokens.Avg10)
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", councilCell(v.Name), routineState(v),
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", councilCell(v.Name), routineState(v),
 			councilCell(routineScheduleText(v.Schedule)), routineNextRun(v.NextRunAt), councilCell(routineLastRun(v.LastRun)),
-			tokens, routineOwner(v.Owner), councilCell(routineAttention(v)))
+			tokens, routineOwner(v.Owner), routineMayChangeCell(v), councilCell(routineAttention(v)))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -402,6 +430,7 @@ func printRoutineGet(out io.Writer, d *api.RoutineDetail) {
 	}
 	line("schedule", schedule)
 	line("council", routineCouncilText(d.Council))
+	line("may change", routineMayChangeText(d.RoutineView))
 	line("next run", routineNextRun(d.NextRunAt))
 	if len(d.NextRuns) == 0 {
 		line("next runs", "-")
@@ -481,7 +510,7 @@ without it. Edit it and write it back with tnctl routine apply -f (the same as t
 // routineCreateFlags are routine create's flags.
 type routineCreateFlags struct {
 	bot, template, prompt, promptFile, cron, tz, roster, members string
-	manual, noNotify, dryRun                                     bool
+	manual, noNotify, dryRun, mayChange                          bool
 	maxTokens, expiresIn                                         int
 }
 
@@ -498,6 +527,10 @@ and saves it unless --dry-run.
 A routine needs a prompt of at most 4000 characters, or a premade template that brings one; exactly
 one of --cron and --manual. A routine's council needs a reviewer (routines never run the Coder).
 Routines stop at their expiry (--expires-in days, 30 by default); renew one with tnctl routine renew.
+
+--may-change is the routine's Can make changes: it runs at the bot's level and makes the changes its
+prompt asks for, and a risky one waits for your OK in Notices. Only a bot at Act as me may run one,
+so the platform refuses it otherwise.
 
 The platform may refuse a field: tnctl prints each one as path: message and exits 5.`,
 		Example: "  tnctl routine create fleet-digest --bot scout --prompt \"Summarize yesterday's fleet faults\" --cron \"0 6 * * 1-5\" --tz Europe/Stockholm\n" +
@@ -519,6 +552,8 @@ The platform may refuse a field: tnctl prints each one as path: message and exit
 	c.Flags().StringVar(&f.members, "members", "", "pin these council members, comma separated")
 	c.Flags().IntVar(&f.maxTokens, "max-tokens", 0, "the routine's soft token cap for one run (default: the platform's 250000)")
 	c.Flags().BoolVar(&f.noNotify, "no-notify", false, "never send notices about its runs")
+	c.Flags().BoolVar(&f.mayChange, "may-change", false,
+		"let the routine make changes with the bot's access (Act as me only); risky changes wait for your OK in Notices")
 	c.Flags().IntVar(&f.expiresIn, "expires-in", 0, "days until it stops (default: 30; 1 to 90)")
 	c.Flags().BoolVar(&f.dryRun, "dry-run", false, "print the draft and write nothing")
 	return c
@@ -623,19 +658,24 @@ func runRoutineCreate(cmd *cobra.Command, e *cliEnv, name string, f routineCreat
 	if msg := routineDraftFields(d.Fields); msg != "" {
 		return newErr(codeRejected, "%s", msg)
 	}
-	printRoutineDraft(out, errw, d)
+	printRoutineDraft(out, errw, d, f.mayChange)
 	if f.dryRun {
 		_, _ = fmt.Fprintf(errw, "· dry run: nothing was written\n")
 		return nil
 	}
 	spec := d.Spec
-	if f.noNotify || cmd.Flags().Changed("expires-in") {
+	if f.noNotify || cmd.Flags().Changed("expires-in") || f.mayChange {
 		spec, err = routineSpecSet(spec, func(keys map[string]json.RawMessage) {
 			if f.noNotify {
 				keys["notify"] = json.RawMessage(`"never"`)
 			}
 			if cmd.Flags().Changed("expires-in") {
 				keys["expiresInDays"] = json.RawMessage(strconv.Itoa(f.expiresIn))
+			}
+			// The hub's draft route does not take mayChange (a person's "Can make changes"); its spec
+			// PUT does, and it alone decides whether the bot is at Act as me.
+			if f.mayChange {
+				keys["mayChange"] = json.RawMessage(`true`)
 			}
 		})
 		if err != nil {
@@ -672,9 +712,9 @@ func routineDraftFields(fields []api.CouncilField) string {
 	return strings.Join(lines, "\n")
 }
 
-// printRoutineDraft prints a draft: its name, schedule, next runs, daylight-saving note, estimate and
-// the warnings, which go to stderr.
-func printRoutineDraft(out, errw io.Writer, d *api.RoutineDraft) {
+// printRoutineDraft prints a draft: its name, schedule, next runs, daylight-saving note, whether it
+// may make changes (when --may-change asked for that), estimate and the warnings, which go to stderr.
+func printRoutineDraft(out, errw io.Writer, d *api.RoutineDraft, mayChange bool) {
 	line := func(key, value string) { _, _ = fmt.Fprintf(out, "%-12s%s\n", key+":", value) }
 	line("name", escapeLine(d.Name))
 	schedule := api.RoutineSchedule{Kind: "manual"}
@@ -703,6 +743,9 @@ func printRoutineDraft(out, errw io.Writer, d *api.RoutineDraft) {
 	}
 	if d.DSTNote != nil && *d.DSTNote != "" {
 		line("dst", hubText(*d.DSTNote))
+	}
+	if mayChange {
+		line("may change", "yes")
 	}
 	line("estimate", routineEstimateText(d.Estimate))
 	for _, w := range d.Warnings {
