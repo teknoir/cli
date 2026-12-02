@@ -1256,7 +1256,7 @@ func TestPinnedRoleInstructions(t *testing.T) {
 	s.Members[0].Version = 4
 	s.Members[0].Instructions = "This is version 4's way of reading a pod."
 	c := customCouncilWith(t, s, "creator")
-	got := memberSystem(c.members[0], factsOf("creator", testFacts("scout", "teknoir-demo"), "Anders"), "creator", testBook())
+	got := memberSystem(c.members[0], factsOf("creator", testFacts("scout", "teknoir-demo"), "Anders"), "creator", false, testBook())
 	if !strings.Contains(got, "This is version 4's way of reading a pod.") {
 		t.Errorf("the pinned role's instructions are not in its prompt:\n%s", got)
 	}

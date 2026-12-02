@@ -30,11 +30,15 @@ Error: this bot's computer has no host agent yet
 tnctl host run [--timeout 2m] [--cwd /root] -- <command…>
 ```
 
-The command is the words after `--`, joined with single spaces: one word is the command as given.
+The words after `--` are one shell command. One word is sent as it is, so a pipe, a redirect or `&&`
+inside it works; several words are each shell-quoted before they are joined with spaces, so a path
+with a space stays one word. For pipes, redirects or `&&` pass one quoted string:
 
 ```bash
 tnctl host run -- systemctl status k3s
-tnctl host run --timeout 5m --cwd /work -- make build
+tnctl host run -- rm -rf "/tmp/my dir"
+tnctl host run -- 'apt-get update && apt-get install -y jq'
+tnctl host run --timeout 5m --cwd /root -- make build
 ```
 
 ## What it does
@@ -58,10 +62,14 @@ classifies the command:
 - **refused**: the platform's reason (no host access, not an admin, the turn is closed, an
   unattended run, a forbidden path), exit **6**.
 
-The command runs with `nsenter` in a shell, `bash -lc`, working in `--cwd` (absolute, `/root` by
-default), with a minimal environment (`PATH`, `HOME=/root`, `LANG=C.UTF-8`, `TERM=dumb`). `--timeout`
-bounds it (1s to 10m, 2m by default): it gets SIGTERM, then SIGKILL after 5s, and the exit code is
-124. stdout and stderr come back combined; the last 64 KiB are kept, and a note says when more came.
+The command runs under `nsenter` in the host's namespaces, with `bash -lc`, working in `--cwd` (an
+absolute path in the host's own file system, `/root` by default), with a minimal environment (`PATH`,
+`HOME=/root`, `LANG=C.UTF-8`, `TERM=dumb`). Where the host has `systemd-run`, the command runs in a
+transient scope so it leaves the agent pod's cgroup (and its memory limit). `--timeout` bounds it
+(1s to 10m, 2m by default): it gets SIGTERM, then SIGKILL after 5s, and the exit code is 124. stdout
+and stderr come back combined; the last 64 KiB are kept, and a note says when more came. If the
+caller goes away while the command runs, the command is stopped and its result is still recorded for
+the approval (exit 124, `stopped: the caller went away`).
 
 ## Output and exit codes
 
@@ -73,9 +81,10 @@ states, never the command's.
 | --- | --- |
 | 0 | The command ran and exited 0. |
 | *n* | The command ran and exited n (except 10 and 11, which become 1). |
-| 1 | The command exited 10 or 11 (see stderr); or the bot's computer has no host agent yet. |
-| 2 | Wrong arguments, or outside bot mode, or outside a council turn. |
-| 6 | The platform refused the command: not at Act as me, the creator is not an admin, the turn is closed, an unattended run, a forbidden path, or a bad request the agent refused. |
+| 1 | The command exited 10 or 11 (see stderr); the bot's computer has no host agent yet; the platform could not be reached, or answered an error the agent calls `hub_unreachable`, `hub_error` or `exec_failed`. |
+| 2 | Wrong arguments, or outside bot mode, or outside a council turn, or a request the agent refused as `bad_request`. |
+| 6 | The platform refused the command: the bot's key was refused, it is not at Act as me, the creator is not an admin, the turn is closed, an unattended run, a forbidden path, or a request declined recently. |
+| 8 | Another command is running (`busy`), or this approval is already running (`already_running`). |
 | 10 | Waiting for a person's OK: run the same `tnctl host run` again to keep waiting. |
 | 11 | The person said no, or the approval expired. |
 

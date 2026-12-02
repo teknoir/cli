@@ -105,6 +105,12 @@ func classify(err error) error {
 		// or its API address fixed.
 		return &cliError{code: codeAuth, err: err}
 	}
+	var af *api.ApprovalFailed
+	if errors.As(err, &af) {
+		// An approved write the platform ran and refused: its stored status picks the code as for a
+		// normal write, and it is never the "re-create the bot" advice, whatever the status is.
+		return &cliError{code: approvalFailureCode(af.Status), err: af}
+	}
 	if on, _, _, _ := botEnabled(); on {
 		var ae *api.Error
 		if errors.As(err, &ae) && ae.Status == http.StatusUnauthorized {
@@ -156,6 +162,25 @@ func classify(err error) error {
 		return &cliError{code: codeTimeout, err: fmt.Errorf("the request timed out: %w", err)}
 	}
 	return err
+}
+
+// approvalFailureCode is the exit code of a failed replay's stored status, as the same status
+// answers for a normal write: 404 is 3, 400 and 422 are 5, 401 and 403 are 6, 409 is 8, 429 is 9,
+// anything else 1.
+func approvalFailureCode(status int) int {
+	switch status {
+	case http.StatusNotFound:
+		return codeNotFound
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return codeRejected
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return codeAuth
+	case http.StatusConflict:
+		return codeConflict
+	case http.StatusTooManyRequests:
+		return codeRateLimit
+	}
+	return codeError
 }
 
 // exitCodeOf is the process exit code for an error returned by a command.

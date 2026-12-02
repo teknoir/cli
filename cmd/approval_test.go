@@ -280,7 +280,8 @@ func hostEnv(t *testing.T, res hostagent.RunResult, err error) *cliEnv {
 	return e
 }
 
-// The request carries the turn, the claim, the member, the joined command, --cwd and --timeout.
+// The request carries the turn, the claim, the member, the command, --cwd and --timeout. Several
+// words are each shell-quoted and joined: a path with a space stays one word.
 func TestHostRunRequest(t *testing.T) {
 	p := newBotAPI(t)
 	e := botEnv(t, p)
@@ -292,18 +293,38 @@ func TestHostRunRequest(t *testing.T) {
 		got = req
 		return hostagent.RunResult{State: hostagent.StateDone}, nil
 	}
-	if _, _, err := hostArgs(t, e, "run", "--timeout", "30s", "--cwd", "/work", "--", "echo", "a b"); err != nil {
+	if _, _, err := hostArgs(t, e, "run", "--timeout", "30s", "--cwd", "/root", "--", "echo", "a b"); err != nil {
 		t.Fatal(err)
 	}
-	if got.Turn != "trn_abc" || got.Claim != "clm_1" || got.Member != "coder" || got.Command != "echo a b" || got.Cwd != "/work" || got.TimeoutSec != 30 {
+	if got.Turn != "trn_abc" || got.Claim != "clm_1" || got.Member != "coder" || got.Command != `echo 'a b'` || got.Cwd != "/root" || got.TimeoutSec != 30 {
 		t.Errorf("request %+v", got)
 	}
 	// The default timeouts are the agent's own, so they are left out.
 	if _, _, err := hostArgs(t, e, "run", "--", "uptime"); err != nil {
 		t.Fatal(err)
 	}
-	if got.TimeoutSec != 0 || got.Cwd != "" {
+	if got.TimeoutSec != 0 || got.Cwd != "" || got.Command != "uptime" {
 		t.Errorf("defaults sent: %+v", got)
+	}
+}
+
+// The words after -- keep their meaning: a path with a space stays one word, and one word with a
+// pipe or a redirect is the whole shell command.
+func TestHostRunQuoting(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"rm", "-rf", "/tmp/my dir"}, `rm -rf '/tmp/my dir'`},
+		{[]string{"echo", "it's", "here"}, `echo 'it'\''s' here`},
+		{[]string{"ps aux | grep k3s"}, "ps aux | grep k3s"},
+		{[]string{"apt-get", "update", "&&", "apt-get", "install", "-y", "jq"}, "apt-get update '&&' apt-get install -y jq"},
+		{[]string{"systemctl", "status", "k3s"}, "systemctl status k3s"},
+		{[]string{"echo", ""}, "echo ''"},
+	} {
+		if got := shellCommand(tc.args); got != tc.want {
+			t.Errorf("shellCommand(%q) = %q, want %q", tc.args, got, tc.want)
+		}
 	}
 }
 
@@ -367,6 +388,35 @@ func TestHostRunDeclinedIs11(t *testing.T) {
 	}
 }
 
+// Every refusal the agent answers has its exit code.
+func TestHostRunRefusalCodes(t *testing.T) {
+	for _, tc := range []struct {
+		code string
+		want int
+	}{
+		{"declined", codeDeclined},
+		{"forbidden_path", codeAuth},
+		{"no_host_access", codeAuth},
+		{"not_admin", codeAuth},
+		{"unattended", codeAuth},
+		{"turn_closed", codeAuth},
+		{"declined_recently", codeAuth},
+		{"unauthorized", codeAuth},
+		{"busy", codeConflict},
+		{"already_running", codeConflict},
+		{"bad_request", codeUsage},
+		{"hub_unreachable", codeError},
+		{"hub_error", codeError},
+		{"exec_failed", codeError},
+	} {
+		e := hostEnv(t, hostagent.RunResult{State: hostagent.StateRefused, Code: tc.code, Message: "why"}, nil)
+		_, _, err := hostArgs(t, e, "run", "--", "uptime")
+		if c := exitCodeOf(err); c != tc.want {
+			t.Errorf("%s: exit %d, want %d (%v)", tc.code, c, tc.want, err)
+		}
+	}
+}
+
 func TestHostRunOutsideTurnIsAUsageError(t *testing.T) {
 	p := newBotAPI(t)
 	e := botEnv(t, p)
@@ -407,3 +457,176 @@ func TestHostRunUnreachable(t *testing.T) {
 }
 
 func itoa(n int) string { return fmt.Sprint(n) }
+
+// The root has exactly one approval command: it was registered twice, once in root.go's init and
+// once in approval.go's.
+func TestRootHasOneApprovalCommand(t *testing.T) {
+	n := 0
+	for _, c := range rootCmd.Commands() {
+		if c.Name() == "approval" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d approval commands under the root, want 1", n)
+	}
+	// And no init in approval.go registers another later.
+}
+
+// A failed replay is the platform's answer, not a login problem: the stored status picks the code,
+// and the message never says to re-create the bot.
+func TestApprovalFailedReplay(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   int
+		name   string
+		msg    string
+	}{
+		{401, codeAuth, "unauthorized", "the key was refused"},
+		{409, codeConflict, "conflict", "the robot changed meanwhile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newBotAPI(t)
+			body := fmt.Sprintf(`{"id":"apr_1","state":"failed","result":{"status":%d,"body":{"error":{"name":"%s","message":"%s"}}}}`,
+				tc.status, tc.name, tc.msg)
+			p.on("GET", "/council/approvals/apr_1", 200, body)
+			e := botEnv(t, p)
+			_, _, err := approvalArgs(t, e, "wait", "apr_1")
+			if c := exitCodeOf(err); c != tc.code {
+				t.Fatalf("exit %d, want %d (%v)", c, tc.code, err)
+			}
+			if want := "The approved change failed: " + tc.msg + "."; err.Error() != want {
+				t.Errorf("message %q, want %q", err.Error(), want)
+			}
+			for _, bad := range []string{"re-create", "tnctl login", "not logged in"} {
+				if strings.Contains(err.Error(), bad) {
+					t.Errorf("%q carries the login advice %q", err.Error(), bad)
+				}
+			}
+		})
+	}
+}
+
+// "approval wait" on a host approval prints the command's output and exits with its exit code.
+func TestApprovalWaitHostResult(t *testing.T) {
+	p := newBotAPI(t)
+	p.on("GET", "/council/approvals/apr_h", 200, `{"id":"apr_h","kind":"host","state":"done","decidedBy":"a@b.c","result":{"exit":3,"output":"boom\n"}}`)
+	e := botEnv(t, p)
+	out, errs, err := approvalArgs(t, e, "wait", "apr_h")
+	if out != "boom\n" {
+		t.Errorf("stdout %q", out)
+	}
+	if c := exitCodeOf(err); c != 3 {
+		t.Fatalf("exit %d, want the command's 3 (%v)", c, err)
+	}
+	if !strings.Contains(errs, "Approved by a@b.c; done.") {
+		t.Errorf("stderr %q", errs)
+	}
+
+	p2 := newBotAPI(t)
+	p2.on("GET", "/council/approvals/apr_h", 200, `{"id":"apr_h","kind":"host","state":"done","result":{"exit":0,"output":"up\n"}}`)
+	e2 := botEnv(t, p2)
+	out, _, err = approvalArgs(t, e2, "wait", "apr_h")
+	if err != nil || out != "up\n" {
+		t.Errorf("exit 0: out %q err %v", out, err)
+	}
+
+	// A host command's own 10 becomes 1 with the note, as "tnctl host run" does.
+	p3 := newBotAPI(t)
+	p3.on("GET", "/council/approvals/apr_h", 200, `{"id":"apr_h","kind":"host","state":"done","result":{"exit":10,"output":""}}`)
+	e3 := botEnv(t, p3)
+	_, _, err = approvalArgs(t, e3, "wait", "apr_h")
+	if c := exitCodeOf(err); c != codeError || !strings.Contains(err.Error(), "the command itself exited 10") {
+		t.Errorf("exit 10: %d %v", c, err)
+	}
+}
+
+// resolveTnctlCommand is cobra's own lookup: a leading flag, with its value, does not hide the
+// command below it.
+func TestResolveTnctlCommand(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"-o", "json", "council", "serve"}, []string{"council", "serve"}},
+		{[]string{"--debug", "council", "serve"}, []string{"council", "serve"}},
+		{[]string{"-n", "x", "mcp"}, []string{"mcp"}},
+		{[]string{"config", "get", "scout"}, []string{"config", "get"}},
+		{[]string{"approval", "wait", "apr_1"}, []string{"approval", "wait"}},
+		{[]string{"config", "set", "k=v"}, []string{"config", "set"}},
+		{[]string{"whoami"}, []string{"whoami"}},
+	} {
+		got, err := resolveTnctlCommand(tc.args)
+		if err != nil {
+			t.Errorf("%v: %v", tc.args, err)
+			continue
+		}
+		if strings.Join(got, " ") != strings.Join(tc.want, " ") {
+			t.Errorf("%v resolved to %v, want %v", tc.args, got, tc.want)
+		}
+	}
+	// A command cobra cannot find is an error: run_tnctl refuses it.
+	if _, err := resolveTnctlCommand([]string{"-o", "json", "bogus"}); err == nil {
+		t.Error("an unknown command resolved")
+	}
+}
+
+// A council turn may not manage the bot, whatever flags come first: cobra has found the command,
+// and the refusal is on its path.
+func TestCouncilTurnRefusals(t *testing.T) {
+	p := newBotAPI(t)
+	botEnv(t, p)
+	t.Setenv("TEKNOIRBOT_TURN", "trn_abc")
+	t.Setenv("TEKNOIRBOT_CLAIM", "clm_1")
+	for _, args := range [][]string{
+		{"-o", "json", "council", "serve"},
+		{"--debug", "council", "serve"},
+		{"-n", "x", "mcp"},
+		{"council", "role", "list"},
+		{"routine", "list"},
+		{"agent", "list"},
+		{"login"},
+		{"chat", "scout"},
+		{"completion", "bash"},
+	} {
+		_, _, err := runRealRoot(t, args...)
+		if err == nil {
+			t.Errorf("%v ran inside a council turn", args)
+			continue
+		}
+		if c := exitCodeOf(err); c != codeUsage {
+			t.Errorf("%v: exit %d (%v), want a usage error", args, c, err)
+		}
+		if !strings.Contains(err.Error(), "not from inside a council turn") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	// Outside a turn, and for commands that only read, bot mode is unchanged.
+	t.Setenv("TEKNOIRBOT_TURN", "")
+	t.Setenv("TEKNOIRBOT_CLAIM", "")
+	p.on("GET", "/fleet/teknoir-demo/robots", 200, `[]`)
+	if _, _, err := runCLI(t, botEnv(t, p), "robots"); err != nil {
+		t.Errorf("robots outside a turn: %v", err)
+	}
+}
+
+// The host agent needs its bot: the API base, the teamspace and the name, each required.
+func TestCouncilHostAgentNeedsItsBot(t *testing.T) {
+	noBotMode(t)
+	for _, tc := range []struct {
+		api, ns, name, want string
+	}{
+		{"", "teknoir-demo", "scout", "TEKNOIRBOT_API"},
+		{"http://x", "", "scout", "TEKNOIRBOT_NAMESPACE"},
+		{"http://x", "teknoir-demo", "", "TEKNOIRBOT_NAME"},
+	} {
+		t.Setenv(envBotAPI, tc.api)
+		t.Setenv(envBotNamespace, tc.ns)
+		t.Setenv(envBotName, tc.name)
+		e := &cliEnv{}
+		_, _, err := runCLIWith(t, e, []*cobra.Command{newCouncilCmd(e)}, "council", "host-agent", "--listen", "127.0.0.1:0")
+		if err == nil || !strings.Contains(err.Error(), tc.want) || exitCodeOf(err) != codeUsage {
+			t.Errorf("missing %s: %v", tc.want, err)
+		}
+	}
+}

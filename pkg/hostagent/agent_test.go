@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -194,6 +196,9 @@ func TestAllowRunsAndAnswersDone(t *testing.T) {
 	got := h.checksGot[0]
 	if got["turn"] != "trn_abc" || got["claim"] != "clm_1" || got["member"] != "coder" || got["command"] != "id" || got["cwd"] != "/root" {
 		t.Errorf("check %v", got)
+	}
+	if len(h.checksGot) != 1 {
+		t.Errorf("%d checks for a plain allow, want one", len(h.checksGot))
 	}
 	h.mu.Unlock()
 	if len(h.results) != 0 {
@@ -474,6 +479,325 @@ func TestOutputNotTruncated(t *testing.T) {
 	_, out := runAgent(t, s, okReq, "k")
 	if out.Truncated || out.Output != "small" {
 		t.Errorf("%+v", out)
+	}
+}
+
+// ---------- the findings of the B1 review ----------
+
+// The hub's allow may name the approval as an object or as a bare id string; after a confirm, a
+// second allow without one still reports the result to the id the agent waited on.
+func TestAllowApprovalShape(t *testing.T) {
+	cases := map[string]struct {
+		checks []checkReply
+		wantID string
+	}{
+		"object": {
+			checks: []checkReply{{200, `{"decision":"allow","approval":{"id":"apr_obj"}}`}},
+			wantID: "apr_obj",
+		},
+		"string": {
+			checks: []checkReply{{200, `{"decision":"allow","approval":"apr_str"}`}},
+			wantID: "apr_str",
+		},
+		"none after a confirm": {
+			checks: []checkReply{
+				{200, `{"decision":"confirm","approval":{"id":"apr_waited","live":true}}`},
+				{200, `{"decision":"allow"}`},
+			},
+			wantID: "apr_waited",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHub(t)
+			h.checks = tc.checks
+			h.appr["apr_waited"] = func() (int, string) { return 200, `{"id":"apr_waited","state":"approved"}` }
+			ex := &fakeExec{res: ExecResult{Exit: 0, Output: "ok"}}
+			s, _ := newTestServer(t, h, ex)
+			_, out := runAgent(t, s, okReq, "k")
+			if out.State != StateDone {
+				t.Fatalf("%+v", out)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if len(h.results) != 1 {
+				t.Fatalf("results %v, want one for %s", h.results, tc.wantID)
+			}
+			if out.Approval == nil || out.Approval.ID != tc.wantID {
+				t.Errorf("the answer names the approval %+v, want %s", out.Approval, tc.wantID)
+			}
+		})
+	}
+	// The result is posted to the approval the caller waited on, not to a missing one.
+	h := newFakeHub(t)
+	h.checks = []checkReply{
+		{200, `{"decision":"confirm","approval":{"id":"apr_waited","live":true}}`},
+		{200, `{"decision":"allow"}`},
+	}
+	h.appr["apr_waited"] = func() (int, string) { return 200, `{"id":"apr_waited","state":"approved"}` }
+	s, _ := newTestServer(t, h, &fakeExec{res: ExecResult{Exit: 0}})
+	runAgent(t, s, okReq, "k")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.results) != 1 || h.results[0]["exit"] != float64(0) {
+		t.Errorf("results %v", h.results)
+	}
+}
+
+func TestApprovalRefUnmarshal(t *testing.T) {
+	var a ApprovalRef
+	if err := json.Unmarshal([]byte(`{"id":"apr_1","kind":"host","live":true}`), &a); err != nil || a.ID != "apr_1" || a.Kind != "host" || !a.Live {
+		t.Errorf("object: %+v %v", a, err)
+	}
+	a = ApprovalRef{}
+	if err := json.Unmarshal([]byte(`"apr_2"`), &a); err != nil || a.ID != "apr_2" {
+		t.Errorf("string: %+v %v", a, err)
+	}
+}
+
+// A command waiting for a person does not hold the lock: a second, allowed command runs.
+func TestWaitingForAPersonDoesNotBlock(t *testing.T) {
+	h := newFakeHub(t)
+	old := ConfirmWait
+	ConfirmWait = 3 * time.Second
+	t.Cleanup(func() { ConfirmWait = old })
+	// The first check asks a person (the approval stays pending); every other check allows.
+	h.checks = []checkReply{
+		{200, `{"decision":"confirm","approval":{"id":"apr_wait","live":true}}`},
+		{200, `{"decision":"allow"}`},
+	}
+	h.appr["apr_wait"] = func() (int, string) { return 200, `{"id":"apr_wait","state":"pending"}` }
+	ex := &fakeExec{res: ExecResult{Exit: 0, Output: "ran\n"}}
+	s, _ := newTestServer(t, h, ex)
+
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	start := make(chan struct{})
+	first := make(chan RunResult, 1)
+	go func() {
+		close(start)
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/run", strings.NewReader(okReq))
+		req.Header.Set("Authorization", "Bearer k")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			first <- RunResult{State: "error: " + err.Error()}
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var out RunResult
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		first <- out
+	}()
+	<-start
+	// Let the first request enter its wait.
+	time.Sleep(200 * time.Millisecond)
+	second := make(chan RunResult, 1)
+	go func() {
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/run", strings.NewReader(okReq))
+		req.Header.Set("Authorization", "Bearer k")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			second <- RunResult{State: "error: " + err.Error()}
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var out RunResult
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		second <- out
+	}()
+	select {
+	case out := <-second:
+		if out.State != StateDone {
+			t.Fatalf("the second command got %+v; a wait for a person made it busy", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second command waited on the first one's approval")
+	}
+	select {
+	case out := <-first:
+		if out.State != StateWaiting {
+			t.Errorf("the first command got %+v, want waiting", out)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first command never ended its wait")
+	}
+}
+
+// An approval another call is executing is refused, not re-checked.
+func TestExecutingIsAlreadyRunning(t *testing.T) {
+	h := newFakeHub(t)
+	h.checks = []checkReply{{200, `{"decision":"confirm","approval":{"id":"apr_x","live":true}}`}}
+	h.appr["apr_x"] = func() (int, string) { return 200, `{"id":"apr_x","state":"executing"}` }
+	ex := &fakeExec{}
+	s, _ := newTestServer(t, h, ex)
+	_, out := runAgent(t, s, okReq, "k")
+	if out.State != StateRefused || out.Code != CodeAlreadyRunning || out.Message != "This command is already running for that approval." {
+		t.Fatalf("%+v", out)
+	}
+	if len(ex.callList()) != 0 {
+		t.Error("the command ran")
+	}
+	if n := len(h.checksGot); n != 1 {
+		t.Errorf("%d checks, want only the first", n)
+	}
+}
+
+// The agent says what the hub answered.
+func TestHubAnswerRefusals(t *testing.T) {
+	cases := []struct {
+		status  int
+		code    string
+		message string
+	}{
+		{401, CodeUnauthorized, "The platform refused this bot's key."},
+		{403, CodeUnauthorized, "The platform refused this bot's key."},
+		{429, CodeBusy, "The platform is busy; try again shortly."},
+		{404, CodeHubError, "the platform answered HTTP 404"},
+		{409, CodeHubError, "the platform answered HTTP 409"},
+		{500, CodeHub, "the platform could not reach a decision (HTTP 500)"},
+		{502, CodeHub, "the platform could not reach a decision (HTTP 502)"},
+	}
+	for _, tc := range cases {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			h := newFakeHub(t)
+			h.checks = []checkReply{{tc.status, `{"error":{"name":"X"}}`}}
+			ex := &fakeExec{}
+			s, _ := newTestServer(t, h, ex)
+			_, out := runAgent(t, s, okReq, "k")
+			if out.State != StateRefused || out.Code != tc.code || out.Message != tc.message {
+				t.Fatalf("%d: %+v, want %s %q", tc.status, out, tc.code, tc.message)
+			}
+			if len(ex.callList()) != 0 {
+				t.Error("the command ran")
+			}
+		})
+	}
+}
+
+// A command the executor cannot start is refused exec_failed.
+func TestExecFailed(t *testing.T) {
+	h := newFakeHub(t)
+	ex := &fakeExec{err: errors.New("no such binary")}
+	s, _ := newTestServer(t, h, ex)
+	_, out := runAgent(t, s, okReq, "k")
+	if out.State != StateRefused || out.Code != CodeExecFailed {
+		t.Fatalf("%+v", out)
+	}
+}
+
+// A caller that goes away stops the command, reports exit 124 with its own line, and still posts
+// the result.
+func TestCallerGoneStillReports(t *testing.T) {
+	h := newFakeHub(t)
+	h.checks = []checkReply{{200, `{"decision":"allow","approval":{"id":"apr_gone"}}`}}
+	// The caller's request ends while the command runs.
+	ctx, cancel := context.WithCancel(context.Background())
+	ex := &fakeExec{block: true}
+	s, _ := newTestServer(t, h, ex)
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/run", strings.NewReader(okReq))
+	req.Header.Set("Authorization", "Bearer k")
+	resp, err := http.DefaultClient.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	// The agent answers asynchronously; wait for the posted result.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.mu.Lock()
+		got := len(h.results)
+		var res map[string]any
+		if got > 0 {
+			res = h.results[0]
+		}
+		h.mu.Unlock()
+		if got > 0 {
+			if res["exit"] != float64(TimeoutExit) {
+				t.Errorf("reported exit %v, want %d", res["exit"], TimeoutExit)
+			}
+			out, _ := res["output"].(string)
+			if !strings.Contains(out, "stopped: the caller went away") {
+				t.Errorf("reported output %q", out)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no result was posted after the caller went away")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Every check names the bot the agent belongs to.
+func TestCheckNamesTheBot(t *testing.T) {
+	h := newFakeHub(t)
+	s, _ := newTestServer(t, h, &fakeExec{res: ExecResult{}})
+	s.BotNamespace, s.BotName = "teknoir-demo", "scout"
+	runAgent(t, s, okReq, "k")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	got := h.checksGot[0]
+	if got["botNamespace"] != "teknoir-demo" || got["botName"] != "scout" {
+		t.Errorf("check %v", got)
+	}
+}
+
+// A cwd with a control character is refused; a command full of shell characters still fits.
+func TestCwdControlBytesAndBodySize(t *testing.T) {
+	s, _ := newTestServer(t, newFakeHub(t), &fakeExec{})
+	for _, cwd := range []string{"/tmp/a\u0000b", "/tmp/a\tb", "/tmp/a\rb"} {
+		body := jsonBody(t, RunRequest{Turn: "trn_a", Claim: "c", Member: "m", Command: "id", Cwd: cwd})
+		status, out := runAgent(t, s, body, "k")
+		if status != http.StatusBadRequest || out.State != StateRefused || out.Code != CodeBadRequest {
+			t.Errorf("cwd %q: status %d out %+v", cwd, status, out)
+		}
+	}
+	// A 16 KiB command of <, > and & is six times as long once JSON-escapes it.
+	h := newFakeHub(t)
+	ex := &fakeExec{res: ExecResult{Exit: 0}}
+	s2, _ := newTestServer(t, h, ex)
+	cmd := strings.Repeat("<>&<", MaxCommandBytes/6) + strings.Repeat("<", MaxCommandBytes%6)
+	body := jsonBody(t, RunRequest{Turn: "trn_a", Claim: "c", Member: "m", Command: cmd})
+	if len(body) > MaxBodyBytes {
+		t.Fatalf("the test body is %d bytes, over the agent's own limit", len(body))
+	}
+	status, out := runAgent(t, s2, body, "k")
+	if status != http.StatusOK || out.State != StateDone {
+		t.Fatalf("a body of %d bytes: status %d out %+v", len(body), status, out)
+	}
+	// A body past the limit is refused explicitly.
+	over := `{"turn":"trn_a","claim":"c","member":"m","command":"id","pad":"` + strings.Repeat("x", MaxBodyBytes) + `"}`
+	status, out = runAgent(t, s2, over, "k")
+	if status != http.StatusBadRequest || out.Code != CodeBadRequest {
+		t.Errorf("an oversized body: status %d out %+v", status, out)
+	}
+}
+
+// The agent's hub client follows no redirect: the bearer never leaves for another host.
+func TestAgentHubClientNoRedirect(t *testing.T) {
+	var hits int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("the bearer reached the redirect target: %q", r.Header.Get("Authorization"))
+		}
+		hits++
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, `{"decision":"allow"}`)
+	}))
+	defer target.Close()
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer hub.Close()
+	s := NewServer(hub.URL, &fakeExec{}, nil)
+	_, err := s.check(context.Background(), &RunRequest{Turn: "trn_a", Claim: "c", Command: "id"}, "secret-bearer")
+	if err == nil || hits != 0 {
+		t.Fatalf("err %v, the redirect target was hit %d times", err, hits)
 	}
 }
 

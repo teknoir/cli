@@ -44,12 +44,17 @@ These are a bot's own commands: a person answers approvals in the bot's chat.
 
 Exit codes:
   0   done: the write ran (its result is printed), or the approval was read
-  1   the stored write failed (its status is printed)
+  1   the stored write failed, with no code of its own (an error, or a 5xx)
   2   usage: a missing or extra argument, a bad --timeout
-  3   no such approval
-  4   the wait ran out while the approval was still pending
+  3   no such approval (404); also a stored write that answered 404
+  5   the stored write was refused by validation (400, 422)
+  6   the platform refused the write (401, 403)
+  8   the stored write conflicted (409)
+  9   too many requests (429)
   10  waiting for a person's OK: the approval is still pending
   11  the person said no, or the approval expired
+
+A failed write exits with the code of its stored status: 3, 5, 6, 8, 9, or 1.
 
 The wait is 100s by default, counted from the start of this tnctl; $TNCTL_APPROVAL_WAIT sets it (a
 Go duration, 0 for no wait) and --timeout overrides both, up to 20m.`,
@@ -218,12 +223,15 @@ denied or expired is exit 11.`,
 			// Decided: print the write's result (or the reason it failed).
 			out := cmd.OutOrStdout()
 			if v.State == "done" {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Approved by %s; done.\n", orDash(v.DecidedBy))
+				if v.Kind == "host" {
+					return hostApprovalResult(cmd, v.Result)
+				}
 				if v.Result != nil && len(v.Result.Body) > 0 {
 					if body, prettyErr := prettyJSON(v.Result.RawBody()); prettyErr == nil {
 						_, _ = fmt.Fprintln(out, body)
 					}
 				}
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Approved by %s; done.\n", orDash(v.DecidedBy))
 				return nil
 			}
 			if v.State == "failed" {
@@ -234,6 +242,31 @@ denied or expired is exit 11.`,
 	}
 	c.Flags().DurationVar(&timeout, "timeout", 0, "how long to wait (overrides $TNCTL_APPROVAL_WAIT; at most 20m)")
 	return c
+}
+
+// hostApprovalResult prints a host command's output and ends with its exit code, as "tnctl host
+// run" does: a command's own 10 or 11 become 1 with the stderr note.
+func hostApprovalResult(cmd *cobra.Command, r *api.ApprovalResult) error {
+	if r == nil || r.Exit == nil {
+		return nil
+	}
+	if r.Output != "" {
+		out := cmd.OutOrStdout()
+		if _, err := fmt.Fprint(out, r.Output); err != nil {
+			return err
+		}
+		if !strings.HasSuffix(r.Output, "\n") {
+			_, _ = fmt.Fprintln(out)
+		}
+	}
+	exit := *r.Exit
+	if exit == codeWaiting || exit == codeDeclined {
+		return newErr(codeError, "the command itself exited %d", exit)
+	}
+	if exit != 0 {
+		return &exitError{code: exit}
+	}
+	return nil
 }
 
 // waitTimeout is the --timeout of approval wait: the flag when it is set, else the environment's.
@@ -258,5 +291,3 @@ func prettyJSON(b json.RawMessage) (string, error) {
 	}
 	return strings.TrimRight(buf.String(), "\n"), nil
 }
-
-func init() { rootCmd.AddCommand(newApprovalCmd(defaultEnv)) }

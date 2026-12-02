@@ -1209,6 +1209,9 @@ type evidence struct {
 	Act bool `json:"act,omitempty"`
 	// Command is the head of what an act call ran: its tnctl arguments, or its host command.
 	Command string `json:"command,omitempty"`
+	// Read marks an act call that only read (a tnctl get or list): it changed nothing, so it does
+	// not ask for the Critic by itself.
+	Read bool `json:"read,omitempty"`
 	// Exit is the exit code of an act call whose command ran; nil when none ran (refused, waiting).
 	Exit *int `json:"exit,omitempty"`
 }
@@ -1267,6 +1270,7 @@ func (t *turn) runToolBlocks(ctx context.Context, r *runRole, task int, blocks [
 				// reads.
 				e.Act = true
 				e.Command = actEvidenceCommand(b.Name, b.Input)
+				e.Read = t.actReads(b.Name, b.Input)
 				e.Exit = res.Exit
 			}
 			if task >= 0 {
@@ -1576,7 +1580,7 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 
 	req := model.Request{
 		Role: role.Slug, Call: model.CallPhase,
-		Model: modelID(role), Effort: effort, System: memberSystem(role, factsF, role.runLevel, t.d.book),
+		Model: modelID(role), Effort: effort, System: memberSystem(role, factsF, role.runLevel, t.memberActs(role), t.d.book),
 		Messages: t.memberMessages(task), Tools: withLocal(t.d.cfg.Tools.For(role.runLevel, role.Tools), t.localToolsFor(role)...),
 		MaxTokens: 8000, Format: reportSchema,
 	}
@@ -1784,17 +1788,18 @@ func (t *turn) coderAccess(r *runRole) coderAccess {
 	return a
 }
 
-// coderPlatformRule is the Coder's rule about the platform, by the access it has this turn.
+// coderPlatformRule is the Coder's rule about the platform, by the access it has this turn. A
+// routine that may change cannot wait for a person (nobody is there): a risky command names the
+// approval it made and the run reports it under Waiting, and a risky host command is refused.
 func coderPlatformRule(a coderAccess) string {
 	if a.Level != tools.LevelCreator {
 		return "This bot is at access level " + levelOrNone(a.Level) + ": you cannot change the platform. If the request needs a change, say which tnctl command the person would run. " + coderDataRule
 	}
-	asks := "the person's request asks for that change"
 	if a.MayChange {
-		asks = "the routine's instructions ask for that change. Nobody is watching: change only what the routine's instructions ask for"
+		return "You have your creator's access. Change the platform (tnctl writes: configuration, robots, robot types, fleets) only when the routine's instructions ask for that change. Nobody is watching: change only what the routine's instructions ask for. Risky tnctl commands are not run in a routine: tnctl exits 10 and names an approval the owner answers later; report it under Waiting and do not wait for it. Risky host commands are refused in routines. " + coderDataRule
 	}
-	s := "You have your creator's access. Change the platform (tnctl writes: configuration, robots, robot types, fleets) only when " + asks +
-		". Risky tnctl commands wait for the person's OK: tnctl exits 10 and names an approval; then run `tnctl approval wait <id>` (never the command again); exit 11 means the person said no or it expired."
+	s := "You have your creator's access. Change the platform (tnctl writes: configuration, robots, robot types, fleets) only when the person's request asks for that change." +
+		" Risky tnctl commands wait for the person's OK: tnctl exits 10 and names an approval; then run `tnctl approval wait <id>` (never the command again); exit 11 means the person said no or it expired."
 	if a.HostAccess {
 		s += " Commands as root on this bot's own computer: `tnctl host run -- <command>` (risky ones wait for the person's OK the same way: run the same `tnctl host run` again to keep waiting)."
 	}

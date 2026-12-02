@@ -65,6 +65,43 @@ const (
 // bot itself — its council, routines, MCP server, agents, login or chat — which is the person's.
 var refusedActCommands = []string{"council", "routine", "mcp", "agent", "login", "chat", "completion"}
 
+// readVerbs are the leaf verbs of a tnctl command that only reads: a run_tnctl of one changes
+// nothing, so it asks for no Critic. approval get and approval wait are get and wait.
+var readVerbs = map[string]bool{
+	"get": true, "list": true, "ls": true, "describe": true, "show": true, "status": true,
+	"logs": true, "whoami": true, "version": true, "search": true, "top": true, "history": true,
+	"diff": true, "explain": true, "wait": true,
+}
+
+// resolveTnctl is the command path below tnctl's root for args, flags included: the configured
+// resolver (cobra's own) when there is one, else the first argument.
+func (t *turn) resolveTnctl(args []string) ([]string, error) {
+	if t.d != nil && t.d.cfg.ResolveCommand != nil {
+		return t.d.cfg.ResolveCommand(args)
+	}
+	if len(args) == 0 {
+		return nil, errors.New("no command")
+	}
+	return args[:1], nil
+}
+
+// actReads reports whether an act call only read: run_host never does, and run_tnctl does when its
+// resolved command's leaf verb is one of readVerbs.
+func (t *turn) actReads(name string, input json.RawMessage) bool {
+	if name != toolRunTnctl {
+		return false
+	}
+	var in actInput
+	if json.Unmarshal(input, &in) != nil || len(in.Args) == 0 {
+		return false
+	}
+	path, err := t.resolveTnctl(in.Args)
+	if err != nil || len(path) == 0 {
+		return false
+	}
+	return readVerbs[path[len(path)-1]]
+}
+
 // runTnctlTool is the run_tnctl tool, whose input is the tnctl arguments after "tnctl".
 func runTnctlTool() anthropic.ToolUnionParam {
 	return anthropic.ToolUnionParam{OfTool: &anthropic.ToolParam{
@@ -120,6 +157,17 @@ func (t *turn) offersAct(r *runRole, name string) bool {
 		return t.council != nil && t.council.snap != nil && t.council.snap.HostAccess
 	}
 	return true
+}
+
+// memberActs reports whether this turn offers a member at least one act tool: only then does its
+// prompt say it may make the changes its task asks for.
+func (t *turn) memberActs(r *runRole) bool {
+	for _, name := range ActToolNames() {
+		if t.offersAct(r, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // actToolParams are the act tools a role was offered, in ActToolNames' order.
@@ -370,8 +418,12 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 	if err != nil {
 		return actError(err.Error())
 	}
-	if slices.Contains(refusedActCommands, in.Args[0]) {
-		return actError(`run_tnctl does not run "tnctl ` + in.Args[0] + `": that manages this bot, and it is the person's step`)
+	path, err := t.resolveTnctl(in.Args)
+	if err != nil {
+		return actError("unknown tnctl command: " + err.Error())
+	}
+	if slices.Contains(refusedActCommands, path[0]) {
+		return actError(`run_tnctl does not run "tnctl ` + path[0] + `": that manages this bot, and it is the person's step`)
 	}
 	dir, err := t.actWorkDir()
 	if err != nil {

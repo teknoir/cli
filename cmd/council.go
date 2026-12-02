@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -116,16 +117,17 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 		return who.Bot.Access, raw, nil
 	}
 	d, err := council.New(council.Config{
-		Hub:      council.HubOf(h),
-		Model:    m,
-		Tools:    ts,
-		Coder:    runner,
-		Whoami:   whoami,
-		Skills:   council.KitFS(kitDir),
-		WorkRoot: workDir,
-		KeyFile:  keyFile,
-		MaxTurns: maxTurns,
-		Logf:     logf,
+		Hub:            council.HubOf(h),
+		Model:          m,
+		Tools:          ts,
+		Coder:          runner,
+		Whoami:         whoami,
+		Skills:         council.KitFS(kitDir),
+		WorkRoot:       workDir,
+		KeyFile:        keyFile,
+		MaxTurns:       maxTurns,
+		Logf:           logf,
+		ResolveCommand: resolveTnctlCommand,
 	})
 	if err != nil {
 		return err
@@ -150,6 +152,24 @@ func councilCaps(ts *tools.Set, d *council.Daemon) hub.Caps {
 		Tools:  append(ts.Names(tools.LevelCreator), council.ActToolNames()...),
 		Skills: d.SkillNames(),
 	}
+}
+
+// resolveTnctlCommand is the command path tnctl's own root finds for an argument list, without the
+// flags: the council's run_tnctl needs to know which command it runs whatever flags come first.
+func resolveTnctlCommand(args []string) ([]string, error) {
+	c, _, err := rootCmd.Find(args)
+	if err != nil {
+		return nil, err
+	}
+	var path []string
+	for x := c; x != nil && x.Parent() != nil; x = x.Parent() {
+		name, _, _ := strings.Cut(x.Name(), " ")
+		path = append([]string{name}, path...)
+	}
+	if len(path) == 0 {
+		return nil, fmt.Errorf("unknown tnctl command")
+	}
+	return path, nil
 }
 
 func init() { rootCmd.AddCommand(newCouncilCmd(defaultEnv)) }

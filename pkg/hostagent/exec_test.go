@@ -86,11 +86,55 @@ func TestRunKeepsTheTail(t *testing.T) {
 	}
 }
 
+// The exact argv: --wdns (a path of the host's mount namespace, not the pod's), the host shell, and
+// the command as the shell's "$1".
 func TestArgv(t *testing.T) {
-	got := strings.Join(argv("ls -l", "/root"), " ")
-	want := "nsenter -t 1 -m -u -i -n -p --wd=/root -- /bin/bash -lc ls -l"
-	if got != want {
+	got := argv("ls -l", "/root")
+	want := []string{"nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--wdns=/root", "--",
+		"/bin/sh", "-c", hostShell, "sh", "ls -l"}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Errorf("argv %q, want %q", got, want)
+	}
+	if strings.Contains(strings.Join(got, " "), "--wd=") {
+		t.Error("argv still passes --wd, which nsenter opens in the pod's own mount namespace")
+	}
+}
+
+// A command leaves the agent pod's cgroup: it runs inside systemd-run when the host has it.
+func TestArgvLeavesTheCgroup(t *testing.T) {
+	if !strings.Contains(hostShell, "systemd-run --scope --quiet --collect -- /bin/bash -lc \"$1\"") {
+		t.Errorf("the host shell does not use systemd-run: %q", hostShell)
+	}
+	if !strings.Contains(hostShell, "exec /bin/bash -lc \"$1\"") {
+		t.Errorf("the host shell has no fallback: %q", hostShell)
+	}
+	// The host shell runs its "$1" as the command: it is one shell script, not an interpolated
+	// line, so the command keeps its own quoting.
+	if !strings.Contains(hostShell, `"$1"`) {
+		t.Errorf("the host shell does not run its $1: %q", hostShell)
+	}
+}
+
+// A caller that goes away stops the command, and the result says so: exit 124 and the caller line,
+// not the timeout's.
+func TestRunCallerGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	res, err := (NSEnter{Runner: shRunner}).Run(ctx, "sleep 10", "/tmp", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Exit != TimeoutExit {
+		t.Errorf("exit %d, want %d", res.Exit, TimeoutExit)
+	}
+	if !strings.Contains(res.Output, "stopped: the caller went away") {
+		t.Errorf("output %q, want the caller line", res.Output)
+	}
+	if strings.Contains(res.Output, "stopped after") {
+		t.Errorf("a caller that went away is reported as a timeout: %q", res.Output)
 	}
 }
 

@@ -53,5 +53,6 @@ func needCritique(thorough, unattended, truncated bool, reports []memberResult, 
 	return false, "not needed"
 }
 
-// changedByAct reports whether an act call ran and succeeded: its command exited 0.
-func changedByAct(e evidence) bool { return e.Act && e.Exit != nil && *e.Exit == 0 }
+// changedByAct reports whether an act call ran, succeeded and changed something: its command
+// exited 0 and it was not a read (a tnctl get or list).
+func changedByAct(e evidence) bool { return e.Act && !e.Read && e.Exit != nil && *e.Exit == 0 }

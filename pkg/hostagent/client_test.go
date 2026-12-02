@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func keyFile(t *testing.T) string {
@@ -75,6 +76,42 @@ func TestClientUnreachable(t *testing.T) {
 	_, err := c.Run(context.Background(), RunRequest{Turn: "trn_a", Claim: "c", Member: "m", Command: "id"})
 	if err == nil || !strings.Contains(err.Error(), "has no host agent yet") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// The client waits for the command's timeout plus 240s, which covers the agent's wait for a person.
+func TestClientDeadline(t *testing.T) {
+	r := RunRequest{Turn: "trn_a", Claim: "c", Member: "m", Command: "id"}
+	if got := runDeadline(r); got != DefaultTimeoutSec*time.Second+240*time.Second {
+		t.Errorf("default deadline %v", got)
+	}
+	r.TimeoutSec = 600
+	if got := runDeadline(r); got != 600*time.Second+240*time.Second {
+		t.Errorf("600s deadline %v", got)
+	}
+}
+
+// A redirect is not followed: the bot's key never leaves for another host.
+func TestClientNoRedirect(t *testing.T) {
+	var hits int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("the bearer reached the redirect target")
+		}
+		hits++
+		_ = json.NewEncoder(w).Encode(RunResult{State: StateDone})
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer srv.Close()
+	c := Client{BaseURL: srv.URL, Key: func() (string, error) { return "k", nil }}
+	// The redirect's own body is not a RunResult: the answer cannot be read, and the key was not
+	// sent on.
+	_, _ = c.Run(context.Background(), RunRequest{Turn: "trn_a", Claim: "c", Member: "m", Command: "id"})
+	if hits != 0 {
+		t.Errorf("the redirect was followed %d times", hits)
 	}
 }
 

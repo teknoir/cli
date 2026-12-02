@@ -356,8 +356,12 @@ func nonEmpty(parts ...string) []string {
 	return out
 }
 
-// memberSystem is a member's prompt.
-func memberSystem(r *runRole, f promptFacts, roleLevel string, book *skillBook) string {
+// memberActRules replace the "never make them" sentence for a member the turn offers the act
+// tools: it acts with its creator's access, and a risky step waits for the person.
+const memberActRules = "You act with your creator's access. Make only the changes your task asks for, and check that each took. Risky steps wait for the person's OK: the tool says so; report them under Waiting with the approval id. Never claim a change no tool confirmed."
+
+// memberSystem is a member's prompt. acts says the turn offers this member the act tools.
+func memberSystem(r *runRole, f promptFacts, roleLevel string, acts bool, book *skillBook) string {
 	persona := "a member"
 	if r.Persona != nil && strings.TrimSpace(*r.Persona) != "" {
 		persona = *r.Persona
@@ -370,21 +374,30 @@ func memberSystem(r *runRole, f promptFacts, roleLevel string, book *skillBook) 
 	}
 	s := head + strings.Join(nonEmpty(levelPart, strings.TrimSpace(r.Instructions),
 		"At most "+strconv.Itoa(r.Budget.MaxToolRounds)+" tool rounds."), " ") +
-		" " + dataLine + " " + partialLine + reportTail(r.dataRole())
+		" " + dataLine + " " + partialLine + reportTail(r.dataRole(), acts)
+	if acts {
+		s += " " + memberActRules
+	}
 	if len(r.Skills) > 0 {
 		s += "\n\n" + skillsLine + book.digest(r.Skills)
 	}
 	return s
 }
 
-// reportTail is the last paragraph of a member's prompt: how to answer as a report.
-func reportTail(dataRole bool) string {
+// reportTail is the last paragraph of a member's prompt: how to answer as a report. A member with
+// the act tools makes the changes its task asks for, so its proposals are only the ones it did not
+// make; every other member proposes and never makes one.
+func reportTail(dataRole, acts bool) string {
 	findings := "findings (each claim with the ids of the tool calls that show it, as evidence)"
 	if !dataRole {
 		findings = "findings (each claim, with an empty evidence list)"
 	}
+	proposals := "proposals (changes worth making and why; never make them)"
+	if acts {
+		proposals = "proposals (changes worth making that were outside your task)"
+	}
 	return " Answer with the report JSON only: summary (2 to 5 sentences), " + findings +
-		", proposals (changes worth making and why; never make them), confidence, open_questions."
+		", " + proposals + ", confidence, open_questions."
 }
 
 // criticSystemRest is the reviewer's prompt after its first sentence.

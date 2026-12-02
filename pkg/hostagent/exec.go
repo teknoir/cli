@@ -42,9 +42,17 @@ const TimeoutExit = 124
 // behind still writes.
 const drainWait = 500 * time.Millisecond
 
-// argv is the command's whole argv: nsenter into the host's namespaces, running bash -lc.
+// hostShell is the shell that runs inside the host's namespaces. It leaves the agent pod's cgroup
+// when the host has systemd-run (a build or apt-get would otherwise be killed by the pod's memory
+// limit), and falls back to a plain bash -lc; "$1" is the command.
+const hostShell = `if command -v systemd-run >/dev/null 2>&1; then exec systemd-run --scope --quiet --collect -- /bin/bash -lc "$1"; else exec /bin/bash -lc "$1"; fi`
+
+// argv is the command's whole argv: nsenter into the host's namespaces, running hostShell with the
+// command as its "$1". --wdns (not --wd) sets the working directory in the host's mount namespace:
+// --wd would open a path of the agent pod's own.
 func argv(command, cwd string) []string {
-	return []string{"nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--wd=" + cwd, "--", "/bin/bash", "-lc", command}
+	return []string{"nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--wdns=" + cwd, "--",
+		"/bin/sh", "-c", hostShell, "sh", command}
 }
 
 // Run runs command with cwd as its working directory, in its own process group. On timeout the group
@@ -84,6 +92,8 @@ func (n NSEnter) Run(ctx context.Context, command, cwd string, timeout time.Dura
 	defer timer.Stop()
 	var waitErr error
 	stopped := false
+	// stoppedCtx says the caller went away, not the timeout: the output line says which.
+	stoppedCtx := false
 	select {
 	case waitErr = <-waited:
 	case <-timer.C:
@@ -97,6 +107,7 @@ func (n NSEnter) Run(ctx context.Context, command, cwd string, timeout time.Dura
 		}
 	case <-ctx.Done():
 		stopped = true
+		stoppedCtx = true
 		_ = signalGroup(pgid, graceSignal)
 		select {
 		case waitErr = <-waited:
@@ -116,6 +127,9 @@ func (n NSEnter) Run(ctx context.Context, command, cwd string, timeout time.Dura
 	out, cut := tailText(tail.String(), MaxOutputBytes)
 	res := ExecResult{Output: out, Truncated: tail.truncated || cut}
 	switch {
+	case stopped && stoppedCtx:
+		res.Exit = TimeoutExit
+		res.Output += "\nhost-agent: stopped: the caller went away\n"
 	case stopped:
 		res.Exit = TimeoutExit
 		res.Output += fmt.Sprintf("\nhost-agent: the command was stopped after %s\n", timeout)

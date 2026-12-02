@@ -57,7 +57,8 @@ command at a time as root on this computer, through its host agent:
 
 ```bash
 tnctl host run -- systemctl status k3s
-tnctl host run --timeout 5m --cwd /work -- ls -la
+tnctl host run --timeout 5m --cwd /root -- ls -la
+tnctl host run -- 'apt-get update && apt-get install -y jq'
 ```
 
 Every command is checked by the platform before it runs: the turn must be this bot's and open, the

@@ -15,7 +15,12 @@ const (
 	envBotKeyFile   = "TNCTL_BOT_KEY_FILE"
 	envBotAPI       = "TEKNOIRBOT_API"
 	envBotNamespace = "TEKNOIRBOT_NAMESPACE"
+	envBotName      = "TEKNOIRBOT_NAME"
 	envBotDomain    = "TEKNOIR_DOMAIN"
+	// envBotTurn and envBotClaim are set only inside a council turn: what runs there may not
+	// manage the bot itself.
+	envBotTurn  = "TEKNOIRBOT_TURN"
+	envBotClaim = "TEKNOIRBOT_CLAIM"
 )
 
 // botEnabled reports whether this tnctl runs in bot mode, and its settings: the bot API's base, the
@@ -135,12 +140,41 @@ func botRefusedRoutine(path string) error {
 	return newErr(codeAuth, "%q is not available to a TeknoirBot: only a person reads and changes a bot's routines.", "tnctl "+path)
 }
 
+// botTurnRefused are the commands a council turn may not run at all: they manage or reach the bot
+// itself (its council, routines, MCP server, agents, login or chat), which is the person's step,
+// whatever flags come first on the line.
+var botTurnRefused = map[string]bool{
+	"council":    true,
+	"routine":    true,
+	"mcp":        true,
+	"agent":      true,
+	"login":      true,
+	"chat":       true,
+	"completion": true,
+}
+
+// inCouncilTurn reports whether this tnctl runs inside a council turn: the daemon set the turn and
+// the claim.
+func inCouncilTurn() bool {
+	return strings.TrimSpace(os.Getenv(envBotTurn)) != "" || strings.TrimSpace(os.Getenv(envBotClaim)) != ""
+}
+
 // botPreRun refuses, in bot mode, the commands of botRefused, "ns" with an argument, every council
 // command but the group's help and "council serve", and every routine command
 // but the group's help.
 // It runs as rootCmd's PersistentPreRunE, so it sees the command that was found before any of it
 // runs.
 func botPreRun(cmd *cobra.Command, args []string) error {
+	// A council turn may not manage the bot, whatever flags come first: cobra has already found the
+	// command, so the check is on its path, not on the first argument.
+	if inCouncilTurn() {
+		path := commandPath(cmd)
+		first, _, _ := strings.Cut(path, " ")
+		if botTurnRefused[first] {
+			cmd.SilenceUsage = true
+			return newErr(codeUsage, "%q is not from inside a council turn: it manages this bot, and it is the person's step.", "tnctl "+path)
+		}
+	}
 	// Without its teamspace a bot cannot use the fleet, and botMode says so when a command asks for
 	// it; commands that need no fleet (version, help) still work.
 	on, _, ns, _ := botEnabled()

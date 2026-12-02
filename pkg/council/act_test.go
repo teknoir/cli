@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -286,8 +287,18 @@ func TestRunTnctl(t *testing.T) {
 		t.Errorf("the lead's evidence got %d entries; it belongs to the turn", len(ev))
 	}
 	acts := tt.actEvidence()
-	if len(acts) != 1 || !acts[0].Act || acts[0].Command != "robots site=karlstad" || acts[0].Exit == nil || *acts[0].Exit != 0 {
+	if len(acts) != 1 || !acts[0].Act || acts[0].Read || acts[0].Command != "robots site=karlstad" || acts[0].Exit == nil || *acts[0].Exit != 0 {
 		t.Fatalf("the turn's evidence = %+v", acts)
+	}
+	// A read is marked as one in the turn's evidence: a plain "robots list" changes nothing.
+	tt.d.cfg.ResolveCommand = func([]string) ([]string, error) { return []string{"robots", "list"}, nil }
+	if _, _, ok := tt.runToolBlocks(context.Background(), c.lead, -1,
+		[]toolUse{{ID: "tu_2", Name: toolRunTnctl, Input: json.RawMessage(`{"args":["robots","list"],"why":"x"}`)}}, nil); !ok {
+		t.Fatal("runToolBlocks stopped")
+	}
+	acts = tt.actEvidence()
+	if len(acts) != 2 || !acts[1].Read {
+		t.Errorf("a read act call's evidence = %+v", acts)
 	}
 	// The cut result is in the turn's store, and read_result pages it.
 	ref := ""
@@ -555,6 +566,107 @@ func TestCoderTaskClaimAndApprovalWait(t *testing.T) {
 	}
 	if got := ufc.started()[0].ApprovalWait; got != "0s" {
 		t.Errorf("the unattended Coder's approval wait = %q, want 0s", got)
+	}
+}
+
+// ---------- the resolved command ----------
+
+// run_tnctl resolves the command path the way cobra does: a leading flag does not hide the command
+// the turn may not run, and the refusal names it.
+func TestRunTnctlResolvesTheCommand(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	// The resolver answers the command path, as cobra finds it past the flags (cmd wires the real
+	// one; pkg/council may not import cmd).
+	tt.d.cfg.ResolveCommand = func(args []string) ([]string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "council serve"):
+			return []string{"council", "serve"}, nil
+		case strings.Contains(joined, " mcp"):
+			return []string{"mcp"}, nil
+		}
+		return nil, io.EOF
+	}
+	called := false
+	fakeActExec(t, func(context.Context, string, []string, []string, string, time.Duration) (int, string, bool, error) {
+		called = true
+		return 0, "", false, nil
+	})
+	for _, args := range []string{`["-o","json","council","serve"]`, `["--debug","council","serve"]`, `["-n","x","mcp"]`} {
+		res := tt.runTnctl(c.lead, json.RawMessage(`{"args":`+args+`,"why":"x"}`))
+		if !res.IsError || !strings.Contains(res.Text, "does not run") {
+			t.Errorf("%s gave %q, want the refusal", args, res.Text)
+		}
+	}
+	if called {
+		t.Error("a refused command ran tnctl")
+	}
+	// A resolver that fails is an unknown command.
+	tt.d.cfg.ResolveCommand = func([]string) ([]string, error) { return nil, io.EOF }
+	if res := tt.runTnctl(c.lead, json.RawMessage(`{"args":["bogus"],"why":"x"}`)); !res.IsError || !strings.Contains(res.Text, "unknown tnctl command") {
+		t.Errorf("a resolution error gave %q", res.Text)
+	}
+	// Without a hook, the first argument is the fallback.
+	tt.d.cfg.ResolveCommand = nil
+	if res := tt.runTnctl(c.lead, json.RawMessage(`{"args":["council","serve"],"why":"x"}`)); !res.IsError || !strings.Contains(res.Text, "does not run") {
+		t.Errorf("the fallback gave %q", res.Text)
+	}
+}
+
+// needCritique counts a change, not a read: a run_tnctl of a read verb does not ask for the Critic,
+// and a run_host always does.
+func TestNeedCritiqueReadsDoNotCount(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, true, toolRunTnctl, toolRunHost), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	paths := map[string][]string{
+		"robots":                {"robots"},
+		"robots list":           {"robots", "list"},
+		"-o json robots get r1": {"robots", "get"},
+		"approval get apr_1":    {"approval", "get"},
+		"approval wait apr_1":   {"approval", "wait"},
+		"config set k=v":        {"config", "set"},
+	}
+	tt.d.cfg.ResolveCommand = func(args []string) ([]string, error) {
+		if p, ok := paths[strings.Join(args, " ")]; ok {
+			return p, nil
+		}
+		return nil, io.EOF
+	}
+	for _, tc := range []struct {
+		name  string
+		input string
+		read  bool
+	}{
+		{"tnctl robots", `{"args":["robots"],"why":"x"}`, false},
+		{"tnctl robots list", `{"args":["robots","list"],"why":"x"}`, true},
+		{"tnctl -o json robots get r1", `{"args":["-o","json","robots","get","r1"],"why":"x"}`, true},
+		{"tnctl approval get", `{"args":["approval","get","apr_1"],"why":"x"}`, true},
+		{"tnctl approval wait", `{"args":["approval","wait","apr_1"],"why":"x"}`, true},
+		{"tnctl config set", `{"args":["config","set","k=v"],"why":"x"}`, false},
+		{"unknown command", `{"args":["bogus"],"why":"x"}`, false},
+	} {
+		if got := tt.actReads(toolRunTnctl, json.RawMessage(tc.input)); got != tc.read {
+			t.Errorf("%s: actReads = %v, want %v", tc.name, got, tc.read)
+		}
+	}
+	if tt.actReads(toolRunHost, json.RawMessage(`{"command":"ls","why":"x"}`)) {
+		t.Error("run_host is counted as a read")
+	}
+
+	// The evidence path marks a successful read, and the Critic is not needed for it.
+	exit := 0
+	reads := []evidence{{Member: memberCaptain, Tool: toolRunTnctl, Act: true, Read: true, Exit: &exit}}
+	if need, why := needCritique(false, false, false, nil, reads); need || why != "not needed" {
+		t.Errorf("a read act call: %v, %q", need, why)
+	}
+	changes := []evidence{{Member: memberCaptain, Tool: toolRunTnctl, Act: true, Exit: &exit}}
+	if need, why := needCritique(false, false, false, nil, changes); !need || why != "changes" {
+		t.Errorf("a change act call: %v, %q", need, why)
+	}
+	host := []evidence{{Member: memberCaptain, Tool: toolRunHost, Act: true, Exit: &exit}}
+	if need, why := needCritique(false, false, false, nil, host); !need || why != "changes" {
+		t.Errorf("a run_host call: %v, %q", need, why)
 	}
 }
 

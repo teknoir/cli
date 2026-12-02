@@ -139,7 +139,7 @@ func TestUnattendedLine(t *testing.T) {
 
 func TestFleetSystem(t *testing.T) {
 	f := factsOf("creator", testFacts("bot-three", "team-three"), "Person")
-	got := memberSystem(stdRole(t, "creator", "fleet"), f, "creator", testBook())
+	got := memberSystem(stdRole(t, "creator", "fleet"), f, "creator", false, testBook())
 	for _, want := range []string{
 		"You are Fleet",
 		"bot-three",
@@ -387,7 +387,7 @@ func TestMemberSystemNoDoubleSpace(t *testing.T) {
 	r := *stdRole(t, "read", "fleet")
 	blank := "   "
 	r.Persona, r.Instructions = nil, blank
-	got := memberSystem(&r, factsOf("read", nil, "p"), "read", testBook())
+	got := memberSystem(&r, factsOf("read", nil, "p"), "read", false, testBook())
 	if strings.Contains(got, "  ") {
 		t.Errorf("the prompt has a double space:\n%s", got)
 	}
@@ -396,14 +396,14 @@ func TestMemberSystemNoDoubleSpace(t *testing.T) {
 	}
 	// Role instructions that are only white space are left out, not added.
 	r.Instructions = "\n  \t"
-	if got := memberSystem(&r, factsOf("read", nil, "p"), "read", testBook()); strings.Contains(got, "  ") {
+	if got := memberSystem(&r, factsOf("read", nil, "p"), "read", false, testBook()); strings.Contains(got, "  ") {
 		t.Errorf("a blank addendum still reaches the prompt:\n%s", got)
 	}
 }
 
 // A member's level line is the level it runs at, not the bot's: the two differ after an access drop.
 func TestMemberSystemRoleLevel(t *testing.T) {
-	got := memberSystem(stdRole(t, "creator", "fleet"), factsOf("creator", testFacts("scout", "ns"), "Anders"), "read", testBook())
+	got := memberSystem(stdRole(t, "creator", "fleet"), factsOf("creator", testFacts("scout", "ns"), "Anders"), "read", false, testBook())
 	if !strings.Contains(got, levelReadLine) || strings.Contains(got, levelCreatorLine) {
 		t.Errorf("the prompt is not at read:\n%s", got)
 	}
@@ -432,10 +432,10 @@ func TestReviewerSystemAddendum(t *testing.T) {
 
 // reportTail: a data role gets the evidence clause, a role without data tools an empty list.
 func TestReportTail(t *testing.T) {
-	if !strings.Contains(reportTail(true), "findings (each claim with the ids of the tool calls that show it, as evidence)") {
+	if !strings.Contains(reportTail(true, false), "findings (each claim with the ids of the tool calls that show it, as evidence)") {
 		t.Error("the data role's findings clause changed")
 	}
-	if !strings.Contains(reportTail(false), "findings (each claim, with an empty evidence list)") {
+	if !strings.Contains(reportTail(false, false), "findings (each claim, with an empty evidence list)") {
 		t.Error("a role without data tools is asked for evidence")
 	}
 }
@@ -538,11 +538,20 @@ func TestLeadReadLineHintsActAsMe(t *testing.T) {
 // Done, Proposed and Unverified.
 func TestAnswerSections(t *testing.T) {
 	f := factsOf("creator", nil, "Anders")
-	acting := captainAnswerSystem(f, actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator"), testBook())
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	acting := captainAnswerSystem(f, c, testBook())
 	for _, want := range []string{`"Done" (what changed and how it was checked)`, `"Waiting" (changes waiting for the person's OK`, `"Unverified"`} {
 		if !strings.Contains(acting, want) {
 			t.Errorf("the acting answer prompt lacks %q", want)
 		}
+	}
+	// The answer keeps the act tools: its prompt carries the act line whenever the answer offers
+	// run_tnctl.
+	if !c.leadActs() {
+		t.Fatal("the council's lead was not offered run_tnctl")
+	}
+	if !strings.Contains(acting, actLine(c)) || !strings.Contains(acting, actRules) {
+		t.Error("the answer prompt offering run_tnctl lacks the act line")
 	}
 	if strings.Contains(acting, `"Proposed"`) {
 		t.Error("the acting answer prompt still asks for proposals")
@@ -614,10 +623,57 @@ func TestCoderPromptLevel(t *testing.T) {
 	if strings.Contains(routine, "only when the person's request asks for that change") {
 		t.Error("a may-change routine's Coder prompt still points at the person's request")
 	}
+	// Nobody can answer in a routine: a risky command names its approval and is reported, and it is
+	// never waited on.
+	for _, want := range []string{
+		"Risky tnctl commands are not run in a routine: tnctl exits 10 and names an approval the owner answers later; report it under Waiting and do not wait for it.",
+		"Risky host commands are refused in routines.",
+	} {
+		if !strings.Contains(routine, want) {
+			t.Errorf("a may-change routine's Coder prompt lacks %q:\n%s", want, routine)
+		}
+	}
+	for _, bad := range []string{"tnctl approval wait", "run the same `tnctl host run` again", "wait for the person's OK"} {
+		if strings.Contains(routine, bad) {
+			t.Errorf("a may-change routine's Coder prompt asks it to wait: %q", bad)
+		}
+	}
 	// The rules are kept whole when the request is long, host access and all.
 	long := strings.Repeat("r", coder.MaxPromptBytes)
 	got := coderPrompt(long, task, false, coderAccess{Level: "creator", HostAccess: true})
 	if len(got) > coder.MaxPromptBytes || !strings.Contains(got, coderPlatformRule(coderAccess{Level: "creator", HostAccess: true})) || !strings.Contains(got, coderWorkRule) {
 		t.Errorf("a long request cut the rules: %d bytes", len(got))
+	}
+}
+
+// A member with the act tools gets the act rules in place of the "never make them" sentence; a
+// member without them is unchanged.
+func TestMemberSystemActRules(t *testing.T) {
+	r := *stdRole(t, "creator", "fleet")
+	f := factsOf("creator", testFacts("scout", "ns"), "Anders")
+	plain := memberSystem(&r, f, "creator", false, testBook())
+	if !strings.Contains(plain, "proposals (changes worth making and why; never make them)") || strings.Contains(plain, memberActRules) {
+		t.Errorf("a member without act tools has the wrong report tail:\n%s", plain)
+	}
+	acting := memberSystem(&r, f, "creator", true, testBook())
+	if !strings.Contains(acting, memberActRules) {
+		t.Errorf("a member with act tools lacks the act rules:\n%s", acting)
+	}
+	if strings.Contains(acting, "never make them") {
+		t.Error("a member with act tools is still told never to make a change")
+	}
+	if !strings.Contains(acting, "proposals (changes worth making that were outside your task)") {
+		t.Errorf("a member with act tools has the wrong proposals clause:\n%s", acting)
+	}
+	if !strings.Contains(acting, "Waiting") {
+		t.Error("the act rules do not name Waiting")
+	}
+	// No standard template gives a member the act tools: every standard member keeps the old
+	// report tail, so the standard goldens do not change.
+	for _, slug := range []string{"fleet"} {
+		m := *stdRole(t, "creator", slug)
+		if got := memberSystem(&m, f, "creator", false, testBook()); !strings.Contains(got, "never make them") {
+			t.Errorf("the standard member %s lost the proposals clause:\n%s", slug, got)
+		}
 	}
 }

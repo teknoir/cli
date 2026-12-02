@@ -269,12 +269,17 @@ func TestLiveWaitFailedIsAnError(t *testing.T) {
 		return 200, approvalBody("apr_1", "failed", `"result":{"status":422,"body":{"error":{"name":"Invalid","message":"no such robot in your unit"}}}`)
 	})
 	_, err := bot.Do(context.Background(), "DELETE", "robots/scout", nil, nil)
-	var ae *Error
-	if !errors.As(err, &ae) {
-		t.Fatalf("err = %v, want an *Error", err)
+	// A replay the platform refused is its own failure, not a fresh write's *Error: tnctl maps it
+	// by its stored status and never says to log in.
+	var af *ApprovalFailed
+	if !errors.As(err, &af) {
+		t.Fatalf("err = %v, want an *ApprovalFailed", err)
 	}
-	if ae.Status != 422 || !strings.Contains(ae.Message, "no such robot in your unit") {
-		t.Errorf("status %d message %q", ae.Status, ae.Message)
+	if af.Status != 422 || af.ID != "apr_1" {
+		t.Errorf("status %d id %q", af.Status, af.ID)
+	}
+	if want := "The approved change failed: no such robot in your unit."; err.Error() != want {
+		t.Errorf("message %q, want %q", err, want)
 	}
 }
 

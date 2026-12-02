@@ -80,12 +80,22 @@ code, as the write itself would have.
 | Exit | Meaning |
 | --- | --- |
 | 0 | `get`: the approval was read. `wait`: the write ran, and its result is printed. |
-| 1 | `wait`: the write failed; its status is printed (`-o json` names it in `error.code`). |
+| 1 | `wait`: the stored write failed, with no code of its own (an error, or a 5xx). |
 | 2 | Wrong arguments: no approval id, or a negative `--timeout`. Outside bot mode, every request is this. |
-| 3 | No such approval (or not this bot's). |
-| 4 | The wait ran out while the approval was still `pending`; nothing is printed and the approval is unchanged. |
-| 10 | Waiting for a person's OK (`-o json` code `approval_pending`). |
+| 3 | No such approval (or not this bot's); also a stored write that answered 404. |
+| 5 | The stored write was refused by validation (400, 422). |
+| 6 | The platform refused the stored write (401, 403). |
+| 8 | The stored write conflicted (409). |
+| 9 | Too many requests (429). |
+| 10 | Waiting for a person's OK, still `pending` (`-o json` code `approval_pending`). |
 | 11 | The person said no, or the approval expired (`-o json` code `approval_declined`). |
+
+A failed write exits with the code of its stored status: 3, 5, 6, 8, 9, or 1. It is never the
+"re-create the bot" advice: the approval was the bot's, and the platform ran it and said why not.
+
+When the approval is a **host** command (`kind: host`), `wait` prints the command's output and
+exits with the command's exit code, as `tnctl host run` does; a command's own 10 or 11 becomes 1
+with `the command itself exited 10` on stderr.
 
 The same two codes come out of any other bot command whose write the platform holds: exit 10 with
 the id and how to keep waiting, exit 11 when the person refused it.

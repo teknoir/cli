@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -300,11 +301,35 @@ func pendingOf(id string, v *Approval) *ApprovalPending {
 	return p
 }
 
-// FailedApprovalError builds the error of a failed approval as doRaw builds one from the stored
-// status and body. method and the held route name the request; "" and the approval's id stand in for
-// the route when the caller does not know it.
+// ApprovalFailed is a write the person approved and the platform ran, and that the platform then
+// refused: the stored status is the answer, and nothing waits for a person. It is not a login
+// problem, whatever the status is.
+type ApprovalFailed struct {
+	ID     string
+	Status int
+	Body   json.RawMessage
+}
+
+// Error is what tnctl prints: the platform's own message, never the advice to log in or re-create
+// the bot.
+func (e *ApprovalFailed) Error() string {
+	_, msg := parseErrorBody(e.Body)
+	if msg == "" {
+		if body := cleanMessage(strings.TrimSpace(string(e.Body))); body != "" {
+			msg = body
+		}
+	}
+	if msg == "" {
+		msg = "HTTP " + strconv.Itoa(e.Status)
+	}
+	msg = strings.TrimRight(msg, ".")
+	return "The approved change failed: " + msg + "."
+}
+
+// FailedApprovalError builds the error of a failed approval from its stored status and body. method
+// is kept for the call sites that name the held request; the failure itself is the stored answer.
 func FailedApprovalError(method string, v *Approval) error {
-	heldURL := v.ID
+	_ = method
 	status, body := http.StatusInternalServerError, json.RawMessage(nil)
 	if v.Result != nil {
 		if v.Result.Status > 0 {
@@ -312,8 +337,7 @@ func FailedApprovalError(method string, v *Approval) error {
 		}
 		body = rawResultBody(v.Result.Body)
 	}
-	resp := &http.Response{StatusCode: status, Header: http.Header{}}
-	return errorFromResponse(method, heldURL, resp, body)
+	return &ApprovalFailed{ID: v.ID, Status: status, Body: body}
 }
 
 // rawResultBody is the stored response body. A platform that stored it as text sends a JSON string;

@@ -21,8 +21,8 @@ const DefaultURL = "http://teknoir-host-agent.teknoir-host.svc.cluster.local:879
 const EnvURL = "TEKNOIR_HOST_AGENT"
 
 // runMargin is added to a command's timeout for the client's own HTTP deadline: the agent may wait
-// for a person's OK before it runs anything.
-const runMargin = 130 * time.Second
+// up to ConfirmWait for a person's OK, then runs the command, then reports the result.
+const runMargin = 240 * time.Second
 
 // Client is the caller of a bot's host agent.
 type Client struct {
@@ -67,6 +67,10 @@ func KeyFromFile(file string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
+// runDeadline is how long the client waits for the agent: the command's timeout plus runMargin,
+// which covers the agent's wait for a person's OK.
+func runDeadline(req RunRequest) time.Duration { return req.timeout() + runMargin }
+
 // Run asks the agent to run req.Command and returns its answer. The HTTP deadline is the command's
 // timeout plus runMargin. When no agent answers (a connection error), the error wraps ErrUnreachable.
 func (c Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
@@ -78,9 +82,8 @@ func (c Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
-	timeout := req.timeout()
 	// A request that waits for a person carries no timeout of the command's: keep the deadline there.
-	hctx, cancel := context.WithTimeout(ctx, timeout+runMargin)
+	hctx, cancel := context.WithTimeout(ctx, runDeadline(req))
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(hctx, http.MethodPost, c.Base()+"/v1/run", bytes.NewReader(b))
 	if err != nil {
@@ -89,7 +92,7 @@ func (c Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	httpReq.Header.Set("Authorization", "Bearer "+key)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
-	resp, err := (&http.Client{CheckRedirect: noRedirect}).Do(httpReq)
+	resp, err := (&http.Client{CheckRedirect: NoRedirect}).Do(httpReq)
 	if err != nil {
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil {
@@ -108,5 +111,5 @@ func (c Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	return out, nil
 }
 
-// noRedirect stops a redirect from carrying the bot's key to another host.
-func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+// NoRedirect stops a redirect from carrying the bot's key to another host.
+func NoRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

@@ -145,6 +145,11 @@ type Config struct {
 	// Host is the bot's host agent client, for run_host. A zero value reads the address from
 	// $TEKNOIR_HOST_AGENT or the agent's default, and the key from KeyFile.
 	Host hostagent.Client
+	// ResolveCommand resolves a run_tnctl argument list to the command's path below tnctl's root
+	// ("robots get"), the way cobra finds it, flags included. It lets the council refuse the
+	// commands a turn may not run whatever flags come first, and tell a read from a change. nil
+	// falls back to the first argument.
+	ResolveCommand func(args []string) (path []string, err error)
 	// Skills is the kit the council's guides come from: skills/<name>/SKILL.md. nil is KitFS of
 	// DefaultKitDir, the bot's own kit directory first and tnctl's embedded kit second. Tests set it
 	// to a fixed FS, so what the prompts say does not depend on the machine.

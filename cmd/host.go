@@ -28,12 +28,17 @@ it to run a command inside a council turn.
 
   tnctl host run [--timeout 2m] [--cwd /root] -- <command…>
 
+The words after -- are one shell command: one word is sent as it is (so a pipe or a redirect works
+inside it), and several words are each quoted before they are joined, so a path with a space stays
+one word. For pipes, redirects or && pass one quoted string.
+
 The command's exit code is tnctl's, except that its own 10 and 11 become 1 (exit 10 is "waiting for
 a person's OK" and 11 "the person said no", also for tnctl). A risky command waits for the bot's
 creator to approve it in the chat: while it waits, tnctl exits 10 and the same "tnctl host run" asks
 again.`,
 		Example: `  tnctl host run -- systemctl status k3s
-  tnctl host run --timeout 5m --cwd /work -- make build`,
+  tnctl host run --timeout 5m --cwd /root -- make build
+  tnctl host run -- 'apt-get update && apt-get install -y jq'`,
 		RunE: func(cmd *cobra.Command, args []string) error { return cmd.Help() },
 	}
 	c.AddCommand(newHostRunCmd(e))
@@ -73,7 +78,7 @@ func newHostRunCmd(e *cliEnv) *cobra.Command {
 			if len(args) == 0 {
 				return usageErr(`host run needs a command after --, for example: tnctl host run -- uptime`)
 			}
-			command := strings.Join(args, " ")
+			command := shellCommand(args)
 			req := hostagent.RunRequest{
 				Turn:    turn,
 				Claim:   claim,
@@ -166,9 +171,26 @@ func answerHostRun(cmd *cobra.Command, res hostagent.RunResult) error {
 		if msg == "" {
 			msg = "the platform refused the command (" + orDash(res.Code) + ")"
 		}
-		return newErr(codeAuth, "%s", msg)
+		return newErr(hostRefusalCode(res.Code), "%s", msg)
 	}
 	return newErr(codeError, "unexpected answer from the host agent: %q", res.State)
+}
+
+// hostRefusalCode is the exit code of a refusal the host agent answered: the key and the bot's own
+// limits are 6, busy and an approval already running are 8, a bad request is 2, and the rest is a
+// failure to get an answer or to start the command (1).
+func hostRefusalCode(code string) int {
+	switch code {
+	case "forbidden_path", "no_host_access", "not_admin", "unattended", "turn_closed", "declined_recently", hostagent.CodeUnauthorized:
+		return codeAuth
+	case hostagent.CodeBusy, hostagent.CodeAlreadyRunning:
+		return codeConflict
+	case hostagent.CodeBadRequest:
+		return codeUsage
+	case hostagent.CodeHub, hostagent.CodeHubError, hostagent.CodeExecFailed:
+		return codeError
+	}
+	return codeError
 }
 
 // approvalSummary is a summary that is never empty.
@@ -177,4 +199,37 @@ func approvalSummary(s string) string {
 		return s
 	}
 	return "no summary"
+}
+
+// shellCommand is the command line the agent runs: one word is sent as it came (a whole shell
+// command), several words are each shell-quoted and joined with one space, so a word with a space
+// or a quote stays one word.
+func shellCommand(words []string) string {
+	if len(words) == 1 {
+		return words[0]
+	}
+	quoted := make([]string, len(words))
+	for i, w := range words {
+		quoted[i] = shellQuote(w)
+	}
+	return strings.Join(quoted, " ")
+}
+
+// shellQuote quotes one word for bash -lc: a word of only [A-Za-z0-9_@%+=:,./-] is left as it is,
+// every other is single-quoted. Inside the quotes a single quote is written close-quote, an escaped
+// quote, open-quote, so the word stays one word.
+func shellQuote(w string) string {
+	if w != "" && strings.IndexFunc(w, func(r rune) bool { return !shellSafeRune(r) }) < 0 {
+		return w
+	}
+	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+}
+
+// shellSafeRune reports whether r needs no quoting.
+func shellSafeRune(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	}
+	return strings.ContainsRune("_@%+=:,./-", r)
 }
