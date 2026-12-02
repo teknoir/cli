@@ -344,7 +344,7 @@ func (f *Fleet) doRoot(ctx context.Context, method, path string) (json.RawMessag
 	if err != nil {
 		return nil, err
 	}
-	return doRaw(ctx, method, f.rootURL()+"/"+path, token, nil)
+	return f.do(ctx, method, f.rootURL()+"/"+path, token, nil)
 }
 
 func isStatus(err error, status int) bool {

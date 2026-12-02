@@ -76,7 +76,10 @@ Exit codes:
      or it is not local ('add', 'edit', 'remove'), or the off/on is refused (platform item, local item,
      CRD, teknoir.org/required, a Namespace with items that stay on, TOE too old), or the confirmation
      an off asked for changed in between
-  9  rate limited: too many writes; wait the Retry-After time (-o json: error.retryAfter, seconds)`
+  9  rate limited: too many writes; wait the Retry-After time (-o json: error.retryAfter, seconds)
+  10 waiting for a person's OK: inside a TeknoirBot a risky write waits for its creator's OK
+     (tnctl approval wait <id> keeps waiting; approval_pending)
+  11 the person said no, or the approval expired (approval_declined); inside a TeknoirBot only`
 
 func newConfigCmd(e *cliEnv) *cobra.Command {
 	c := &cobra.Command{

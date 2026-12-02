@@ -14,8 +14,14 @@ import (
 	"github.com/teknoir/cli/pkg/config"
 )
 
-// Exit codes of the commands that agents drive (robots, config, exec, logs). They are part of
-// the interface: scripts branch on them. Listed in `tnctl config --help`.
+// Exit codes of the commands that agents drive (robots, config, exec, logs, approval, host). They
+// are part of the interface: scripts branch on them. Listed in `tnctl config --help` and
+// `tnctl approval --help`.
+//
+// 10 and 11 are the approval codes: 10 means a risky write waits for a person's OK (live: run
+// "tnctl approval wait <id>"; not live: it runs when they approve it), 11 means the person said no
+// or the approval expired. "tnctl host run" turns a command's own 10 or 11 into 1, so 10 and 11
+// always mean these.
 const (
 	codeOK        = 0
 	codeError     = 1 // anything else
@@ -27,6 +33,11 @@ const (
 	codeUnhealthy = 7 // applied, but the workload fails (Job failed, CrashLoopBackOff, ImagePullBackOff)
 	codeConflict  = 8 // someone else changed the same thing; try again
 	codeRateLimit = 9 // too many requests: wait the Retry-After time and run it again
+	// codeWaiting is a risky write the platform holds for a person's OK: the bot waits, or asks again
+	// later with "tnctl approval wait".
+	codeWaiting = 10
+	// codeDeclined is an approval the person said no to, or one that expired before anyone answered.
+	codeDeclined = 11
 )
 
 var codeNames = map[int]string{
@@ -39,6 +50,8 @@ var codeNames = map[int]string{
 	codeUnhealthy: "unhealthy",
 	codeConflict:  "conflict",
 	codeRateLimit: "rate_limited",
+	codeWaiting:   "approval_pending",
+	codeDeclined:  "approval_declined",
 }
 
 // codeSessionExpiredName is the JSON error code of an expired login (exit code codeAuth).
@@ -102,6 +115,14 @@ func classify(err error) error {
 			}
 			return newErr(codeAuth, "the bot API did not accept the bot's key: ask a person to re-create the bot")
 		}
+	}
+	var ap *api.ApprovalPending
+	if errors.As(err, &ap) {
+		return &cliError{code: codeWaiting, err: err}
+	}
+	var ad *api.ApprovalDeclined
+	if errors.As(err, &ad) {
+		return &cliError{code: codeDeclined, err: err}
 	}
 	var up *api.UnsupportedPlatformError
 	if errors.As(err, &up) {

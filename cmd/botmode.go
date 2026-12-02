@@ -136,7 +136,8 @@ func botRefusedRoutine(path string) error {
 }
 
 // botPreRun refuses, in bot mode, the commands of botRefused, "ns" with an argument, every council
-// command but the group's help and "council serve", and every routine command but the group's help.
+// command but the group's help, "council serve" and "council host-agent", and every routine command
+// but the group's help.
 // It runs as rootCmd's PersistentPreRunE, so it sees the command that was found before any of it
 // runs.
 func botPreRun(cmd *cobra.Command, args []string) error {
@@ -166,9 +167,9 @@ func botPreRun(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
 		return botRefusedError(path)
 	}
-	// A bot runs "tnctl council serve" and nothing else of the council: the group's own help is
-	// harmless, every other subcommand is a person's.
-	if first == "council" && path != "council" && path != "council serve" {
+	// A bot runs "tnctl council serve" and "council host-agent" (inside its host-agent pod) and nothing
+	// else of the council: the group's own help is harmless, every other subcommand is a person's.
+	if first == "council" && path != "council" && path != "council serve" && path != "council host-agent" {
 		cmd.SilenceUsage = true
 		return botRefusedCouncil(path)
 	}

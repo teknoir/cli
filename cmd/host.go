@@ -1,0 +1,180 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/teknoir/cli/pkg/hostagent"
+)
+
+// newHostCmd is "tnctl host": a bot's own commands for the computer it runs on. It runs only inside
+// a TeknoirBot.
+func newHostCmd(e *cliEnv) *cobra.Command {
+	c := &cobra.Command{
+		Use:          "host",
+		Short:        "Run a command on the bot's own computer (inside a TeknoirBot only)",
+		SilenceUsage: true,
+		Long: `Run a command on the bot's own computer.
+
+A TeknoirBot's computer has a host agent: a small server that runs one shell command at a time as
+root on the bot's VM, and obeys only the platform's answer for every command. "tnctl host run" asks
+it to run a command inside a council turn.
+
+  tnctl host run [--timeout 2m] [--cwd /root] -- <command…>
+
+The command's exit code is tnctl's, except that its own 10 and 11 become 1 (exit 10 is "waiting for
+a person's OK" and 11 "the person said no", also for tnctl). A risky command waits for the bot's
+creator to approve it in the chat: while it waits, tnctl exits 10 and the same "tnctl host run" asks
+again.`,
+		Example: `  tnctl host run -- systemctl status k3s
+  tnctl host run --timeout 5m --cwd /work -- make build`,
+		RunE: func(cmd *cobra.Command, args []string) error { return cmd.Help() },
+	}
+	c.AddCommand(newHostRunCmd(e))
+	return c
+}
+
+// hostRunOutsideTurn is the refusal of "tnctl host run" outside a council turn.
+func hostRunOutsideTurn() error {
+	return usageErr("tnctl host run works only inside a council turn")
+}
+
+// newHostRunCmd is "tnctl host run -- <command…>".
+func newHostRunCmd(e *cliEnv) *cobra.Command {
+	var timeout time.Duration
+	var cwd string
+	c := &cobra.Command{
+		Use:          "run [--timeout 2m] [--cwd /root] -- <command…>",
+		Short:        "Run one shell command as root on the bot's computer",
+		SilenceUsage: true,
+		Args:         cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			on, _, _, _, err := botMode()
+			if err != nil {
+				return err
+			}
+			if !on {
+				return errHostRunOutsideBot()
+			}
+			turn := strings.TrimSpace(os.Getenv("TEKNOIRBOT_TURN"))
+			claim := strings.TrimSpace(os.Getenv("TEKNOIRBOT_CLAIM"))
+			if turn == "" || claim == "" {
+				return hostRunOutsideTurn()
+			}
+			if timeout < time.Second || timeout > 10*time.Minute {
+				return usageErr("--timeout must be 1s to 10m")
+			}
+			if len(args) == 0 {
+				return usageErr(`host run needs a command after --, for example: tnctl host run -- uptime`)
+			}
+			command := strings.Join(args, " ")
+			req := hostagent.RunRequest{
+				Turn:    turn,
+				Claim:   claim,
+				Member:  strings.TrimSpace(os.Getenv("TEKNOIRBOT_MEMBER")),
+				Command: command,
+			}
+			if cmd.Flags().Changed("cwd") {
+				req.Cwd = cwd
+			}
+			// Seconds, rounded up: the agent takes whole seconds, 1 to 600.
+			secs := int((timeout + time.Second - 1) / time.Second)
+			if secs > hostagent.MaxTimeoutSec {
+				secs = hostagent.MaxTimeoutSec
+			}
+			if secs != hostagent.DefaultTimeoutSec {
+				req.TimeoutSec = secs
+			}
+			res, err := e.runHost(cmd.Context(), req)
+			if err != nil {
+				return err
+			}
+			return answerHostRun(cmd, res)
+		},
+	}
+	c.Flags().DurationVar(&timeout, "timeout", 2*time.Minute, "how long the command may run (at most 10m)")
+	c.Flags().StringVar(&cwd, "cwd", hostagent.DefaultCwd, "the command's working directory")
+	return c
+}
+
+// runHost calls the bot's host agent, or the fake a test set.
+func (e *cliEnv) runHost(ctx context.Context, req hostagent.RunRequest) (hostagent.RunResult, error) {
+	if e != nil && e.hostRun != nil {
+		return e.hostRun(ctx, req)
+	}
+	client := hostagent.Client{Key: func() (string, error) {
+		_, _, _, keyFile, err := botMode()
+		if err != nil {
+			return "", err
+		}
+		return hostagent.KeyFromFile(keyFile)
+	}}
+	res, err := client.Run(ctx, req)
+	if err != nil {
+		if errors.Is(err, hostagent.ErrUnreachable) {
+			// The bot's computer has no host agent yet: not a usage error, and nothing ran.
+			return hostagent.RunResult{}, newErr(codeError, "this bot's computer has no host agent yet")
+		}
+		return hostagent.RunResult{}, classify(err)
+	}
+	return res, nil
+}
+
+// answerHostRun prints what the agent answered and ends with the exit code it carries.
+func answerHostRun(cmd *cobra.Command, res hostagent.RunResult) error {
+	out := cmd.OutOrStdout()
+	switch res.State {
+	case hostagent.StateDone:
+		if res.Output != "" {
+			if _, err := fmt.Fprint(out, res.Output); err != nil {
+				return err
+			}
+			if !strings.HasSuffix(res.Output, "\n") {
+				_, _ = fmt.Fprintln(out)
+			}
+		}
+		if res.Exit == codeWaiting || res.Exit == codeDeclined {
+			// 10 and 11 always mean an approval, never the command's own code: the note says so.
+			return newErr(codeError, "the command itself exited %d", res.Exit)
+		}
+		if res.Exit != 0 {
+			return &exitError{code: res.Exit}
+		}
+		return nil
+	case hostagent.StateWaiting:
+		switch {
+		case res.Approval == nil:
+			return newErr(codeWaiting, `Waiting for the person's OK. Run the same "tnctl host run" again to keep waiting.`)
+		case res.Approval.Live:
+			return newErr(codeWaiting, `Waiting for the person's OK (approval %s): %s. Run the same "tnctl host run" again to keep waiting.`,
+				res.Approval.ID, approvalSummary(res.Approval.Summary))
+		default:
+			return newErr(codeWaiting, `Asked for the person's OK (approval %s): %s. Run the same "tnctl host run" again to keep waiting.`,
+				res.Approval.ID, approvalSummary(res.Approval.Summary))
+		}
+	case hostagent.StateRefused:
+		if res.Code == hostagent.CodeDeclined {
+			return newErr(codeDeclined, "%s", approvalSummary(res.Message))
+		}
+		msg := res.Message
+		if msg == "" {
+			msg = "the platform refused the command (" + orDash(res.Code) + ")"
+		}
+		return newErr(codeAuth, "%s", msg)
+	}
+	return newErr(codeError, "unexpected answer from the host agent: %q", res.State)
+}
+
+// approvalSummary is a summary that is never empty.
+func approvalSummary(s string) string {
+	if s = strings.TrimSpace(s); s != "" {
+		return s
+	}
+	return "no summary"
+}

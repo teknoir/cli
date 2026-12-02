@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -48,12 +49,17 @@ var versionCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(versionCmd)
+	// approval and host are a bot's own command groups; bot mode allows them (they are not in
+	// botRefused).
+	rootCmd.AddCommand(newApprovalCmd(defaultEnv), newHostCmd(defaultEnv))
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
 	api.Version = Version
+	// The approval wait counts from here, so a bot's whole command stays inside the caller's limit.
+	api.ProcessStart = time.Now()
 	// --version and `tnctl version`: which release is installed (goreleaser stamps it; "dev" otherwise)
 	rootCmd.Version = Version
 	rootCmd.SetVersionTemplate("tnctl {{.Version}}\n")

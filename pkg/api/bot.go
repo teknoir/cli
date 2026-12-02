@@ -59,7 +59,7 @@ func (f *Fleet) BotWhoami(ctx context.Context) (*BotWhoami, json.RawMessage, err
 		return nil, nil, err
 	}
 	u := strings.TrimSuffix(f.rootURL(), "/fleet") + "/whoami"
-	raw, err := doRaw(ctx, "GET", u, token, nil)
+	raw, err := f.do(ctx, "GET", u, token, nil)
 	out, raw, err := decode[BotWhoami](raw, err)
 	return &out, raw, err
 }
