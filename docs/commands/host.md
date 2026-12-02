@@ -85,6 +85,7 @@ states, never the command's.
 | 2 | Wrong arguments, or outside bot mode, or outside a council turn, or a request the agent refused as `bad_request`. |
 | 6 | The platform refused the command: the bot's key was refused, it is not at Act as me, the creator is not an admin, the turn is closed, an unattended run, a forbidden path, or a request declined recently. |
 | 8 | Another command is running (`busy`), or this approval is already running (`already_running`). |
+| 9 | Too many approvals of this bot are waiting for an answer (`too_many_approvals`). |
 | 10 | Waiting for a person's OK: run the same `tnctl host run` again to keep waiting. |
 | 11 | The person said no, or the approval expired. |
 

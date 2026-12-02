@@ -177,14 +177,16 @@ func answerHostRun(cmd *cobra.Command, res hostagent.RunResult) error {
 }
 
 // hostRefusalCode is the exit code of a refusal the host agent answered: the key and the bot's own
-// limits are 6, busy and an approval already running are 8, a bad request is 2, and the rest is a
-// failure to get an answer or to start the command (1).
+// limits are 6, busy and an approval already running are 8, too many open approvals is 9, a bad
+// request is 2, and the rest is a failure to get an answer or to start the command (1).
 func hostRefusalCode(code string) int {
 	switch code {
 	case "forbidden_path", "no_host_access", "not_admin", "unattended", "turn_closed", "declined_recently", hostagent.CodeUnauthorized:
 		return codeAuth
 	case hostagent.CodeBusy, hostagent.CodeAlreadyRunning:
 		return codeConflict
+	case "too_many_approvals":
+		return codeRateLimit
 	case hostagent.CodeBadRequest:
 		return codeUsage
 	case hostagent.CodeHub, hostagent.CodeHubError, hostagent.CodeExecFailed:

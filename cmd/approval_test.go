@@ -404,6 +404,7 @@ func TestHostRunRefusalCodes(t *testing.T) {
 		{"unauthorized", codeAuth},
 		{"busy", codeConflict},
 		{"already_running", codeConflict},
+		{"too_many_approvals", codeRateLimit},
 		{"bad_request", codeUsage},
 		{"hub_unreachable", codeError},
 		{"hub_error", codeError},
