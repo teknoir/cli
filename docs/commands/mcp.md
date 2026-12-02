@@ -2,9 +2,10 @@
 
 Run a **read-only MCP server** over stdio for an AI coding agent (Claude Code, Codex, OpenCode). The agent
 gets typed tools that answer from the platform's fleet API (`whoami`, as a person, from the stored login);
-none of the 19 read tools changes anything. Started with `--council`, the server also offers five
-`council_*` tools that hand work to a TeknoirBot's council: `council_ask` and `council_run` start work on
-the bot and spend its token budget; `council_info`, `council_roles` and `council_result` only read. They
+none of the 19 read tools changes anything. Started with `--council`, the server also offers six
+`council_*` tools: five hand work to a TeknoirBot's council (`council_ask` and `council_run` start work on
+the bot and spend its token budget; `council_info`, `council_roles` and `council_result` only read), and
+`council_routines` reads the bot's routines. They
 are for a person's own agent only: inside a TeknoirBot the server refuses `--council`. The server works as
 whoever `tnctl` is: your `tnctl login` session, or, inside a TeknoirBot, the bot and its own teamspace.
 
@@ -56,12 +57,15 @@ kit's Claude Code plugin. Codex and OpenCode list the same tools under the serve
 
 ## The council tools (`--council`)
 
-`--council` adds five tools that hand work to a TeknoirBot's councils: a council's lead plans and answers,
+`--council` adds six tools: five hand work to a TeknoirBot's councils — a council's lead plans and answers,
 its members do the work — premade ones such as `fleet` and `coder`, the teamspace's shared ones, the bot's
-own — and its reviewer, when it has one, checks the members' reports when the turn needs it. To have
+own — and its reviewer, when it has one, checks the members' reports when the turn needs it — and
+`council_routines` reads the bot's routines. To have
 several members work at once, ask each with `wait_seconds` 0 and collect their reports with
 `council_result` (clients may run council calls one at a time). The council runs on the bot itself:
-`council_ask` and `council_run` start turns on it, and `council_result` gives a turn's state and result.
+`council_ask` and `council_run` start turns on it, `council_result` gives a turn's state and result, and
+`council_routines` lists the routines with their last runs. No tool creates, changes or runs a routine: a
+person does that with [`tnctl routine`](routine.md).
 
 ```bash
 tnctl agent install --mcp --council              # every agent, in the user scope
@@ -82,6 +86,7 @@ council with these tools.
 | `council_ask` | `bot`, `member`, `task`, `effort`, `wait_seconds`, `namespace` | One member's turn: `untrusted`, `turnId`, `threadId`, `member`, `state` and, once it ends, `report`, `final`, `usage` and `error`; `next` while it still runs. `member` is its slug, such as `fleet` or `coder`, or `<scope>/<slug>` (scope `bot`, `teamspace` or `template`) when two members share a slug; `council_info` lists the default council's members (`council.roster.members`), `council_roles` every member the bot may ask (those with kind `member`). A lead's or a reviewer's slug is refused by the platform with `The Captain leads every turn: ask without @.`, with the name of the lead of the bot's default council in place of Captain. A member other than the coder reports in Fleet's shape: `summary`, `findings` (`claim`, `evidence`), `proposals` (`what`, `why`), `confidence` and `open_questions`; the coder in its OpenCode task's shape: `state`, `reason`, `text`, `error`, `changed`, `sessionId`, `steps`, `tools`, `usage`, `durationMs`. |
 | `council_run` | `bot`, `question`, `roster`, `mode` (`auto`, `quick` or `council`), `thorough`, `effort`, `wait_seconds`, `namespace` | A whole council turn: `untrusted`, `turnId`, `threadId`, `state` and, once it ends, `answer` (the lead's markdown), `members` (each with `member`; `name`, missing from an older bot; `task`, the task's number in the turn; and `summary`: for a member other than `coder` its report's `summary`, for `coder` the start of its answer, or its error when it has none, with its state when its task did not finish), `critique` (the reviewer's, when the council has one and the turn needed it: `issues` of `member`, `severity`, `claim`, `why`, and `note`), `usage` and `error`; `next` while it still runs. `roster` takes a council's `name` (not its `displayName`) from `council_info`'s `council.rosters`; empty is the bot's default council. `thorough: true` asks for the most careful answer: the same as `mode` `council`, and the platform records the question as thorough; it is refused with `mode` `auto` or `quick`. |
 | `council_result` | `bot`, `turn_id`, `wait_seconds`, `namespace` | That turn again, in the shape of the tool that started it: its `state`, and its result once it ended. A turn this session did not start (an earlier session's, or the web chat's, found in the bot's chats) is taken from the chat's record, and its events are followed only from there: one that had already ended has an ask turn's `final` without its `report`, and none of a council turn's `members` or `critique`. |
+| `council_routines` | `bot`, `namespace` | The bot's routines: `routines`, each the list's view (its `name`, `displayName`, `state`, `schedule` with the hub's `text`, `nextRunAt`, `lastRun`, `owner`, `tokens`, `budget`, `expiresAt`, `notify`, `unread` and what needs attention) with its last 5 runs under `runs` (each with `trigger`, `slotAt`, `state`, `reason`, `tokens`, `durationMs`, `turnId`), and `summary` (how many are active, the next run, today's routine tokens and the runs of the last hour). It carries no prompt, changes nothing, and there is no tool that creates, changes or runs a routine. Read-only. |
 
 How they behave:
 
@@ -192,8 +197,9 @@ How they behave:
   ended `failed` or `expired`, next to whatever partial results there are; a turn that ended `done` has
   none, and a `cancelled` one usually none. A turn still `running` can already carry one that did not end
   it, such as the platform's `too_many_events` or a member's timeout the bot recovered from.
-- **Who may use them.** `council_info` and `council_roles` need any device role (viewer, developer or
-  admin) and the bot in your organisation units (for `council_roles`, when it names one); `council_info`
+- **Who may use them.** `council_info`, `council_roles` and `council_routines` need any device role
+  (viewer, developer or admin) and the bot in your organisation units (for `council_roles`, when it names
+  one); `council_info`
   says whether you may chat
   (`canChat`, and `reason` when you may not) without starting a turn. `council_ask`, `council_run` and
   `council_result` need what chatting with the bot needs: its creator, at Read only and Off also the
@@ -208,7 +214,8 @@ How they behave:
   nothing, and each is annotated read-only and idempotent: none of them runs a command, opens a session,
   logs in or writes to the platform; `mqtt_get_sample` keeps the samples it spills as `0600` files in its
   own capture directory (see "Where captures live"), deleted after 30 minutes or when the session ends.
-  `council_info` and `council_roles` are annotated read-only and idempotent, like the read tools.
+  `council_info`, `council_roles` and `council_routines` are annotated read-only and idempotent, like the
+  read tools.
   `council_ask` and `council_run` are annotated not read-only, not idempotent, not destructive and
   open-world: the bot runs its own processes on its own computer. `council_result`, which only reads, is
   annotated the same way, because each of its waits holds one of the person's four event streams: with
@@ -221,8 +228,9 @@ How they behave:
   `mqtt_get_sample`, `mqtt_read` and the `inspect_*` tools. `council_ask`, `council_run` and
   `council_result` carry the same warning about their results, which are text the bot's models wrote;
   `council_info` returns the platform's JSON as it is and `council_roles` the platform's members and catalog
-  (with `bot`, `available` reordered: the bot's own first, then the teamspace's, then the premade ones),
-  and both warn that the names and descriptions in them are text people of the teamspace wrote.
+  (with `bot`, `available` reordered: the bot's own first, then the teamspace's, then the premade ones), and
+  `council_routines` the routines and their runs; all three warn that the names and descriptions in them are
+  text people of the teamspace wrote.
 - **`namespace`** is an optional input of every tool but `whoami`, `list_teamspaces` and `mqtt_read` (which reads this server's own captures); empty means the
   teamspace `tnctl` targets. The login and the teamspace are read on every call, so `tnctl ns` and
   `tnctl login` in another terminal count on the next call, with no restart, unless the server was started
@@ -238,7 +246,8 @@ How they behave:
   inputs narrow the query; for `council_roles` it is `The result was cut at whole items to fit 48 KiB:
   tnctl council role list -n <ns> --bot <bot> --templates lists every member.` (without `bot`, the same
   without `--bot <bot>`), with the teamspace it read in place of `<ns>` — see
-  [`council role`](council-roles.md). A result that is
+  [`council role`](council-roles.md); for `council_routines` it names `tnctl routine list --bot <bot> -n
+  <ns>` and `tnctl routine runs <name> --bot <bot>` ([`routine`](routine.md)). A result that is
   not such an array is cut at a line and ends with `… truncated: shown S of T bytes, k of n lines; narrow
   the query` — or, for a JSON text that cannot be cut at whole elements of an array (an object whose
   largest member is a string, like `inspect_logs`' `text`), `… truncated: shown S of T bytes of JSON text;

@@ -61,7 +61,8 @@ func TestDefaultConfigIsTheConfigFlag(t *testing.T) {
 func TestRootOutputFlagHelp(t *testing.T) {
 	const want = "Output format of the commands that support it: table, json or yaml (default table); other " +
 		"commands ignore it. council role export prints YAML only; chat, chat threads, council role list, " +
-		"council roster list and mqtt stream|sample take --json instead. Data goes to stdout, progress to stderr"
+		"council roster list, routine list, routine runs and mqtt stream|sample take --json instead. Data goes " +
+		"to stdout, progress to stderr"
 	f := rootCmd.PersistentFlags().Lookup("output")
 	if f == nil {
 		t.Fatal("no persistent -o/--output flag")

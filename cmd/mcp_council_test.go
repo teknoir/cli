@@ -210,15 +210,16 @@ func TestMCPCouncilToolsAreListed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 24 {
-		t.Fatalf("%d tools, want 24", len(tools.Tools))
+	if len(tools.Tools) != 25 {
+		t.Fatalf("%d tools, want 25", len(tools.Tools))
 	}
 	want := map[string][]string{
-		"council_info":   {"bot"},
-		"council_roles":  nil,
-		"council_ask":    {"bot", "member", "task"},
-		"council_run":    {"bot", "question"},
-		"council_result": {"bot", "turn_id"},
+		"council_info":     {"bot"},
+		"council_roles":    nil,
+		"council_routines": {"bot"},
+		"council_ask":      {"bot", "member", "task"},
+		"council_run":      {"bot", "question"},
+		"council_result":   {"bot", "turn_id"},
 	}
 	seen := 0
 	for _, tool := range tools.Tools {
@@ -226,7 +227,7 @@ func TestMCPCouncilToolsAreListed(t *testing.T) {
 			t.Errorf("%s: an output schema would send the result again as structured content", tool.Name)
 		}
 		note := mcpCouncilUntrustedNote
-		if tool.Name == "council_info" || tool.Name == "council_roles" {
+		if tool.Name == "council_info" || tool.Name == "council_roles" || tool.Name == "council_routines" {
 			note = mcpCouncilPeopleNote
 		}
 		if !strings.HasSuffix(tool.Description, note) {
@@ -246,7 +247,7 @@ func TestMCPCouncilToolsAreListed(t *testing.T) {
 		if a.DestructiveHint == nil || *a.DestructiveHint {
 			t.Errorf("%s: annotations %+v", tool.Name, a)
 		}
-		if tool.Name == "council_info" || tool.Name == "council_roles" {
+		if tool.Name == "council_info" || tool.Name == "council_roles" || tool.Name == "council_routines" {
 			// they only read: the annotations of the read tools
 			if !a.ReadOnlyHint || !a.IdempotentHint || a.OpenWorldHint == nil || *a.OpenWorldHint {
 				t.Errorf("%s: annotations %+v, want read-only", tool.Name, a)
@@ -270,8 +271,8 @@ func TestMCPCouncilToolsAreListed(t *testing.T) {
 			t.Errorf("%s: required %v, want %v", tool.Name, got, req)
 		}
 	}
-	if seen != 5 {
-		t.Errorf("%d of the 5 council tools are listed", seen)
+	if seen != 6 {
+		t.Errorf("%d of the 6 council tools are listed", seen)
 	}
 	if got := cs.InitializeResult().Instructions; got != mcpCouncilInstructions {
 		t.Errorf("instructions %q, want %q", got, mcpCouncilInstructions)
@@ -287,10 +288,11 @@ func TestMCPCouncilTexts(t *testing.T) {
 		t.Fatal(err)
 	}
 	desc := map[string]string{
-		"council_info":  "Who may chat with a TeknoirBot and its councils: the bot's state, whether you may chat (and why not), the default council's members with their models, today's token budget, and the bot's councils (council.roster is the default council with its members; council.rosters lists every council by name, for council_run's roster). Call it before council_ask or council_run. " + mcpCouncilPeopleNote,
-		"council_roles": "The members a TeknoirBot's councils can use. With bot: available lists every member the bot may ask or put in a council (the bot's own first, then the teamspace's, then the premade ones; each with its slug, scope, kind, model, effort, tool groups and status), and catalog the tool groups, skills and limits. Without bot: the teamspace's catalog (the premade members and councils, and the teamspace's shared members). council_ask takes the slug of one whose kind is member (leads and reviewers only lead or check a council), or <scope>/<slug> when two members share a slug. " + mcpCouncilPeopleNote,
-		"council_ask":   "Give one member of a TeknoirBot's council a task: fleet looks at the teamspace's robots and devices with the read tools, coder works on the bot's own computer (code, builds, its k3s cluster), and council_roles lists every member the bot may ask. You lead: split the work and judge the reports; to have several members work at once, ask each with wait_seconds 0 and collect their reports with council_result (clients may run council calls one at a time). Each member keeps one conversation per MCP session, so a follow-up task sees the earlier ones; name it the same way each time (fleet and template/fleet are two conversations). It waits up to wait_seconds (default 45) for the report; a turn still running is fetched with council_result. It starts work on the bot and uses its token budget. " + mcpCouncilUntrustedNote,
-		"council_run":   "Ask one of a TeknoirBot's councils: its lead plans, convenes members when needed, and answers; the council's reviewer, when it has one, checks the members' reports when the turn needs it. roster picks the council by name (council_info lists them in council.rosters); without it the bot's default council answers. Each council keeps one conversation per MCP session, so a follow-up sees the earlier turns; name it the same way each time (an empty roster and the default council's name are two conversations). mode quick has the lead answer alone, auto (the default) lets the lead decide, and council (or thorough: true) has the lead convene members, at most 3, and the reviewer, if the council has one, check their reports: slower, several times the tokens. The lead still answers alone when it has no member it may convene, or when its tool rounds, the budget or the time run out first. It waits like council_ask; a turn still running is fetched with council_result. It starts work on the bot and uses its token budget. " + mcpCouncilUntrustedNote,
+		"council_info":     "Who may chat with a TeknoirBot and its councils: the bot's state, whether you may chat (and why not), the default council's members with their models, today's token budget, and the bot's councils (council.roster is the default council with its members; council.rosters lists every council by name, for council_run's roster). Call it before council_ask or council_run. " + mcpCouncilPeopleNote,
+		"council_roles":    "The members a TeknoirBot's councils can use. With bot: available lists every member the bot may ask or put in a council (the bot's own first, then the teamspace's, then the premade ones; each with its slug, scope, kind, model, effort, tool groups and status), and catalog the tool groups, skills and limits. Without bot: the teamspace's catalog (the premade members and councils, and the teamspace's shared members). council_ask takes the slug of one whose kind is member (leads and reviewers only lead or check a council), or <scope>/<slug> when two members share a slug. " + mcpCouncilPeopleNote,
+		"council_routines": "The routines of a TeknoirBot: the questions its councils answer on a schedule, each with its state, schedule, next and last run, owner, token use and what needs attention, and its last 5 runs; with a summary of the bot's routines (how many are active, the next run, today's routine tokens and the runs of the last hour). It changes nothing: it carries no prompt, and there is no tool that creates, changes or runs a routine. A person makes, changes or runs a routine with tnctl routine. " + mcpCouncilPeopleNote,
+		"council_ask":      "Give one member of a TeknoirBot's council a task: fleet looks at the teamspace's robots and devices with the read tools, coder works on the bot's own computer (code, builds, its k3s cluster), and council_roles lists every member the bot may ask. You lead: split the work and judge the reports; to have several members work at once, ask each with wait_seconds 0 and collect their reports with council_result (clients may run council calls one at a time). Each member keeps one conversation per MCP session, so a follow-up task sees the earlier ones; name it the same way each time (fleet and template/fleet are two conversations). It waits up to wait_seconds (default 45) for the report; a turn still running is fetched with council_result. It starts work on the bot and uses its token budget. " + mcpCouncilUntrustedNote,
+		"council_run":      "Ask one of a TeknoirBot's councils: its lead plans, convenes members when needed, and answers; the council's reviewer, when it has one, checks the members' reports when the turn needs it. roster picks the council by name (council_info lists them in council.rosters); without it the bot's default council answers. Each council keeps one conversation per MCP session, so a follow-up sees the earlier turns; name it the same way each time (an empty roster and the default council's name are two conversations). mode quick has the lead answer alone, auto (the default) lets the lead decide, and council (or thorough: true) has the lead convene members, at most 3, and the reviewer, if the council has one, check their reports: slower, several times the tokens. The lead still answers alone when it has no member it may convene, or when its tool rounds, the budget or the time run out first. It waits like council_ask; a turn still running is fetched with council_result. It starts work on the bot and uses its token budget. " + mcpCouncilUntrustedNote,
 	}
 	props := map[string]map[string]string{
 		"council_ask": {"member": "which member: its slug, such as fleet or coder, or <scope>/<slug> (scope bot, teamspace or template) when two members share a slug; council_info lists the default council's members (council.roster.members), council_roles every member the bot may ask (those with kind member)"},
@@ -325,14 +327,15 @@ func TestMCPCouncilTexts(t *testing.T) {
 		t.Errorf("instructions %q, want them to open with %q", got, want)
 	}
 	c := newMCPCmd(&cliEnv{})
-	if got, want := c.Flags().Lookup("council").Usage, "also offer the five council tools: hand work to a TeknoirBot's council (a person's own agent only)"; got != want {
+	if got, want := c.Flags().Lookup("council").Usage, "also offer the six council tools: hand work to a TeknoirBot's council, and list its routines (a person's own agent only)"; got != want {
 		t.Errorf("--council: %q, want %q", got, want)
 	}
 	long := "With --council it also offers council_info, council_roles, council_ask, council_run and\n" +
-		"council_result: they hand work to a TeknoirBot's council, so that your own agent can lead while the\n" +
-		"bot's members do the work, or ask one of the bot's councils to answer. council_ask and council_run\n" +
-		"start work on the bot and spend its token budget; council_info, council_roles and council_result\n" +
-		"only read. --council is for a person's own agent; a TeknoirBot cannot drive a council.\n"
+		"council_result, which hand work to a TeknoirBot's council, so that your own agent can lead while the\n" +
+		"bot's members do the work, or ask one of the bot's councils to answer, and council_routines, which\n" +
+		"lists the bot's routines with their last runs. council_ask and council_run start work on the bot and\n" +
+		"spend its token budget; council_info, council_roles, council_result and council_routines only read.\n" +
+		"--council is for a person's own agent; a TeknoirBot cannot drive a council.\n"
 	if !strings.Contains(c.Long, long) {
 		t.Errorf("Long has no paragraph\n%s", long)
 	}

@@ -343,6 +343,10 @@ type CouncilError struct {
 	Archived    bool         // conflict on an archived member
 	UsedBy      []CouncilUse // role_in_use
 	HiddenCount int          // role_in_use: councils the person cannot see
+	// Run is the open run a routine's run_open or exists refusal names; nil when absent.
+	Run *RunView
+	// NextAt is when a routine's next run may start (too_soon), in milliseconds since the epoch.
+	NextAt *int64
 }
 
 // CouncilErrorOf returns the council refusal inside err: false when err holds no *Error, its body is not a JSON
@@ -396,6 +400,14 @@ func CouncilErrorOf(err error) (*CouncilError, bool) {
 	var hidden int
 	if json.Unmarshal(keys["hiddenCount"], &hidden) == nil {
 		ce.HiddenCount = hidden
+	}
+	var run RunView
+	if json.Unmarshal(keys["run"], &run) == nil && run.ID != "" {
+		ce.Run = &run
+	}
+	var nextAt *int64
+	if json.Unmarshal(keys["nextAt"], &nextAt) == nil {
+		ce.NextAt = nextAt
 	}
 	return ce, true
 }

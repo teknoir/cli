@@ -65,7 +65,7 @@ With no `--agent` every agent is installed for, in the user scope.
 - `--council` (with `--mcp`) registers `tnctl mcp --council` instead of the read-only server: the read
   tools plus `council_info`, `council_roles`, `council_ask`, `council_run` and `council_result`, which hand
   work to a TeknoirBot's council (`council_ask` and `council_run` start work on the bot; the other three
-  only read). The entry has two forms and an install switches between them without `--force`;
+  only read), and `council_routines`, which lists the bot's routines. The entry has two forms and an install switches between them without `--force`;
   `agent list` marks the council one with `(council)`.
 - `--hooks` installs the guard hook for Claude Code and adds a `PreToolUse` entry for `Bash` and the
   `teknoir` MCP tools (`mcp__teknoir__*`, or `mcp__plugin_teknoir_teknoir__*` when the server comes from
