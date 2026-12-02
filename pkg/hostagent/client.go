@@ -32,8 +32,12 @@ type Client struct {
 	Key func() (string, error)
 }
 
+// MsgNotReady is what tnctl and the council say when no host agent answers: root arrives with the
+// next update of the bot's computer.
+const MsgNotReady = "Root on this bot's computer is not ready yet: it arrives with the next update of the bot's computer."
+
 // ErrUnreachable is what Run reports when no host agent answers: this bot's computer has none yet.
-var ErrUnreachable = errors.New("this bot's computer has no host agent yet")
+var ErrUnreachable = errors.New("root on this bot's computer is not ready yet: it arrives with the next update of the bot's computer")
 
 // Base is the agent's address: BaseURL, then $TEKNOIR_HOST_AGENT, then DefaultURL.
 func (c Client) Base() string {

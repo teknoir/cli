@@ -20,8 +20,10 @@ import (
 //
 // 10 and 11 are the approval codes: 10 means a risky write waits for a person's OK (live: run
 // "tnctl approval wait <id>"; not live: it runs when they approve it), 11 means the person said no
-// or the approval expired. "tnctl host run" turns a command's own 10 or 11 into 1, so 10 and 11
-// always mean these.
+// or the approval expired, including a write refused a moment after their no (a 429
+// ApprovalDeclinedRecently). "tnctl host run" is the one command whose result is another command's
+// exit code: it turns a command's own 6, 8, 9, 10 or 11 into 1, so those codes always mean the
+// refusals and approvals they mean for tnctl.
 const (
 	codeOK        = 0
 	codeError     = 1 // anything else
@@ -56,6 +58,13 @@ var codeNames = map[int]string{
 
 // codeSessionExpiredName is the JSON error code of an expired login (exit code codeAuth).
 const codeSessionExpiredName = "session_expired"
+
+// approvalDeclinedRecentlyName is the platform's error name of a write refused because the person
+// said no to the same request a moment ago (a 429, exit code codeDeclined).
+const approvalDeclinedRecentlyName = "ApprovalDeclinedRecently"
+
+// msgApprovalDeclinedRecently is what tnctl prints for that refusal.
+const msgApprovalDeclinedRecently = "The person said no to this a moment ago; ask them before you try again."
 
 // codeDeviceDisabledName is the JSON error code of a device that a teamspace admin disabled.
 const codeDeviceDisabledName = "device_disabled"
@@ -126,6 +135,12 @@ func classify(err error) error {
 	if errors.As(err, &ap) {
 		return &cliError{code: codeWaiting, err: err}
 	}
+	var aa *api.ApprovalApproved
+	if errors.As(err, &aa) {
+		// A host approval the person approved: the same host command, asked again, runs it. Exit 10,
+		// as for a write still waiting, with its own message.
+		return &cliError{code: codeWaiting, err: err}
+	}
 	var ad *api.ApprovalDeclined
 	if errors.As(err, &ad) {
 		return &cliError{code: codeDeclined, err: err}
@@ -137,6 +152,11 @@ func classify(err error) error {
 	}
 	var ae *api.Error
 	if errors.As(err, &ae) {
+		if ae.Status == http.StatusTooManyRequests && ae.Code == approvalDeclinedRecentlyName {
+			// The person said no to this request a moment ago: the same answer as their no, and never
+			// the plain 429's wait-and-retry.
+			return newErr(codeDeclined, "%s", msgApprovalDeclinedRecently)
+		}
 		code := codeError
 		switch {
 		case ae.IsAuth():

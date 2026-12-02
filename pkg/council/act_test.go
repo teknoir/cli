@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -415,6 +416,18 @@ func TestRunTnctlExits(t *testing.T) {
 	if got := envMap(env)["TNCTL_APPROVAL_WAIT"]; got != "0s" {
 		t.Errorf("an unattended approval wait = %q, want 0s", got)
 	}
+	// Nobody is in the chat: exit 10 says the owner decides in Notices.
+	fakeActExec(t, func(context.Context, string, []string, []string, string, time.Duration) (int, string, bool, error) {
+		return 10, "", false, nil
+	})
+	res := ut.runTnctl(u.lead, json.RawMessage(`{"args":["robots"],"why":"x"}`))
+	text, _ := tools.Render(toolRunTnctl, res, "")
+	if !strings.Contains(text, "Waiting for the owner's OK: the owner decides in Notices, not in the chat.") {
+		t.Errorf("an unattended exit 10 says %q", cutUTF8(text, 160, "…"))
+	}
+	if strings.Contains(text, "the person decides") {
+		t.Errorf("an unattended exit 10 says the person decides: %q", cutUTF8(text, 160, "…"))
+	}
 }
 
 // TestActApprovalWait: the turn's time less a minute, at most ten minutes, never below zero.
@@ -489,6 +502,7 @@ func TestRunHostStates(t *testing.T) {
 	t.Run("waiting", func(t *testing.T) {
 		srv, _, _ := hostServer(t, `{"state":"waiting","approval":{"id":"apr_1","summary":"restart k3s"}}`, 200)
 		tt := hostTurn(t, c, srv.URL)
+		tt.D = tt.d.cfg.Now() // no approval budget: one ask
 		res := tt.runHost(c.lead, in)
 		if res.IsError {
 			t.Fatalf("waiting was an error: %q", res.Text)
@@ -515,10 +529,105 @@ func TestRunHostStates(t *testing.T) {
 		srv.Close()
 		tt := hostTurn(t, c, url)
 		res := tt.runHost(c.lead, in)
-		if !res.IsError || res.Text != "This bot's computer has no host agent yet." {
+		if !res.IsError || res.Text != hostagent.MsgNotReady {
 			t.Errorf("unreachable = %q, error %v", res.Text, res.IsError)
 		}
 	})
+}
+
+// A run_host that waits keeps asking the same request until the person decides: the turn's approval
+// budget is spent asking, not answering "waiting" at once and ending the turn.
+func TestRunHostKeepsWaiting(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, true, toolRunHost), "creator")
+	in := json.RawMessage(`{"command":"reboot","why":"the person asked"}`)
+	bodies := []string{
+		`{"state":"waiting","approval":{"id":"apr_1","summary":"reboot"}}`,
+		`{"state":"waiting","approval":{"id":"apr_1","summary":"reboot"}}`,
+		`{"state":"done","exit":0,"output":"rebooting"}`,
+	}
+	var asks []hostagent.RunRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req hostagent.RunRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		asks = append(asks, req)
+		i := len(asks) - 1
+		if i >= len(bodies) {
+			i = len(bodies) - 1
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(bodies[i]))
+	}))
+	t.Cleanup(srv.Close)
+	tt := hostTurn(t, c, srv.URL)
+	res := tt.runHost(c.lead, in)
+	if res.IsError || res.Exit == nil || *res.Exit != 0 {
+		t.Fatalf("the command's result is %q (exit %v, error %v)", res.Text, res.Exit, res.IsError)
+	}
+	if len(asks) != 3 {
+		t.Fatalf("%d asks, want 3", len(asks))
+	}
+	for _, a := range asks {
+		if a != asks[0] {
+			t.Errorf("an ask changed the request: %+v then %+v", asks[0], a)
+		}
+	}
+}
+
+// The budget is the turn's approval wait: once it is over, the waiting answer stands and the turn
+// is not held longer.
+func TestRunHostWaitingWhenTheBudgetIsOver(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, true, toolRunHost), "creator")
+	in := json.RawMessage(`{"command":"reboot","why":"the person asked"}`)
+	tt := hostTurn(t, c, "http://127.0.0.1:1")
+	now := tt.d.cfg.Now()
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		// The first ask takes the rest of the budget: the loop sees it after the answer.
+		now = now.Add(10 * time.Minute)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"state":"waiting","approval":{"id":"apr_1","summary":"reboot"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	tt.d.cfg.Host = hostagent.Client{BaseURL: srv.URL, Key: func() (string, error) { return "tbk_test", nil }}
+	tt.d.cfg.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	tt.D = now.Add(11 * time.Minute) // actApprovalWait: the turn's ten minutes
+	res := tt.runHost(c.lead, in)
+	if res.IsError || !strings.Contains(res.Text, "Waiting for the person's OK (approval apr_1)") {
+		t.Errorf("waiting = %q (error %v)", res.Text, res.IsError)
+	}
+	if calls != 1 {
+		t.Errorf("%d asks, want 1", calls)
+	}
+}
+
+// In an unattended turn nobody answers: one ask, and the explanation names Notices.
+func TestRunHostUnattendedWaitsNot(t *testing.T) {
+	s := actSnapshot(t, true, toolRunHost)
+	s.Unattended, s.Thorough = true, true
+	c := actCouncil(t, s, "creator")
+	tt := hostTurn(t, c, "http://127.0.0.1:1")
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"state":"waiting","approval":{"id":"apr_1","summary":"reboot"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	tt.d.cfg.Host = hostagent.Client{BaseURL: srv.URL, Key: func() (string, error) { return "tbk_test", nil }}
+	res := tt.runHost(c.lead, json.RawMessage(`{"command":"reboot","why":"x"}`))
+	if !strings.Contains(res.Text, "The owner decides in Notices, not in the chat") {
+		t.Errorf("unattended waiting = %q", res.Text)
+	}
+	if calls != 1 {
+		t.Errorf("%d asks, want 1", calls)
+	}
 }
 
 // TestRunHostInput: a relative cwd and an empty command are refused before a request.

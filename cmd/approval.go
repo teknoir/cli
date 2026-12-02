@@ -51,8 +51,9 @@ Exit codes:
   6   the platform refused the write (401, 403)
   8   the stored write conflicted (409)
   9   too many requests (429)
-  10  waiting for a person's OK: the approval is still pending
-  11  the person said no, or the approval expired
+  10  waiting for a person's OK: the approval is still pending, or (a host command) approved:
+      run the same "tnctl host run" again
+  11  the person said no (now, or to the same write a moment ago), or the approval expired
 
 A failed write exits with the code of its stored status: 3, 5, 6, 8, 9, or 1.
 
@@ -169,22 +170,25 @@ func printApproval(w interface{ Write([]byte) (int, error) }, v *api.Approval) {
 	row("STATE", orDash(v.State))
 	row("SUMMARY", orDash(v.Summary))
 	row("DECIDED BY", orDash(v.DecidedBy))
-	row("RESULT", approvalResultLine(v.Result))
+	row("RESULT", approvalResultLine(v.Kind, v.Result))
 	if v.Reason != "" {
 		row("REASON", v.Reason)
 	}
 	_ = tw.Flush()
 }
 
-// approvalResultLine is the result's line: the stored status or the command's exit, and how it
-// ended.
-func approvalResultLine(r *api.ApprovalResult) string {
+// approvalResultLine is the result's line: a host command's exit code, or the stored HTTP status of
+// a platform write, and how it ended.
+func approvalResultLine(kind string, r *api.ApprovalResult) string {
 	if r == nil {
 		return "-"
 	}
 	switch {
 	case r.Exit != nil:
 		return fmt.Sprintf("exit %d", *r.Exit)
+	case kind == "host":
+		// A host approval's status is its command's exit code, 0 included.
+		return fmt.Sprintf("exit %d", r.Status)
 	case r.Status > 0:
 		return fmt.Sprintf("HTTP %d", r.Status)
 	}
@@ -235,6 +239,10 @@ denied or expired is exit 11.`,
 				return nil
 			}
 			if v.State == "failed" {
+				if v.Kind == "host" {
+					// A host command that exited non-zero: its output and exit code are the answer.
+					return hostApprovalResult(cmd, v.Result)
+				}
 				return classify(api.FailedApprovalError("", v))
 			}
 			return nil
@@ -245,7 +253,7 @@ denied or expired is exit 11.`,
 }
 
 // hostApprovalResult prints a host command's output and ends with its exit code, as "tnctl host
-// run" does: a command's own 10 or 11 become 1 with the stderr note.
+// run" does: a command's own 6, 8, 9, 10 or 11 become 1 with the stderr note.
 func hostApprovalResult(cmd *cobra.Command, r *api.ApprovalResult) error {
 	if r == nil || r.Exit == nil {
 		return nil
@@ -260,7 +268,7 @@ func hostApprovalResult(cmd *cobra.Command, r *api.ApprovalResult) error {
 		}
 	}
 	exit := *r.Exit
-	if exit == codeWaiting || exit == codeDeclined {
+	if hostReservedExit(exit) {
 		return newErr(codeError, "the command itself exited %d", exit)
 	}
 	if exit != 0 {

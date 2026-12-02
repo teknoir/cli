@@ -126,7 +126,8 @@ command for `tnctl exec`, which an agent never runs.
 | 8 | `conflict` | HTTP 409: the item changed under you, or the name already exists. | Retry **only** when the message says someone else changed the item: re-read, re-apply. Never retry a create or an add: the name exists. The exception is `tnctl inspect` when the message says the Shell is starting (the platform's `not_ready`): ask again after 5 s, a few times at most (see `teknoir-debug`). Never retry inspect's `The container has not started yet.` |
 | 9 | `rate_limited` | HTTP 429, inspect `busy` included. | Wait `error.retryAfter` seconds from `-o json`, then retry once. |
 | 10 | — | A risky write waits for the person's OK: the bot acts as its creator, and the approval is shown in the bot's chat. | Tell the person what you asked for. In a council, `tnctl approval wait <id>` keeps waiting; never run the write again. |
-| 11 | — | The person said no, or the approval expired. | Stop; do not repeat the write. |
+| 10 (from `tnctl host run`) | — | A risky command on the bot's own computer waits for the person's OK. The computer runs it, not the platform. | Run the same `tnctl host run` again to keep waiting; it runs once when they approve. Never `tnctl approval wait` for it. |
+| 11 | — | The person said no, or the approval expired; also a write the person refused a moment ago (a 429 `ApprovalDeclinedRecently`). | Stop; do not repeat the write. When it says a moment ago, ask the person before you try again. |
 
 ## Reading the platform
 

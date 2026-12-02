@@ -88,6 +88,15 @@ func (e *ApprovalDeclined) Error() string {
 	return "The person said no to approval " + e.ID + " (" + summary + ")."
 }
 
+// ApprovalApproved is a host approval the person approved. The bot's computer runs the command when
+// the same host command is asked again, once, so the wait ends at the approval.
+type ApprovalApproved struct{ ID string }
+
+// Error is what tnctl prints: the one step that runs the command.
+func (e *ApprovalApproved) Error() string {
+	return `Approved: run the same "tnctl host run" again now; it runs once.`
+}
+
 // Time is a timestamp the hub may send as an ISO 8601 string or as epoch milliseconds; it keeps the
 // text it was sent as.
 type Time string
@@ -113,13 +122,35 @@ func (t *Time) UnmarshalJSON(b []byte) error {
 
 // ApprovalResult is what the platform ran for an approval, or why it could not.
 type ApprovalResult struct {
-	// Status is the stored request's HTTP status (a platform approval).
+	// Status is the stored request's HTTP status (a platform approval), or the command's exit code
+	// (a host approval, `by: computer`).
 	Status int `json:"status"`
-	// Body is the stored request's response body, as text or as JSON.
+	// Body is the stored request's response body, as text or as JSON: for a host approval, the
+	// command's output.
 	Body json.RawMessage `json:"body"`
-	// Exit and Output are the host command's answers (a host approval).
+	// By says who ran it: the hub (a platform write) or the bot's computer (a host command).
+	By string `json:"by,omitempty"`
+	// Exit and Output are the host command's answers, from an answer that carries them directly.
+	// A host approval that sends them as status and body is read into these too (hostResultOf).
 	Exit   *int   `json:"exit,omitempty"`
 	Output string `json:"output,omitempty"`
+}
+
+// hostResultOf reads a host approval's result as tnctl shows it: the hub keeps the command's exit
+// code in status and its output in body (`by: computer`). An answer that carries exit and output
+// itself is kept as it came, so both shapes read the same.
+func hostResultOf(r *ApprovalResult) *ApprovalResult {
+	if r == nil {
+		return nil
+	}
+	if r.Exit == nil && (r.By == "computer" || r.Status != 0) {
+		exit := r.Status
+		r.Exit = &exit
+	}
+	if r.Output == "" && len(bytes.TrimSpace(r.Body)) > 0 && string(bytes.TrimSpace(r.Body)) != "null" {
+		r.Output = string(rawResultBody(r.Body))
+	}
+	return r
 }
 
 // RawBody is the stored response body: a JSON string is its content, anything else the body itself.
@@ -167,6 +198,14 @@ func parseApprovalPending(body []byte) (*ApprovalPending, bool) {
 	}
 	return p, true
 }
+
+// ApprovalWait is the wait $TNCTL_APPROVAL_WAIT asks for: the default when it is unset or unreadable,
+// 0 for no wait, and at most MaxApprovalWait. It is for the commands that wait without polling an
+// approval, such as a host command's own re-send loop.
+func ApprovalWait() time.Duration { return approvalWait() }
+
+// ApprovalDeadline is when a wait of d ends, counted from the start of this tnctl process.
+func ApprovalDeadline(d time.Duration) time.Time { return approvalDeadline(d) }
 
 // approvalWait is the wait $TNCTL_APPROVAL_WAIT asks for: the default when it is unset or unreadable,
 // 0 for no wait, and at most MaxApprovalWait.
@@ -222,6 +261,9 @@ func (f *Fleet) Approval(ctx context.Context, id string) (*Approval, json.RawMes
 		return nil, nil, err
 	}
 	v, raw, err := decode[Approval](f.do(ctx, "GET", f.approvalURL(id), token, nil))
+	if err == nil && v.Kind == "host" {
+		v.Result = hostResultOf(v.Result)
+	}
 	return &v, raw, err
 }
 
@@ -279,12 +321,24 @@ func (f *Fleet) awaitApproval(ctx context.Context, method, heldURL, id string, w
 // approvalOutcome classifies one read of an approval: done when it is final.
 func (f *Fleet) approvalOutcome(method, heldURL string, v *Approval) (bool, json.RawMessage, error) {
 	switch v.State {
+	case "approved":
+		// A host command is run by the bot's computer, not the hub: an approved one stays approved
+		// until the same command is asked again, so there is nothing more to wait for. A platform
+		// write is approved and then executed by the hub, which is the answer to wait for.
+		if v.Kind == "host" {
+			return true, nil, &ApprovalApproved{ID: v.ID}
+		}
 	case "done":
 		if v.Result == nil {
 			return true, nil, nil
 		}
 		return true, rawResultBody(v.Result.Body), nil
 	case "failed":
+		if v.Kind == "host" {
+			// A host command that exited non-zero: the stored status is its exit code and the body
+			// its output, not a replay the platform refused.
+			return true, nil, nil
+		}
 		return true, nil, FailedApprovalError(method, v)
 	case "denied", "expired":
 		return true, nil, &ApprovalDeclined{ID: v.ID, State: v.State, Summary: cleanMessage(v.Summary), DecidedBy: cleanMessage(v.DecidedBy)}

@@ -283,11 +283,14 @@ func actError(msg string) tools.Result {
 	return tools.Result{Text: msg, Digest: msg, IsError: true}
 }
 
+// unattendedTurn reports whether this turn is a routine's: nobody is in the chat to answer.
+func (t *turn) unattendedTurn() bool { return t.council != nil && t.council.unattended() }
+
 // actApprovalWait is how long a tnctl inside an act call may wait for a person's OK: the turn's
 // remaining time less a minute, at most ten minutes, and nothing in an unattended turn, where
 // nobody can answer.
 func (t *turn) actApprovalWait() time.Duration {
-	if t.council != nil && t.council.unattended() {
+	if t.unattendedTurn() {
 		return 0
 	}
 	left := t.D.Sub(t.d.cfg.Now()) - actApprovalMargin
@@ -451,7 +454,12 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 	}
 	switch exit {
 	case 10:
-		lead += "\nWaiting for the person's OK: the person decides in the bot's chat."
+		if t.unattendedTurn() {
+			// Nobody is in the chat: the owner reads the approval in Notices, when they choose to.
+			lead += "\nWaiting for the owner's OK: the owner decides in Notices, not in the chat."
+		} else {
+			lead += "\nWaiting for the person's OK: the person decides in the bot's chat."
+		}
 	case 11:
 		lead += "\nThe person said no, or the approval expired."
 	}
@@ -467,19 +475,33 @@ func (t *turn) runHost(r *runRole, input json.RawMessage) tools.Result {
 	if err != nil {
 		return actError(err.Error())
 	}
-	res, err := t.d.hostClient().Run(t.ctx, hostagent.RunRequest{
+	// A command that waits for the person keeps waiting for as long as a platform write would: the
+	// same request is asked again (the hub dedupes it, and allows it once approved) until the turn's
+	// approval wait is over. Answering "waiting" at once would end the turn and expire the approval.
+	req := hostagent.RunRequest{
 		Turn:       t.work.ID,
 		Claim:      t.work.ClaimID,
 		Member:     r.wire,
 		Command:    in.Command,
 		Cwd:        in.Cwd,
 		TimeoutSec: in.TimeoutSec,
-	})
-	if err != nil {
-		if errors.Is(err, hostagent.ErrUnreachable) {
-			return actError("This bot's computer has no host agent yet.")
+	}
+	client := t.d.hostClient()
+	wait := t.actApprovalWait()
+	deadline := t.d.cfg.Now().Add(wait)
+	var res hostagent.RunResult
+	for {
+		var err error
+		res, err = client.Run(t.ctx, req)
+		if err != nil {
+			if errors.Is(err, hostagent.ErrUnreachable) {
+				return actError(hostagent.MsgNotReady)
+			}
+			return actError(err.Error())
 		}
-		return actError(err.Error())
+		if res.State != hostagent.StateWaiting || wait <= 0 || !t.d.cfg.Now().Before(deadline) {
+			break
+		}
 	}
 	switch res.State {
 	case hostagent.StateDone:
@@ -504,7 +526,11 @@ func (t *turn) runHost(r *runRole, input json.RawMessage) tools.Result {
 		if summary != "" {
 			msg += ": " + summary
 		}
-		msg += ". Call run_host again with the same command to keep waiting."
+		if t.unattendedTurn() {
+			msg += ". The owner decides in Notices, not in the chat; call run_host again later to keep waiting."
+		} else {
+			msg += ". Call run_host again with the same command to keep waiting."
+		}
 		return tools.Result{Text: msg, Digest: msg}
 	case hostagent.StateRefused:
 		msg := strings.TrimSpace(res.Message)

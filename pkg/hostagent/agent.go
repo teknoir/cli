@@ -438,6 +438,11 @@ func (s *Server) checkFailure(req *RunRequest, err error) RunResult {
 	s.logf(req, "refused", 0, 0, CodeHub)
 	var hs *hubStatus
 	if errors.As(err, &hs) {
+		// The hub's own message when it sent one (a 503 HostUseUnavailable says what to do); it is
+		// never the command's output, which the hub does not send here.
+		if hs.Message != "" {
+			return RunResult{State: StateRefused, Code: CodeHub, Message: hs.Message}
+		}
 		return RunResult{State: StateRefused, Code: CodeHub, Message: "the platform could not reach a decision (HTTP " + strconv.Itoa(hs.Status) + ")"}
 	}
 	return RunResult{State: StateRefused, Code: CodeHub, Message: "the platform could not be reached to check this command"}
@@ -457,7 +462,11 @@ func hubRefusal(err error) (RunResult, bool) {
 	case hs.Status == http.StatusTooManyRequests:
 		return RunResult{State: StateRefused, Code: CodeBusy, Message: "The platform is busy; try again shortly."}, true
 	case hs.Status >= 400 && hs.Status < 500:
-		return RunResult{State: StateRefused, Code: CodeHubError, Message: "the platform answered HTTP " + strconv.Itoa(hs.Status)}, true
+		msg := hs.Message
+		if msg == "" {
+			msg = "the platform answered HTTP " + strconv.Itoa(hs.Status)
+		}
+		return RunResult{State: StateRefused, Code: CodeHubError, Message: msg}, true
 	}
 	return RunResult{}, false
 }
@@ -547,8 +556,13 @@ func (s *Server) reportResult(ctx context.Context, id, bearer string, exit int, 
 }
 
 // hubStatus is a hub answer with a non-2xx status. It is a type so callers can tell a refusal
-// (401, 403, 429) from a failure to reach a decision.
-type hubStatus struct{ Status int }
+// (401, 403, 429) from a failure to reach a decision. Name and Message are the answer's own error
+// body ({"error":{"name","message"}} or {"code","message"}), when it has one.
+type hubStatus struct {
+	Status  int
+	Name    string
+	Message string
+}
 
 func (e *hubStatus) Error() string { return "the platform answered HTTP " + strconv.Itoa(e.Status) }
 
@@ -588,12 +602,39 @@ func (s *Server) do(ctx context.Context, method, p, bearer string, body, out any
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return &hubStatus{Status: resp.StatusCode}
+		name, message := hubErrorBody(raw)
+		return &hubStatus{Status: resp.StatusCode, Name: name, Message: message}
 	}
 	if out == nil {
 		return nil
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// hubErrorBody is the name and message of a hub refusal body, in either of the hub's shapes:
+// {"error":{"name","message"}} or {"code","message"}. Both are empty when the body has neither.
+func hubErrorBody(b []byte) (name, message string) {
+	var v struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Error   *struct {
+			Name    string `json:"name"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(b, &v) != nil {
+		return "", ""
+	}
+	name, message = v.Code, v.Message
+	if v.Error != nil {
+		if message == "" {
+			message = v.Error.Message
+		}
+		if name == "" {
+			name = v.Error.Name
+		}
+	}
+	return name, strings.TrimSpace(message)
 }
 
 // poll is how long the agent waits between two reads of an approval.

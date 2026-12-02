@@ -425,6 +425,70 @@ func TestWaitApprovalExplicitTimeout(t *testing.T) {
 	}
 }
 
+// A host approval's result keeps the command's exit code in status and its output in body (`by:
+// computer`); tnctl reads them as the exit and output, and an answer that sends those itself is
+// kept as it came.
+func TestHostApprovalResultMapping(t *testing.T) {
+	s := newApprovalServer(t)
+	s.approval = func(string) (int, string) {
+		return 200, `{"id":"apr_h","kind":"host","state":"done","result":{"status":3,"body":"boom\n","by":"computer"}}`
+	}
+	bot := NewBotFleet(s.srv.URL+"/api/device/bot/v1", "ns", writeKey(t))
+	v, _, err := bot.Approval(context.Background(), "apr_h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Result == nil || v.Result.Exit == nil || *v.Result.Exit != 3 || v.Result.Output != "boom\n" {
+		t.Fatalf("result %+v", v.Result)
+	}
+
+	// Exit 0 is a code too: an approval that succeeded still says "exit 0".
+	s.approval = func(string) (int, string) {
+		return 200, `{"id":"apr_h","kind":"host","state":"done","result":{"status":0,"body":"up\n","by":"computer"}}`
+	}
+	v, _, err = bot.Approval(context.Background(), "apr_h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Result == nil || v.Result.Exit == nil || *v.Result.Exit != 0 || v.Result.Output != "up\n" {
+		t.Fatalf("exit 0 result %+v", v.Result)
+	}
+
+	// A platform approval's status is an HTTP status, not an exit code.
+	s.approval = func(string) (int, string) {
+		return 200, `{"id":"apr_p","kind":"platform","state":"done","result":{"status":200,"body":{"deleted":true},"by":"hub"}}`
+	}
+	v, _, err = bot.Approval(context.Background(), "apr_p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Result == nil || v.Result.Exit != nil || v.Result.Status != 200 {
+		t.Fatalf("platform result %+v", v.Result)
+	}
+}
+
+// A host approval the person approved is final: the bot's computer runs the command when it is
+// asked again, so the wait ends at once with that one step.
+func TestHostApprovedEndsTheWait(t *testing.T) {
+	fastPoll(t)
+	s := newApprovalServer(t)
+	s.approval = func(string) (int, string) {
+		return 200, `{"id":"apr_h","kind":"host","state":"approved","live":true}`
+	}
+	bot := NewBotFleet(s.srv.URL+"/api/device/bot/v1", "ns", writeKey(t))
+	_, _, err := bot.WaitApproval(context.Background(), "apr_h", time.Hour)
+	var aa *ApprovalApproved
+	if !errors.As(err, &aa) || aa.ID != "apr_h" {
+		t.Fatalf("err = %v, want an *ApprovalApproved", err)
+	}
+	if want := `Approved: run the same "tnctl host run" again now; it runs once.`; err.Error() != want {
+		t.Errorf("message %q, want %q", err, want)
+	}
+	if n := len(s.requests()); n != 1 {
+		t.Errorf("%d requests, want 1", n)
+	}
+}
+
 // Approval is the bot's route only.
 func TestApprovalNeedsTheBotClient(t *testing.T) {
 	f := &Fleet{Base: "https://x/api/device/fleet/ns", Token: func(context.Context) (string, error) { return "t", nil }}

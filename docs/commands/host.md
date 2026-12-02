@@ -21,7 +21,7 @@ When the bot has no host root (its creator is not a teamspace admin, or its acce
 me) the agent says so, exit 6. When the bot's computer has no host agent yet, exit 1:
 
 ```text
-Error: this bot's computer has no host agent yet
+Error: Root on this bot's computer is not ready yet: it arrives with the next update of the bot's computer.
 ```
 
 ## Synopsis
@@ -50,15 +50,21 @@ the claim matches, that the bot acts at Act as me, that its creator is a teamspa
 classifies the command:
 
 - **allowed**: it runs. Safe commands run at once.
-- **confirm**: the agent asks the person. tnctl exits **10** with the approval:
+- **confirm**: the agent asks the person. As long as the answer is still waiting, `tnctl host run`
+  asks again with the same request — the platform dedupes it and answers with the same approval —
+  until the person decides, or `$TNCTL_APPROVAL_WAIT` runs out (**100s** by default, counted from
+  the start of this `tnctl`; `0` asks once, and the most is **20m**). Only then does it exit **10**
+  with the approval:
 
   ```text
   Error: Waiting for the person's OK (approval apr_01JABCDEF): reboot. Run the same "tnctl host run" again to keep waiting.
   ```
 
-  Running the same `tnctl host run` again asks again; the platform answers with the same approval
-  until the person decides, and then runs the command once they approve it.
-- **declined** (the person said no, or it expired): exit **11**.
+  So the command waits as long as a held platform write does. Running the same `tnctl host run`
+  again continues the wait; once the person approves it, that run executes the command **once** (the
+  approval is used up), and the agent reports the result to the platform.
+- **declined** (the person said no, or it expired): exit **11**, and also when the person said no to
+  the same command a moment ago.
 - **refused**: the platform's reason (no host access, not an admin, the turn is closed, an
   unattended run, a forbidden path), exit **6**.
 
@@ -73,21 +79,21 @@ the approval (exit 124, `stopped: the caller went away`).
 
 ## Output and exit codes
 
-stdout is the command's own output. Its **exit code is tnctl's**, except for its own **10 and 11**,
-which become **1** with `the command itself exited 10` on stderr: 10 and 11 always mean the approval
-states, never the command's.
+stdout is the command's own output. Its **exit code is tnctl's**, except for its own **6, 8, 9, 10
+and 11**, which become **1** with `the command itself exited N` on stderr: those codes always mean
+tnctl's own refusals and approval states, never the command's.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | The command ran and exited 0. |
-| *n* | The command ran and exited n (except 10 and 11, which become 1). |
-| 1 | The command exited 10 or 11 (see stderr); the bot's computer has no host agent yet; the platform could not be reached, or answered an error the agent calls `hub_unreachable`, `hub_error` or `exec_failed`. |
+| *n* | The command ran and exited n (except 6, 8, 9, 10 and 11, which become 1). |
+| 1 | The command exited 6, 8, 9, 10 or 11 (see stderr); root on this bot's computer is not ready yet; the platform could not be reached, or answered an error the agent calls `hub_unreachable`, `hub_error` or `exec_failed` (an error body from the platform replaces the agent's own text). |
 | 2 | Wrong arguments, or outside bot mode, or outside a council turn, or a request the agent refused as `bad_request`. |
-| 6 | The platform refused the command: the bot's key was refused, it is not at Act as me, the creator is not an admin, the turn is closed, an unattended run, a forbidden path, or a request declined recently. |
+| 6 | The platform refused the command: the bot's key was refused, it is not at Act as me, the creator is not an admin, the turn is closed, an unattended run, or a forbidden path. |
 | 8 | Another command is running (`busy`), or this approval is already running (`already_running`). |
 | 9 | Too many approvals of this bot are waiting for an answer (`too_many_approvals`). |
-| 10 | Waiting for a person's OK: run the same `tnctl host run` again to keep waiting. |
-| 11 | The person said no, or the approval expired. |
+| 10 | Waiting for a person's OK, after `$TNCTL_APPROVAL_WAIT` ran out: run the same `tnctl host run` again to keep waiting. |
+| 11 | The person said no (now, or to the same command a moment ago), or the approval expired. |
 
 ## The host agent
 

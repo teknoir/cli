@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/teknoir/cli/pkg/api"
 	"github.com/teknoir/cli/pkg/hostagent"
 )
 
@@ -32,10 +33,12 @@ The words after -- are one shell command: one word is sent as it is (so a pipe o
 inside it), and several words are each quoted before they are joined, so a path with a space stays
 one word. For pipes, redirects or && pass one quoted string.
 
-The command's exit code is tnctl's, except that its own 10 and 11 become 1 (exit 10 is "waiting for
-a person's OK" and 11 "the person said no", also for tnctl). A risky command waits for the bot's
-creator to approve it in the chat: while it waits, tnctl exits 10 and the same "tnctl host run" asks
-again.`,
+The command's exit code is tnctl's, except that its own 6, 8, 9, 10 and 11 become 1: those always
+mean tnctl's own answers (a refusal, a conflict, too many requests, or an approval), never the
+command's. A risky command waits for the bot's creator to approve it in the chat: tnctl keeps asking
+again for up to $TNCTL_APPROVAL_WAIT (100s by default, 0 for one ask), and exits 10 while it still
+waits. Running the same "tnctl host run" again later continues the wait, or runs the command once the
+person approved it.`,
 		Example: `  tnctl host run -- systemctl status k3s
   tnctl host run --timeout 5m --cwd /root -- make build
   tnctl host run -- 'apt-get update && apt-get install -y jq'`,
@@ -96,16 +99,30 @@ func newHostRunCmd(e *cliEnv) *cobra.Command {
 			if secs != hostagent.DefaultTimeoutSec {
 				req.TimeoutSec = secs
 			}
-			res, err := e.runHost(cmd.Context(), req)
-			if err != nil {
-				return err
-			}
-			return answerHostRun(cmd, res)
+			return runHostRepeating(cmd, e, req)
 		},
 	}
 	c.Flags().DurationVar(&timeout, "timeout", 2*time.Minute, "how long the command may run (at most 10m)")
 	c.Flags().StringVar(&cwd, "cwd", hostagent.DefaultCwd, "the command's working directory")
 	return c
+}
+
+// runHostRepeating asks the agent for the command for as long as it answers that a person's OK is
+// still awaited and $TNCTL_APPROVAL_WAIT (counted from the start of this process) allows. Each ask
+// is identical — same command, cwd, turn, claim and member — so the agent and the hub treat it as
+// the same request: the person's answer, not a new approval. A wait of 0 asks once.
+func runHostRepeating(cmd *cobra.Command, e *cliEnv, req hostagent.RunRequest) error {
+	wait := api.ApprovalWait()
+	deadline := api.ApprovalDeadline(wait)
+	for {
+		res, err := e.runHost(cmd.Context(), req)
+		if err != nil {
+			return err
+		}
+		if res.State != hostagent.StateWaiting || wait <= 0 || !time.Now().Before(deadline) {
+			return answerHostRun(cmd, res)
+		}
+	}
 }
 
 // runHost calls the bot's host agent, or the fake a test set.
@@ -124,7 +141,7 @@ func (e *cliEnv) runHost(ctx context.Context, req hostagent.RunRequest) (hostage
 	if err != nil {
 		if errors.Is(err, hostagent.ErrUnreachable) {
 			// The bot's computer has no host agent yet: not a usage error, and nothing ran.
-			return hostagent.RunResult{}, newErr(codeError, "this bot's computer has no host agent yet")
+			return hostagent.RunResult{}, newErr(codeError, "%s", hostagent.MsgNotReady)
 		}
 		return hostagent.RunResult{}, classify(err)
 	}
@@ -144,8 +161,8 @@ func answerHostRun(cmd *cobra.Command, res hostagent.RunResult) error {
 				_, _ = fmt.Fprintln(out)
 			}
 		}
-		if res.Exit == codeWaiting || res.Exit == codeDeclined {
-			// 10 and 11 always mean an approval, never the command's own code: the note says so.
+		if hostReservedExit(res.Exit) {
+			// tnctl's own codes always mean that answer, never the command's: the note says so.
 			return newErr(codeError, "the command itself exited %d", res.Exit)
 		}
 		if res.Exit != 0 {
@@ -176,12 +193,26 @@ func answerHostRun(cmd *cobra.Command, res hostagent.RunResult) error {
 	return newErr(codeError, "unexpected answer from the host agent: %q", res.State)
 }
 
+// hostReservedExit reports whether a host command's own exit code is one tnctl uses for its own
+// answers: 6, 8, 9, 10 and 11 always mean a refusal, a conflict, too many requests or an approval.
+func hostReservedExit(n int) bool {
+	switch n {
+	case codeAuth, codeConflict, codeRateLimit, codeWaiting, codeDeclined:
+		return true
+	}
+	return false
+}
+
 // hostRefusalCode is the exit code of a refusal the host agent answered: the key and the bot's own
-// limits are 6, busy and an approval already running are 8, too many open approvals is 9, a bad
-// request is 2, and the rest is a failure to get an answer or to start the command (1).
+// limits are 6, a recent no is 11, busy and an approval already running are 8, too many open
+// approvals is 9, a bad request is 2, and the rest is a failure to get an answer or to start the
+// command (1).
 func hostRefusalCode(code string) int {
 	switch code {
-	case "forbidden_path", "no_host_access", "not_admin", "unattended", "turn_closed", "declined_recently", hostagent.CodeUnauthorized:
+	case "declined_recently":
+		// The person said no a moment ago, as for a platform write refused for the same reason.
+		return codeDeclined
+	case "forbidden_path", "no_host_access", "not_admin", "unattended", "turn_closed", hostagent.CodeUnauthorized:
 		return codeAuth
 	case hostagent.CodeBusy, hostagent.CodeAlreadyRunning:
 		return codeConflict

@@ -87,21 +87,38 @@ code, as the write itself would have.
 | 6 | The platform refused the stored write (401, 403). |
 | 8 | The stored write conflicted (409). |
 | 9 | Too many requests (429). |
-| 10 | Waiting for a person's OK, still `pending` (`-o json` code `approval_pending`). |
-| 11 | The person said no, or the approval expired (`-o json` code `approval_declined`). |
+| 10 | Waiting for a person's OK, still `pending`, or — for a host approval — already `approved` (run the same `tnctl host run` again) (`-o json` code `approval_pending`). |
+| 11 | The person said no (now, or to the same write a moment ago: a 429 `ApprovalDeclinedRecently`), or the approval expired (`-o json` code `approval_declined`). |
 
 A failed write exits with the code of its stored status: 3, 5, 6, 8, 9, or 1. It is never the
 "re-create the bot" advice: the approval was the bot's, and the platform ran it and said why not.
 
 When the approval is a **host** command (`kind: host`), `wait` prints the command's output and
-exits with the command's exit code, as `tnctl host run` does; a command's own 10 or 11 becomes 1
-with `the command itself exited 10` on stderr.
+exits with the command's exit code, as `tnctl host run` does; a command's own 6, 8, 9, 10 or 11
+becomes 1 with `the command itself exited N` on stderr. The hub stores a host command's exit code
+as the result's `status` and its output as its `body`, and `approval get` shows "exit N" for it.
+A host command is run by the bot's **computer**, not the hub: an approval the person gave is final
+for `wait`, which then exits **10** at once,
+
+```text
+Error: Approved: run the same "tnctl host run" again now; it runs once.
+```
+
+because the command runs when it is asked again — `tnctl approval wait` never starts it.
 
 The same two codes come out of any other bot command whose write the platform holds: exit 10 with
 the id and how to keep waiting, exit 11 when the person refused it.
 
 ```text
 Error: Waiting for the person's OK on approval apr_01JABCDEF: Delete robot scout. Run "tnctl approval wait apr_01JABCDEF" to keep waiting; do not run the command again.
+```
+
+After a **no**, the platform refuses the same write for ten minutes. That refusal is a 429 with the
+error name `ApprovalDeclinedRecently`, and tnctl reports it as exit **11** (a plain 429 stays exit
+9), with the advice to ask the person first:
+
+```text
+Error: The person said no to this a moment ago; ask them before you try again.
 ```
 
 A write from an **unattended** run (a routine) is not linked to a chat turn (`live` is false): the

@@ -674,6 +674,34 @@ func TestHubAnswerRefusals(t *testing.T) {
 	}
 }
 
+// A hub refusal with its own message passes that message through: a 503 HostUseUnavailable says
+// what the person and the bot should do, and it stays hub_unreachable (the command did not run).
+func TestHubMessagePassesThrough(t *testing.T) {
+	h := newFakeHub(t)
+	h.checks = []checkReply{{503, `{"error":{"name":"HostUseUnavailable","message":"The computer's root record could not be kept just now. Try again."}}`}}
+	ex := &fakeExec{}
+	s, _ := newTestServer(t, h, ex)
+	_, out := runAgent(t, s, okReq, "k")
+	if out.State != StateRefused || out.Code != CodeHub {
+		t.Fatalf("%+v", out)
+	}
+	if out.Message != "The computer's root record could not be kept just now. Try again." {
+		t.Errorf("message %q, want the hub's own", out.Message)
+	}
+	if len(ex.callList()) != 0 {
+		t.Error("the command ran")
+	}
+
+	// A 4xx with a message keeps its code (hub_error) and the hub's words.
+	h2 := newFakeHub(t)
+	h2.checks = []checkReply{{409, `{"code":"already_running","message":"This command is already running for that approval."}`}}
+	s2, _ := newTestServer(t, h2, &fakeExec{})
+	_, out = runAgent(t, s2, okReq, "k")
+	if out.Code != CodeHubError || out.Message != "This command is already running for that approval." {
+		t.Errorf("%+v", out)
+	}
+}
+
 // A command the executor cannot start is refused exec_failed.
 func TestExecFailed(t *testing.T) {
 	h := newFakeHub(t)

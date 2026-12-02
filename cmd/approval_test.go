@@ -345,8 +345,10 @@ func TestHostRunDonePassesTheExitCode(t *testing.T) {
 	}
 }
 
-func TestHostRunOwn10Becomes1(t *testing.T) {
-	for _, code := range []int{10, 11} {
+// A host command's own 6, 8, 9, 10 and 11 mean tnctl's refusals and approvals, so they become 1
+// with the note; another code passes through.
+func TestHostRunOwnReservedExitsBecome1(t *testing.T) {
+	for _, code := range []int{6, 8, 9, 10, 11} {
 		e := hostEnv(t, hostagent.RunResult{State: hostagent.StateDone, Exit: code, Output: ""}, nil)
 		_, _, err := hostArgs(t, e, "run", "--", "exit", "10")
 		if c := exitCodeOf(err); c != codeError {
@@ -356,10 +358,18 @@ func TestHostRunOwn10Becomes1(t *testing.T) {
 			t.Errorf("error %q", err)
 		}
 	}
+	for _, code := range []int{1, 5, 7, 124, 255} {
+		e := hostEnv(t, hostagent.RunResult{State: hostagent.StateDone, Exit: code, Output: ""}, nil)
+		_, _, err := hostArgs(t, e, "run", "--", "exit", itoa(code))
+		if c := exitCodeOf(err); c != code {
+			t.Errorf("exit %d became %d, want itself", code, c)
+		}
+	}
 }
 
 func TestHostRunWaitingIs10(t *testing.T) {
 	e := hostEnv(t, hostagent.RunResult{State: hostagent.StateWaiting, Approval: &hostagent.ApprovalRef{ID: "apr_7", Live: true, Summary: "reboot"}}, nil)
+	t.Setenv("TNCTL_APPROVAL_WAIT", "0") // one ask: the loop has no budget
 	_, _, err := hostArgs(t, e, "run", "--", "reboot")
 	if c := exitCodeOf(err); c != codeWaiting {
 		t.Fatalf("exit %d (%v)", c, err)
@@ -400,7 +410,7 @@ func TestHostRunRefusalCodes(t *testing.T) {
 		{"not_admin", codeAuth},
 		{"unattended", codeAuth},
 		{"turn_closed", codeAuth},
-		{"declined_recently", codeAuth},
+		{"declined_recently", codeDeclined},
 		{"unauthorized", codeAuth},
 		{"busy", codeConflict},
 		{"already_running", codeConflict},
@@ -442,22 +452,105 @@ func TestHostRunOutsideBotMode(t *testing.T) {
 	}
 }
 
-// An unreachable agent is exit 1 with the "no host agent yet" line.
+// An unreachable agent is exit 1 with the "root is not ready yet" line.
 func TestHostRunUnreachable(t *testing.T) {
 	p := newBotAPI(t)
 	e := botEnv(t, p)
 	t.Setenv("TEKNOIRBOT_TURN", "trn_abc")
 	t.Setenv("TEKNOIRBOT_CLAIM", "clm_1")
 	e.hostRun = func(_ context.Context, _ hostagent.RunRequest) (hostagent.RunResult, error) {
-		return hostagent.RunResult{}, newErr(codeError, "this bot's computer has no host agent yet")
+		return hostagent.RunResult{}, newErr(codeError, "%s", hostagent.MsgNotReady)
 	}
 	_, _, err := hostArgs(t, e, "run", "--", "uptime")
-	if c := exitCodeOf(err); c != codeError || !strings.Contains(err.Error(), "no host agent yet") {
+	if c := exitCodeOf(err); c != codeError || !strings.Contains(err.Error(), "Root on this bot's computer is not ready yet") {
 		t.Errorf("exit %d: %v", c, err)
 	}
 }
 
 func itoa(n int) string { return fmt.Sprint(n) }
+
+// hostLoopEnv is a bot in a turn whose host agent answers from a list (the last repeating), and
+// returns the environment and a counter of the asks.
+func hostLoopEnv(t *testing.T, answers ...hostagent.RunResult) (*cliEnv, *int) {
+	t.Helper()
+	p := newBotAPI(t)
+	e := botEnv(t, p)
+	t.Setenv("TEKNOIRBOT_TURN", "trn_abc")
+	t.Setenv("TEKNOIRBOT_CLAIM", "clm_1")
+	t.Setenv("TEKNOIRBOT_MEMBER", "coder")
+	calls := 0
+	e.hostRun = func(_ context.Context, _ hostagent.RunRequest) (hostagent.RunResult, error) {
+		i := calls
+		calls++
+		if i >= len(answers) {
+			i = len(answers) - 1
+		}
+		return answers[i], nil
+	}
+	return e, &calls
+}
+
+// A waiting answer is asked again with the same request until the person decides: waiting,
+// waiting, done is one result, and every ask is identical.
+func TestHostRunKeepsAskingWhileWaiting(t *testing.T) {
+	waiting := hostagent.RunResult{State: hostagent.StateWaiting, Approval: &hostagent.ApprovalRef{ID: "apr_7", Live: true, Summary: "reboot"}}
+	e, calls := hostLoopEnv(t, waiting, waiting,
+		hostagent.RunResult{State: hostagent.StateDone, Exit: 0, Output: "up 5 days\n"})
+	t.Setenv("TNCTL_APPROVAL_WAIT", "5s")
+	var reqs []hostagent.RunRequest
+	inner := e.hostRun
+	e.hostRun = func(ctx context.Context, req hostagent.RunRequest) (hostagent.RunResult, error) {
+		reqs = append(reqs, req)
+		return inner(ctx, req)
+	}
+	out, _, err := hostArgs(t, e, "run", "--", "uptime")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "up 5 days\n" {
+		t.Errorf("stdout %q", out)
+	}
+	if *calls != 3 {
+		t.Errorf("%d asks, want 3", *calls)
+	}
+	for _, r := range reqs {
+		if r != reqs[0] {
+			t.Errorf("an ask changed the request: %+v then %+v", reqs[0], r)
+		}
+	}
+}
+
+// When the budget is over the waiting answer stands, exit 10, and the bot asks no more.
+func TestHostRunWaitingWhenTheBudgetIsOver(t *testing.T) {
+	waiting := hostagent.RunResult{State: hostagent.StateWaiting, Approval: &hostagent.ApprovalRef{ID: "apr_7", Live: true, Summary: "reboot"}}
+	e, calls := hostLoopEnv(t, waiting)
+	t.Setenv("TNCTL_APPROVAL_WAIT", "1ns")
+	_, _, err := hostArgs(t, e, "run", "--", "reboot")
+	if c := exitCodeOf(err); c != codeWaiting {
+		t.Fatalf("exit %d (%v)", c, err)
+	}
+	if !strings.Contains(err.Error(), "Run the same \"tnctl host run\" again to keep waiting") {
+		t.Errorf("message %q", err)
+	}
+	if *calls != 1 {
+		t.Errorf("%d asks, want 1", *calls)
+	}
+}
+
+// TNCTL_APPROVAL_WAIT=0 asks once, even when a second ask would have run it.
+func TestHostRunWaitZeroAsksOnce(t *testing.T) {
+	e, calls := hostLoopEnv(t,
+		hostagent.RunResult{State: hostagent.StateWaiting, Approval: &hostagent.ApprovalRef{ID: "apr_7", Live: true}},
+		hostagent.RunResult{State: hostagent.StateDone, Output: "ran\n"})
+	t.Setenv("TNCTL_APPROVAL_WAIT", "0")
+	_, _, err := hostArgs(t, e, "run", "--", "reboot")
+	if c := exitCodeOf(err); c != codeWaiting {
+		t.Fatalf("exit %d (%v)", c, err)
+	}
+	if *calls != 1 {
+		t.Errorf("%d asks, want 1", *calls)
+	}
+}
 
 // The root has exactly one approval command: it was registered twice, once in root.go's init and
 // once in approval.go's.
@@ -539,6 +632,91 @@ func TestApprovalWaitHostResult(t *testing.T) {
 	_, _, err = approvalArgs(t, e3, "wait", "apr_h")
 	if c := exitCodeOf(err); c != codeError || !strings.Contains(err.Error(), "the command itself exited 10") {
 		t.Errorf("exit 10: %d %v", c, err)
+	}
+}
+
+// A host approval the person approved is final for "approval wait": the command runs when the same
+// "tnctl host run" is asked again, so it exits 10 at once with that one step.
+func TestApprovalWaitHostApprovedIsFinal(t *testing.T) {
+	p := newBotAPI(t)
+	p.on("GET", "/council/approvals/apr_h", 200, `{"id":"apr_h","kind":"host","state":"approved","live":true,"summary":"Run as root: reboot"}`)
+	e := botEnv(t, p)
+	t.Setenv("TNCTL_APPROVAL_WAIT", "1h") // the wait would still be running if it were not final
+	start := time.Now()
+	_, _, err := approvalArgs(t, e, "wait", "apr_h")
+	if c := exitCodeOf(err); c != codeWaiting {
+		t.Fatalf("exit %d (%v)", c, err)
+	}
+	if err.Error() != `Approved: run the same "tnctl host run" again now; it runs once.` {
+		t.Errorf("message %q", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("the wait did not end at once: %s", d)
+	}
+	if n := len(p.seen("GET", "/council/approvals/apr_h")); n != 1 {
+		t.Errorf("%d reads, want 1", n)
+	}
+}
+
+// The hub keeps a host command's exit code in status and its output in body: "approval wait"
+// prints them as the command's own answer.
+func TestApprovalWaitHostResultStatusAndBody(t *testing.T) {
+	p := newBotAPI(t)
+	p.on("GET", "/council/approvals/apr_h", 200, `{"id":"apr_h","kind":"host","state":"done","result":{"status":3,"body":"boom\n","by":"computer"}}`)
+	e := botEnv(t, p)
+	out, _, err := approvalArgs(t, e, "wait", "apr_h")
+	if out != "boom\n" {
+		t.Errorf("stdout %q", out)
+	}
+	if c := exitCodeOf(err); c != 3 {
+		t.Errorf("exit %d, want the command's 3 (%v)", c, err)
+	}
+
+	// A host command that failed is its own exit code, not the platform's "approved change failed".
+	p2 := newBotAPI(t)
+	p2.on("GET", "/council/approvals/apr_h", 200, `{"id":"apr_h","kind":"host","state":"failed","result":{"status":2,"body":"no such unit\n","by":"computer"}}`)
+	e2 := botEnv(t, p2)
+	out, _, err = approvalArgs(t, e2, "wait", "apr_h")
+	if out != "no such unit\n" || exitCodeOf(err) != 2 {
+		t.Errorf("failed host: out %q err %v", out, err)
+	}
+}
+
+// "approval get" shows a host approval's exit code, not "HTTP".
+func TestApprovalGetHostShowsExit(t *testing.T) {
+	p := newBotAPI(t)
+	p.on("GET", "/council/approvals/apr_h", 200, `{"id":"apr_h","kind":"host","state":"done","result":{"status":0,"body":"up\n","by":"computer"}}`)
+	e := botEnv(t, p)
+	out, _, err := approvalArgs(t, e, "get", "apr_h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "exit 0") || strings.Contains(out, "HTTP") {
+		t.Errorf("table %q", out)
+	}
+}
+
+// A write the platform refuses because the person said no a moment ago is exit 11 with the advice;
+// a plain 429 stays exit 9.
+func TestHeldWriteDeclinedRecentlyIs11(t *testing.T) {
+	p := newBotAPI(t)
+	p.on("DELETE", "/fleet/teknoir-demo/robots/scout", 429,
+		`{"error":{"name":"ApprovalDeclinedRecently","message":"The person said no to this a moment ago; ask them in the chat."}}`)
+	e := botEnv(t, p)
+	_, _, err := runCLI(t, e, "api", "DELETE", "teknoir-demo/robots/scout")
+	if c := exitCodeOf(err); c != codeDeclined {
+		t.Fatalf("exit %d (%v), want %d", c, err, codeDeclined)
+	}
+	if err.Error() != "The person said no to this a moment ago; ask them before you try again." {
+		t.Errorf("message %q", err)
+	}
+
+	p2 := newBotAPI(t)
+	p2.on("DELETE", "/fleet/teknoir-demo/robots/scout", 429, `{"error":{"name":"TooManyApprovals","message":"Too many requests are waiting."}}`)
+	e2 := botEnv(t, p2)
+	_, _, err = runCLI(t, e2, "api", "DELETE", "teknoir-demo/robots/scout")
+	if c := exitCodeOf(err); c != codeRateLimit {
+		t.Errorf("a plain 429: exit %d (%v), want %d", c, err, codeRateLimit)
 	}
 }
 

@@ -61,11 +61,16 @@ tnctl host run --timeout 5m --cwd /root -- ls -la
 tnctl host run -- 'apt-get update && apt-get install -y jq'
 ```
 
+If `tnctl host run` says root is not ready yet ("Root on this bot's computer is not ready yet: it
+arrives with the next update of the bot's computer."), the computer's host agent has not been
+deployed: nothing to do but wait for the platform to update it.
+
 Every command is checked by the platform before it runs: the turn must be this bot's and open, the
 bot must act as its creator, and the creator must be a teamspace admin now. A risky command waits for
-the person's OK: the command then exits 10, and running the same `tnctl host run` again keeps waiting.
-Exit 11 means the person said no, or the approval expired. In an unattended routine no one can answer,
-so a risky command is refused.
+the person's OK: `tnctl host run` asks again for up to `$TNCTL_APPROVAL_WAIT` (100s by default) and
+only then exits 10, and running the same `tnctl host run` again keeps waiting; once they approve, that
+run executes the command once. Exit 11 means the person said no (now, or a moment ago), or the
+approval expired. In an unattended routine no one can answer, so a risky command is refused.
 
 These paths are always refused, whoever asks: `/etc/teknoir`, `/var/lib/teknoir`, the bot's key file
 (`$TNCTL_BOT_KEY_FILE`, `/run/teknoirbot/`) and `/etc/rancher/k3s/k3s.yaml` — the device's and the

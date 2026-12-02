@@ -66,7 +66,7 @@ func TestClientKeyFromFile(t *testing.T) {
 	}
 }
 
-// An unreachable agent is ErrUnreachable: this bot's computer has none yet.
+// An unreachable agent is ErrUnreachable: root on this bot's computer is not ready yet.
 func TestClientUnreachable(t *testing.T) {
 	t.Setenv(EnvURL, "")
 	srv := httptest.NewServer(http.NotFoundHandler())
@@ -74,7 +74,7 @@ func TestClientUnreachable(t *testing.T) {
 	srv.Close()
 	c := Client{BaseURL: url, Key: func() (string, error) { return "k", nil }}
 	_, err := c.Run(context.Background(), RunRequest{Turn: "trn_a", Claim: "c", Member: "m", Command: "id"})
-	if err == nil || !strings.Contains(err.Error(), "has no host agent yet") {
+	if err == nil || !strings.Contains(err.Error(), "not ready yet") {
 		t.Errorf("err = %v", err)
 	}
 }
