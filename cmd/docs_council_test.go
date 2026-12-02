@@ -1853,7 +1853,8 @@ func TestDocsCouncilJSONOnlyCommands(t *testing.T) {
 	}
 	walk(rootCmd)
 	sort.Strings(got)
-	want := []string{"chat", "chat threads", "council role list", "council roster list", "mqtt sample", "mqtt stream"}
+	want := []string{"chat", "chat threads", "council role list", "council roster list", "mqtt sample", "mqtt stream",
+		"routine list", "routine runs"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the commands with a local --json flag: got %q, want %q", got, want)
 	}

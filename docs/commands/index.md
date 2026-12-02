@@ -21,6 +21,7 @@ usage, or follow the links below for full documentation.
 | [`chat`](chat.md) | | Chat with a TeknoirBot's council (a new chat asks the bot's default, or the one named with `--roster`) or with one of its members (`--member`), or list the bot's chat threads (`chat threads`). |
 | [`mqtt`](mqtt.md) | | Follow the MQTT messages of the teamspace's devices. |
 | [`mcp`](mcp.md) | | Run the read-only MCP server (stdio) for AI agents; `--council` adds the TeknoirBot council tools. |
+| [`routine`](routine.md) | | A person's commands for a TeknoirBot's routines: list, show, create, apply, export, run, pause, resume, renew, take over, delete, pause all, and the runs and notices. |
 | [`council`](council.md) | | A person's commands to read and change a TeknoirBot's council: `council role` (the members, [council-roles.md](council-roles.md)), `council roster` (the councils, [council-roster.md](council-roster.md)) and `council apply` (members and councils from a YAML file). `council serve` is the bot's own, hidden. |
 | [`api`](api.md) | | Call the fleet API directly. |
 | [`whoami`](whoami.md) | | Show who this `tnctl` works as: a person, or a TeknoirBot. |
@@ -90,7 +91,7 @@ Every command accepts these persistent flags:
 | `--device` | | Target device ID. |
 | `--config` | | Path to config file (default `~/.tnctl.yaml`). |
 | `--debug` | | Enable verbose debug output (on stderr). |
-| `--output` | `-o` | Output format of the commands that support it: table, json or yaml (default table); other commands ignore it. council role export prints YAML only; chat, chat threads, council role list, council roster list and mqtt stream\|sample take --json instead. Data goes to stdout, progress to stderr. |
+| `--output` | `-o` | Output format of the commands that support it: table, json or yaml (default table); other commands ignore it. council role export prints YAML only; chat, chat threads, council role list, council roster list, routine list, routine runs and mqtt stream\|sample take --json instead. Data goes to stdout, progress to stderr. |
 
 ## Interactive selection
 

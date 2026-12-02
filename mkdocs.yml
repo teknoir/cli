@@ -32,6 +32,7 @@ nav:
       - council: commands/council.md
       - council role: commands/council-roles.md
       - council roster: commands/council-roster.md
+      - routine: commands/routine.md
       - mqtt: commands/mqtt.md
       - mcp: commands/mcp.md
       - config: commands/config.md

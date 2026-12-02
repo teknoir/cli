@@ -128,6 +128,17 @@ var councilErrorCode = map[string]int{
 	"roster_default":     codeRejected,
 	"too_large":          codeRejected,
 
+	// A routine's refusals (design 7.3): the platform's sentence says what to do, so each is
+	// printed as it came, without "(HTTP n)"; the exit code is a refusal's.
+	"too_soon":        codeRejected,
+	"routine_paused":  codeRejected,
+	"routine_invalid": codeRejected,
+	"roster_in_use":   codeRejected,
+	"run_open":        codeRejected,
+	"run_starting":    codeRejected,
+	"not_owner":       codeRejected,
+	"routines_off":    codeNotFound,
+
 	"not_admin":                codeAuth,
 	"council_edit_not_allowed": codeAuth,
 	"chat_not_allowed":         codeAuth,

@@ -129,9 +129,16 @@ func botRefusedCouncil(path string) error {
 	return newErr(codeAuth, "%q is not available to a TeknoirBot: only a person reads and changes a bot's council.", "tnctl "+path)
 }
 
-// botPreRun refuses, in bot mode, the commands of botRefused, "ns" with an argument, and every
-// council command but the group's help and "council serve". It runs as rootCmd's PersistentPreRunE,
-// so it sees the command that was found before any of it runs.
+// botRefusedRoutine is the refusal of a routine command a TeknoirBot may not run: only a person
+// creates, changes or runs routines.
+func botRefusedRoutine(path string) error {
+	return newErr(codeAuth, "%q is not available to a TeknoirBot: only a person reads and changes a bot's routines.", "tnctl "+path)
+}
+
+// botPreRun refuses, in bot mode, the commands of botRefused, "ns" with an argument, every council
+// command but the group's help and "council serve", and every routine command but the group's help.
+// It runs as rootCmd's PersistentPreRunE, so it sees the command that was found before any of it
+// runs.
 func botPreRun(cmd *cobra.Command, args []string) error {
 	// Without its teamspace a bot cannot use the fleet, and botMode says so when a command asks for
 	// it; commands that need no fleet (version, help) still work.
@@ -164,6 +171,12 @@ func botPreRun(cmd *cobra.Command, args []string) error {
 	if first == "council" && path != "council" && path != "council serve" {
 		cmd.SilenceUsage = true
 		return botRefusedCouncil(path)
+	}
+	// A bot does not manage routines either: the group's own help is harmless, every subcommand is
+	// a person's.
+	if first == "routine" && path != "routine" {
+		cmd.SilenceUsage = true
+		return botRefusedRoutine(path)
 	}
 	return nil
 }
