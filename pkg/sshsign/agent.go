@@ -30,6 +30,12 @@ import (
 // authentication rather than hanging the client.
 const signTimeout = 20 * time.Second
 
+// The backoff of the accept loop after a temporary error: start here, double, cap.
+const (
+	acceptBackoffMin = 5 * time.Millisecond
+	acceptBackoffMax = time.Second
+)
+
 // SignFunc signs data with the private half of pub using algorithm alg, which is
 // ssh.KeyAlgoRSASHA256 ("rsa-sha2-256") or ssh.KeyAlgoRSASHA512 ("rsa-sha2-512"). data is the
 // exact byte string the client asked the agent to sign; the platform must check it with
@@ -40,6 +46,10 @@ type SignFunc func(ctx context.Context, pub ssh.PublicKey, data []byte, alg stri
 type Key struct {
 	// Public is the device's public key.
 	Public ssh.PublicKey
+	// HostKey is the server host key the client must have reached. When set, only a
+	// publickey-hostbound-v00@openssh.com request bound to it is signed; when nil either method
+	// is accepted.
+	HostKey ssh.PublicKey
 	// Comment is shown by the client next to the key.
 	Comment string
 }
@@ -50,6 +60,11 @@ type Agent struct {
 	keys  []Key
 	blobs [][]byte
 	sign  SignFunc
+
+	// baseCtx is the context [Agent.Serve] is running under; sign contexts derive from it, so
+	// cancelling Serve's context cancels in-flight signing. It is nil until Serve starts.
+	baseCtxMu sync.Mutex
+	baseCtx   context.Context
 }
 
 var _ agent.ExtendedAgent = (*Agent)(nil)
@@ -96,8 +111,9 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 // flags are refused.
 //
 // Before signing, SignWithFlags checks that data is a well-formed SSH user authentication request
-// for key and the selected algorithm. The platform checks it again; refusing it here makes a
-// misuse loud.
+// for key, the selected algorithm and, if the key has one, its pinned host key. The platform
+// checks it again; refusing it here makes a misuse loud. After signing it checks the platform's
+// signature verifies with the listed public key under the selected algorithm.
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	if key == nil {
 		return nil, fmt.Errorf("sshsign: sign: nil key")
@@ -129,11 +145,14 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if err := req.checkKey(a.blobs[i], alg); err != nil {
 		return nil, fmt.Errorf("sshsign: sign: request does not match the key and algorithm: %w", err)
 	}
+	if err := req.checkHostKey(a.keys[i].HostKey); err != nil {
+		return nil, fmt.Errorf("sshsign: sign: request does not match the host key: %w", err)
+	}
 
 	if a.sign == nil {
 		return nil, errors.New("sshsign: sign: no signer")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), signTimeout)
+	ctx, cancel := context.WithTimeout(a.signContext(), signTimeout)
 	defer cancel()
 	sig, err := a.sign(ctx, a.keys[i].Public, data, alg)
 	if err != nil {
@@ -142,7 +161,31 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if sig == nil {
 		return nil, errors.New("sshsign: sign: signer returned no signature")
 	}
+	if sig.Format != alg {
+		return nil, fmt.Errorf("sshsign: sign: the platform signed with format %q, want %q", sig.Format, alg)
+	}
+	if err := a.keys[i].Public.Verify(data, sig); err != nil {
+		return nil, fmt.Errorf("sshsign: sign: the platform's signature does not verify: %w", err)
+	}
 	return sig, nil
+}
+
+// signContext returns the context sign calls derive from: Serve's, or context.Background when
+// Serve is not in use.
+func (a *Agent) signContext() context.Context {
+	a.baseCtxMu.Lock()
+	defer a.baseCtxMu.Unlock()
+	if a.baseCtx == nil {
+		return context.Background()
+	}
+	return a.baseCtx
+}
+
+// setBaseContext records ctx as the context sign calls derive from.
+func (a *Agent) setBaseContext(ctx context.Context) {
+	a.baseCtxMu.Lock()
+	defer a.baseCtxMu.Unlock()
+	a.baseCtx = ctx
 }
 
 // Add is refused: the agent holds no private key to add.
@@ -171,59 +214,108 @@ func (a *Agent) Extension(string, []byte) ([]byte, error) {
 }
 
 // Serve listens on the unix socket socketPath and answers the ssh-agent protocol until ctx is
-// done. The socket's directory must be reachable only by its owner (no group or other permission
-// bits), or Serve returns an error without listening: any process that can connect to the socket
-// can ask for signatures. The socket is created with mode 0600 and removed when Serve returns,
-// which is nil after ctx is canceled.
+// done. The socket's directory must be a real directory (not a symlink), owned by the current
+// user, with no group or other permission bits, or Serve returns an error without listening: any
+// process that can connect to the socket can ask for signatures. The socket is created with mode
+// 0600 and checked before Serve accepts anything, and removed when Serve returns, which is nil
+// after ctx is canceled. Cancelling ctx also cancels signing in flight.
 func (a *Agent) Serve(ctx context.Context, socketPath string) error {
+	return a.serve(ctx, socketPath, a)
+}
+
+// serve is Serve for handler: it does the path checks and listening, then answers on handler. The
+// end-to-end test uses it to observe the calls the protocol makes.
+func (a *Agent) serve(ctx context.Context, socketPath string, handler agent.ExtendedAgent) error {
 	dir := filepath.Dir(socketPath)
-	st, err := os.Stat(dir)
+	dirInfo, err := os.Lstat(dir)
 	if err != nil {
 		return fmt.Errorf("sshsign: agent socket directory: %w", err)
 	}
-	if !st.IsDir() {
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("sshsign: agent socket directory %s is a symlink, want a real directory", dir)
+	}
+	if !dirInfo.IsDir() {
 		return fmt.Errorf("sshsign: agent socket directory %s is not a directory", dir)
 	}
-	if perm := st.Mode().Perm(); perm&0o077 != 0 {
+	if uid, ok := fileOwnerUID(dirInfo); ok && int(uid) != os.Getuid() {
+		return fmt.Errorf("sshsign: agent socket directory %s is owned by uid %d, want %d", dir, uid, os.Getuid())
+	}
+	if perm := dirInfo.Mode().Perm(); perm&0o077 != 0 {
 		return fmt.Errorf("sshsign: agent socket directory %s is reachable by group or others (mode %04o, want 0700)", dir, perm)
 	}
 
+	a.setBaseContext(ctx)
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return fmt.Errorf("sshsign: listen on agent socket: %w", err)
 	}
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		_ = ln.Close()
+		_ = os.Remove(socketPath)
 		return fmt.Errorf("sshsign: agent socket permissions: %w", err)
 	}
+	// Check that the directory and the socket are still the ones checked above: nothing may have
+	// swapped the directory for a symlink or replaced the socket while listening.
+	if err := checkSocketPath(dir, socketPath, dirInfo); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(socketPath)
+		return err
+	}
 
+	return a.acceptLoop(ctx, ln, socketPath, handler)
+}
+
+// acceptLoop answers the ssh-agent protocol on ln with handler until ctx is done or accepting
+// fails permanently.
+func (a *Agent) acceptLoop(ctx context.Context, ln net.Listener, socketPath string, handler agent.ExtendedAgent) error {
 	var (
 		wg    sync.WaitGroup
 		mu    sync.Mutex
 		conns = make(map[net.Conn]struct{})
 	)
-	go func() {
-		<-ctx.Done()
+
+	closeAll := func() {
 		_ = ln.Close()
 		mu.Lock()
+		defer mu.Unlock()
 		for c := range conns {
 			_ = c.Close()
 		}
-		mu.Unlock()
+	}
+	go func() {
+		<-ctx.Done()
+		closeAll()
 	}()
 
+	backoff := acceptBackoffMin
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				closeAll()
+				wg.Wait()
+				if rmErr := os.Remove(socketPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					return fmt.Errorf("sshsign: remove agent socket: %w", rmErr)
+				}
+				return nil
+			}
+			var nerr net.Error
+			if errors.As(err, &nerr) && (nerr.Timeout() || nerr.Temporary()) { //nolint:staticcheck // Temporary is what a refused unix connection reports
+				select {
+				case <-ctx.Done():
+				case <-time.After(backoff):
+				}
+				backoff = min(backoff*2, acceptBackoffMax)
+				continue
+			}
+			closeAll()
 			wg.Wait()
 			if rmErr := os.Remove(socketPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				return fmt.Errorf("sshsign: remove agent socket: %w", rmErr)
-			}
-			if ctx.Err() != nil {
-				return nil
+				return fmt.Errorf("sshsign: accept on agent socket: %w (removing the agent socket: %v)", err, rmErr)
 			}
 			return fmt.Errorf("sshsign: accept on agent socket: %w", err)
 		}
+		backoff = acceptBackoffMin
 		mu.Lock()
 		if ctx.Err() != nil {
 			mu.Unlock()
@@ -243,9 +335,35 @@ func (a *Agent) Serve(ctx context.Context, socketPath string) error {
 				_ = conn.Close()
 			}()
 			// A client that hangs up ends ServeAgent with an I/O error; that is normal.
-			_ = agent.ServeAgent(a, conn)
+			_ = agent.ServeAgent(handler, conn)
 		}(conn)
 	}
+}
+
+// checkSocketPath checks that dir is still the directory whose Lstat result is dirInfo and that
+// socketPath is a socket of the current user with mode 0600.
+func checkSocketPath(dir, socketPath string, dirInfo os.FileInfo) error {
+	nowInfo, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("sshsign: agent socket directory: %w", err)
+	}
+	if !os.SameFile(dirInfo, nowInfo) {
+		return fmt.Errorf("sshsign: agent socket directory %s changed while listening", dir)
+	}
+	sockInfo, err := os.Lstat(socketPath)
+	if err != nil {
+		return fmt.Errorf("sshsign: agent socket: %w", err)
+	}
+	if sockInfo.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("sshsign: agent socket %s is not a socket (mode %v)", socketPath, sockInfo.Mode())
+	}
+	if uid, ok := fileOwnerUID(sockInfo); ok && int(uid) != os.Getuid() {
+		return fmt.Errorf("sshsign: agent socket %s is owned by uid %d, want %d", socketPath, uid, os.Getuid())
+	}
+	if perm := sockInfo.Mode().Perm(); perm != 0o600 {
+		return fmt.Errorf("sshsign: agent socket %s has mode %04o, want 0600", socketPath, perm)
+	}
+	return nil
 }
 
 // indexOf returns the index of the key with blob, or -1.

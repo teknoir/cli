@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
 
 // writeVectors makes TestOpenSSH write testdata/userauth_vectors.json.
@@ -74,8 +75,9 @@ func (r *recorder) all() []signedPayload {
 }
 
 // newPlatformSigner is the in-test platform: it checks the request is a user authentication for
-// pub with alg and the current user, records it, and signs it with the in-memory private key.
-func newPlatformSigner(t *testing.T, rec *recorder, signer ssh.Signer, machineUser string) SignFunc {
+// pub with alg, the current user and the server's host key, records it, and signs it with the
+// in-memory private key.
+func newPlatformSigner(t *testing.T, rec *recorder, signer ssh.Signer, machineUser string, hostKey ssh.PublicKey) SignFunc {
 	t.Helper()
 	algorithmSigner, ok := signer.(ssh.AlgorithmSigner)
 	if !ok {
@@ -86,7 +88,7 @@ func newPlatformSigner(t *testing.T, rec *recorder, signer ssh.Signer, machineUs
 		if err != nil {
 			return nil, fmt.Errorf("platform: %w", err)
 		}
-		if err := req.Check(machineUser, pub, alg); err != nil {
+		if err := req.Check(machineUser, pub, alg, hostKey); err != nil {
 			return nil, fmt.Errorf("platform: %w", err)
 		}
 		rec.signed(signedPayload{
@@ -158,6 +160,10 @@ func TestOpenSSH(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal host key: %v", err)
 	}
+	hostPub, err := ssh.NewPublicKey(hostPriv.Public())
+	if err != nil {
+		t.Fatalf("host public key: %v", err)
+	}
 	hostKeyPath := filepath.Join(dir, "host_ed25519")
 	writeFile(t, hostKeyPath, pem.EncodeToMemory(hostBlock), 0o600)
 
@@ -185,8 +191,8 @@ func TestOpenSSH(t *testing.T) {
 
 	t.Run("sha256", func(t *testing.T) {
 		rec := &recorder{}
-		a := New([]Key{{Public: devicePub, Comment: "device"}},
-			newPlatformSigner(t, rec, deviceSigner, me.Username))
+		a := New([]Key{{Public: devicePub, HostKey: hostPub, Comment: "device"}},
+			newPlatformSigner(t, rec, deviceSigner, me.Username, hostPub))
 		sock := serveAgent(t, dir, "sha256", a)
 		out, diag, err := env.run(t, "sha256", sock, devicePubPath, ssh.KeyAlgoRSASHA256)
 		if err != nil {
@@ -199,6 +205,7 @@ func TestOpenSSH(t *testing.T) {
 		if len(payloads) == 0 {
 			t.Fatal("the client logged in without asking the agent to sign")
 		}
+		assertHostBound(t, payloads, hostPub)
 		for i := range payloads {
 			payloads[i].name = fmt.Sprintf("sha256-%d", i+1)
 		}
@@ -207,8 +214,8 @@ func TestOpenSSH(t *testing.T) {
 
 	t.Run("sha512", func(t *testing.T) {
 		rec := &recorder{}
-		a := New([]Key{{Public: devicePub, Comment: "device"}},
-			newPlatformSigner(t, rec, deviceSigner, me.Username))
+		a := New([]Key{{Public: devicePub, HostKey: hostPub, Comment: "device"}},
+			newPlatformSigner(t, rec, deviceSigner, me.Username, hostPub))
 		sock := serveAgent(t, dir, "sha512", a)
 		out, diag, err := env.run(t, "sha512", sock, devicePubPath, ssh.KeyAlgoRSASHA512)
 		if err != nil {
@@ -221,6 +228,7 @@ func TestOpenSSH(t *testing.T) {
 		if len(payloads) == 0 {
 			t.Fatal("the client logged in without asking the agent to sign")
 		}
+		assertHostBound(t, payloads, hostPub)
 		for i := range payloads {
 			payloads[i].name = fmt.Sprintf("sha512-%d", i+1)
 		}
@@ -228,18 +236,42 @@ func TestOpenSSH(t *testing.T) {
 	})
 
 	t.Run("ssh-rsa refused", func(t *testing.T) {
+		// sshd 10 refuses ssh-rsa before the agent sees a request, so this case runs its own
+		// sshd that accepts the legacy algorithm.
+		rsaPort := startSSHD(t, sshdPath, dir, hostKeyPath, authorizedKeysPath,
+			"PubkeyAcceptedAlgorithms +ssh-rsa")
+		rsaEnv := *env
+		rsaEnv.port = rsaPort
+
 		rec := &recorder{}
-		a := New([]Key{{Public: devicePub, Comment: "device"}},
-			newPlatformSigner(t, rec, deviceSigner, me.Username))
-		sock := serveAgent(t, dir, "sshrsa", a)
-		out, diag, err := env.run(t, "ssh-rsa", sock, devicePubPath, ssh.KeyAlgoRSA)
+		counting := &countingAgent{
+			Agent: New([]Key{{Public: devicePub, HostKey: hostPub, Comment: "device"}},
+				newPlatformSigner(t, rec, deviceSigner, me.Username, hostPub)),
+		}
+		sock := serveAgent(t, dir, "sshrsa", counting)
+		out, diag, err := rsaEnv.run(t, "ssh-rsa", sock, devicePubPath, ssh.KeyAlgoRSA)
 		if err == nil {
 			t.Fatalf("ssh logged in with the legacy ssh-rsa algorithm: %q\n%s", out, diag)
 		}
-		for _, p := range rec.all() {
-			if p.alg == ssh.KeyAlgoRSA {
-				t.Fatalf("the agent signed a legacy ssh-rsa payload")
+		calls := counting.snapshot()
+		if len(calls) == 0 {
+			t.Fatalf("the client never asked the agent for a legacy signature: %v\n%s", err, diag)
+		}
+		asked := false
+		for _, c := range calls {
+			if c.flags != 0 {
+				continue
 			}
+			asked = true
+			if c.err == nil {
+				t.Errorf("the agent signed a legacy ssh-rsa (flags 0) request")
+			}
+		}
+		if !asked {
+			t.Errorf("the agent was never asked with flags 0; calls: %+v", calls)
+		}
+		if rec.attempted() != 0 {
+			t.Errorf("the platform signed %d legacy requests", rec.attempted())
 		}
 		t.Logf("legacy ssh-rsa refused as expected: %v", err)
 	})
@@ -247,8 +279,8 @@ func TestOpenSSH(t *testing.T) {
 	t.Run("unauthorized key", func(t *testing.T) {
 		// The agent lists a different RSA key than authorized_keys, and the server rejects it.
 		rec := &recorder{}
-		a := New([]Key{{Public: decoyPub, Comment: "decoy"}},
-			newPlatformSigner(t, rec, decoySigner, me.Username))
+		a := New([]Key{{Public: decoyPub, HostKey: hostPub, Comment: "decoy"}},
+			newPlatformSigner(t, rec, decoySigner, me.Username, hostPub))
 		sock := serveAgent(t, dir, "decoy", a)
 
 		// The identity the other cases name is not in this agent, so the login fails locally.
@@ -274,7 +306,7 @@ func TestOpenSSH(t *testing.T) {
 			rec.mu.Unlock()
 			return nil, errors.New("platform: refused by the test")
 		}
-		a := New([]Key{{Public: devicePub, Comment: "device"}}, refuse)
+		a := New([]Key{{Public: devicePub, HostKey: hostPub, Comment: "device"}}, refuse)
 		sock := serveAgent(t, dir, "refused", a)
 		out, diag, err := env.run(t, "refused", sock, devicePubPath, ssh.KeyAlgoRSASHA256)
 		if err == nil {
@@ -393,8 +425,13 @@ func (e *openSSHEnv) run(t *testing.T, name, sock, identityFile, alg string) (st
 	return stdout.String(), stderr.String(), nil
 }
 
+// agentServer is what serveAgent serves: an *Agent, or a test wrapper around one.
+type agentServer interface {
+	Serve(ctx context.Context, socketPath string) error
+}
+
 // serveAgent serves a on a fresh socket inside dir and stops it when the test ends.
-func serveAgent(t *testing.T, dir, name string, a *Agent) string {
+func serveAgent(t *testing.T, dir, name string, a agentServer) string {
 	t.Helper()
 	sockDir := filepath.Join(dir, name)
 	if err := os.Mkdir(sockDir, 0o700); err != nil {
@@ -435,12 +472,12 @@ func serveAgent(t *testing.T, dir, name string, a *Agent) string {
 
 // startSSHD writes an sshd_config into dir, starts sshd in the foreground, and waits until it
 // accepts connections. It returns the port.
-func startSSHD(t *testing.T, sshdPath, dir, hostKey, authorizedKeys string) string {
+func startSSHD(t *testing.T, sshdPath, dir, hostKey, authorizedKeys string, extraConfig ...string) string {
 	t.Helper()
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		port := freePort(t)
-		configPath := filepath.Join(dir, "sshd_config")
+		configPath := filepath.Join(dir, fmt.Sprintf("sshd_config_%s", port))
 		config := fmt.Sprintf(`Port %s
 ListenAddress 127.0.0.1
 HostKey %s
@@ -453,6 +490,7 @@ KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 AllowUsers %s
 `, port, hostKey, filepath.Join(dir, "sshd.pid"), authorizedKeys, currentUserName(t))
+		config += strings.Join(extraConfig, "\n") + "\n"
 		writeFile(t, configPath, []byte(config), 0o600)
 
 		cmd := exec.Command(sshdPath, "-D", "-e", "-f", configPath)
@@ -550,4 +588,53 @@ func withoutEnv(env []string, name string) []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+// assertHostBound checks every recorded payload is a hostbound request bound to host.
+func assertHostBound(t *testing.T, payloads []signedPayload, host ssh.PublicKey) {
+	t.Helper()
+	for _, p := range payloads {
+		if p.method != MethodPublicKeyHostBound {
+			t.Errorf("the client signed a %q request, want %q", p.method, MethodPublicKeyHostBound)
+		}
+		if !bytes.Equal(p.hostKeyBlob, host.Marshal()) {
+			t.Errorf("the request is bound to host key %x, want %x", p.hostKeyBlob, host.Marshal())
+		}
+	}
+}
+
+// countedCall is one SignWithFlags the agent answered.
+type countedCall struct {
+	flags agent.SignatureFlags
+	err   error
+}
+
+// countingAgent records the flags of every signature request. It overrides Serve so the protocol
+// answers on the wrapper, and the override is seen.
+type countingAgent struct {
+	*Agent
+	mu    sync.Mutex
+	calls []countedCall
+}
+
+func (c *countingAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
+	sig, err := c.Agent.SignWithFlags(key, data, flags)
+	c.mu.Lock()
+	c.calls = append(c.calls, countedCall{flags: flags, err: err})
+	c.mu.Unlock()
+	return sig, err
+}
+
+func (c *countingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	return c.SignWithFlags(key, data, 0)
+}
+
+func (c *countingAgent) Serve(ctx context.Context, socketPath string) error {
+	return c.serve(ctx, socketPath, c)
+}
+
+func (c *countingAgent) snapshot() []countedCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]countedCall(nil), c.calls...)
 }
