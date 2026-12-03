@@ -94,6 +94,11 @@ func runAnsible(tool string) func(*cobra.Command, []string) error {
 		if err != nil {
 			return err
 		}
+		if on, _, ns, _ := botEnabled(); on {
+			// A bot's run gets its inventory, its logins and its signing from the platform: one
+			// device check per run (stage3b C4).
+			return runBotAnsible(cmd, tool, args, ns)
+		}
 		bin, err := exec.LookPath(tool)
 		if err != nil {
 			return fmt.Errorf("%s is not installed or not in PATH (install Ansible, e.g. 'pipx install ansible-core')", tool)
@@ -122,13 +127,18 @@ func runAnsible(tool string) func(*cobra.Command, []string) error {
 }
 
 // quietExit keeps cobra from printing "Error: exit status N" for ansible's own
-// exit status, while real tnctl errors are still printed.
+// exit status, while real tnctl errors are still printed. A tnctl refusal keeps its own exit
+// code: 2 (usage), 3 (no device), 6 (not allowed), 9, 10 and 11 are tnctl's answers.
 func quietExit(f func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		err := f(cmd, args)
 		var ee *exitError
 		if err != nil && !errors.As(err, &ee) {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Error:", err)
+			var ce *cliError
+			if errors.As(err, &ce) {
+				return &exitError{code: ce.code}
+			}
 			return &exitError{code: 1}
 		}
 		return err

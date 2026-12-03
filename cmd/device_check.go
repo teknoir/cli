@@ -508,8 +508,12 @@ func deviceGrantFromContext(ctx context.Context) string {
 // removes it: a killed tnctl leaves its directory behind.
 const botTmpMaxAge = 15 * time.Minute
 
-// sweepBotTmpDirs removes this user's device temporary directories (tnctl-wg-*) older than 15
-// minutes, at the start of a bot's device command. A symlink is never followed.
+// botTmpPrefixes are the per-run directories a bot's device commands make: SSH shells and port
+// forwards (tnctl-wg-*), and ansible runs (tnctl-ansible-*, contract 8).
+var botTmpPrefixes = []string{"tnctl-wg-", "tnctl-ansible-"}
+
+// sweepBotTmpDirs removes this user's stale device temporary directories older than 15 minutes, at
+// the start of a bot's device command. A symlink is never followed.
 func sweepBotTmpDirs() {
 	entries, err := os.ReadDir(os.TempDir())
 	if err != nil {
@@ -517,7 +521,14 @@ func sweepBotTmpDirs() {
 	}
 	cutoff := time.Now().Add(-botTmpMaxAge)
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), "tnctl-wg-") {
+		stale := false
+		for _, p := range botTmpPrefixes {
+			if strings.HasPrefix(e.Name(), p) {
+				stale = true
+				break
+			}
+		}
+		if !stale {
 			continue
 		}
 		p := filepath.Join(os.TempDir(), e.Name())

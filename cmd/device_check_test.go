@@ -60,13 +60,17 @@ func TestBotDeviceCommandsOutsideATurn(t *testing.T) {
 		{"wg", "status", "scout"},
 		{"config", "wait", "scout", "--for", "applied"},
 		{"config", "set", "scout", "Deployment/default/x", "replicas=2", "--wait"},
+		{"port-forward", "scout", "grafana", "--", "true"},
+		{"port-forward", "scout", "grafana", "--for", "1m"},
+		{"ansible", "all", "-m", "ping"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			p := newBotAPI(t)
 			botEnv(t, p)
 			useDefaultEnv(t, &cliEnv{fleet: defaultEnv.fleet, domainFleet: defaultEnv.domainFleet})
-			_, _, err := runRealRoot(t, args...)
-			if err == nil || exitCodeOf(err) != codeUsage || !strings.Contains(err.Error(), "device commands run only inside a council turn") {
+			_, errStr, err := runRealRoot(t, args...)
+			// ansible prints its own refusal (quietExit) and answers with the exit code only.
+			if err == nil || exitCodeOf(err) != codeUsage || !strings.Contains(err.Error()+errStr, "device commands run only inside a council turn") {
 				t.Errorf("exit %d: %v", exitCodeOf(err), err)
 			}
 			if n := p.count(); n != 0 {
@@ -81,10 +85,7 @@ func TestBotDeviceRefusalMatrix(t *testing.T) {
 	refused := map[string]string{
 		"login":             `"tnctl login" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`,
 		"ssh":               `"tnctl ssh" is not available to a TeknoirBot: a bot has no terminal: use tnctl exec <device> -- <command>.`,
-		"port-forward":      `"tnctl port-forward" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`,
-		"ansible":           `"tnctl ansible" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`,
-		"ansible-playbook":  `"tnctl ansible-playbook" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`,
-		"ansible-inventory": `"tnctl ansible-inventory" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`,
+		"ansible-inventory": "tnctl ansible-inventory needs a device grant in bot mode; tnctl starts it itself from a device command",
 		"socks-proxy":       `"tnctl socks-proxy" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`,
 		"wg init":           `"tnctl wg" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`,
 		"wg":                `"tnctl wg" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`,
@@ -102,14 +103,10 @@ func TestBotDeviceRefusalMatrix(t *testing.T) {
 			switch path {
 			case "ssh":
 				args = append(args, "scout")
-			case "port-forward", "bootstrap":
+			case "bootstrap":
 				args = append(args, "scout")
 			case "socks-proxy":
 				args = append(args, "scout", "1080")
-			case "ansible":
-				args = append(args, "all", "-m", "ping")
-			case "ansible-playbook":
-				args = append(args, "site.yml")
 			case "wg init":
 				args = append(args, "scout")
 			case "add domain":

@@ -120,6 +120,26 @@ tnctl port-forward my-device --port 8080 --to localhost:80
 
 Press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop forwarding.
 
+## In a TeknoirBot (bot mode)
+
+At Act as me with device access, a bot forwards one of the device's **published services** for one command, or for
+a while. It never uses the legacy SSH tunnel and never forwards ssh.
+
+```bash
+tnctl port-forward <device> <service> -- <command...>   # the command gets TNCTL_FORWARD_PORT/TNCTL_FORWARD_URL
+tnctl port-forward <device> <service> --for 5m          # prints the URL and forwards for 5m
+```
+
+- The forward listens on a free `127.0.0.1` port. With `--` the command's environment gets
+  `TNCTL_FORWARD_PORT=<port>` and `TNCTL_FORWARD_URL=http://127.0.0.1:<port>`, and `tnctl` exits with the command's
+  own exit code. The command runs at most 2m (exit 1, `the command did not finish within 2m`), and it never sees the
+  device grant. With `--for` (1s to 10m) `tnctl` prints the URL and forwards until the time is up, then exits 0.
+- Without `--` or `--for`: exit 2, `a bot forwards with -- <command>, or for a while with --for 5m`.
+- Refused (exit 2): the service `ssh` or `22` (`a bot reaches ssh through tnctl exec`), `--to`, the legacy
+  `[local-port:]host:port` form, `--port`, and a local port in the `local-port:service` form.
+- The platform checks the service first: a device it does not know is exit 3, a refusal exit 6. Outside a council turn
+  it is exit 2 (`device commands run only inside a council turn`).
+
 ## See also
 
 - [`wg status`](wg.md): check the path to a device.

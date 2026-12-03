@@ -85,8 +85,25 @@ WireGuard config, `kubectl get secret`) are refused. Never run an interactive `t
 background a device command with `&`.
 
 The device's private key never reaches the bot's computer: `tnctl` lists only the device's public key and asks
-the platform to sign each SSH login (`tnctl wg status` shows whether the tunnel comes up). `port-forward`,
-`ansible` and `ansible-playbook` are not open to a bot yet.
+the platform to sign each SSH login (`tnctl wg status` shows whether the tunnel comes up).
+
+- `tnctl port-forward <device> <service> -- <command>` opens one of the device's published services on a free
+  loopback port for one command: the command sees `TNCTL_FORWARD_PORT` and `TNCTL_FORWARD_URL`
+  (`http://127.0.0.1:<port>`), and `tnctl` exits with its exit code. The command runs at most 2m and never sees
+  the device grant. `tnctl port-forward <device> <service> --for <1s..10m>` prints the URL and forwards until the
+  time is up. Without `--` or `--for` it exits 2. `ssh` (service `ssh` or `22`), `--to`, the legacy
+  `local-port:host:port` form and `--port` are refused: a bot reaches ssh through `tnctl exec`.
+- `tnctl ansible …` / `tnctl ansible-playbook …` run against the devices the namespace lists, with one device check
+  for the whole run: `--list-hosts` first (with the namespace's device names and no login), then one grant for
+  every selected device, then the play. A run is capped at 10m. The argv may not set its own connection, user,
+  key or inventory: `-c/--connection`, `-i/--inventory`, `-u/--user`, `--private-key`, `--key-file`,
+  `--ssh-common-args`, `--ssh-extra-args`, `--scp-extra-args`, `--sftp-extra-args`, `--become-method`,
+  `-M/--module-path`, and any `-e/--extra-vars` that sets a top-level `ansible_*` variable (the `k=v` form,
+  inline JSON/YAML, and `@file`, which is read) are refused with exit 2. An argv that selects no device exits 3
+  (`no device matches`), and so does a device with no usable login. `ansible` exiting 8 (a host was unreachable
+  or failed) is exit 1 with `ansible exited 8 (a host was unreachable or failed)`; its 6, 9, 10 and 11 are exit 1
+  too (`the command itself exited N`), since those codes are tnctl's own. A risky play (one that runs as root, or
+  whose playbook sets `become: yes`) waits for the person's OK like any other change.
 
 At Read only, Off, or Act as me with device access off, device commands are refused (exit 6): give the person
 the exact command.
@@ -99,9 +116,9 @@ They are refused before anything runs, with exit code 6 and a message on stderr.
 | Refused | Why |
 | --- | --- |
 | `login` | A bot has no user login to make. |
-| `ssh` (interactive), `socks-proxy` | They need an interactive terminal or a whole-network proxy a bot does not have: `"tnctl ssh" is not available to a TeknoirBot: a bot has no terminal: use tnctl exec <device> -- <command>.` `exec`, `logs` and `wg status` work at Act as me with device access. |
-| `wg-proxy` run by hand | It is a bot's own child: `tnctl` starts it from a device command with a device grant. |
-| `port-forward`, `ansible`, `ansible-playbook`, `ansible-inventory`, the other `wg` subcommands | Not open to a bot yet. |
+| `ssh` (interactive), `socks-proxy` | They need an interactive terminal or a whole-network proxy a bot does not have: `"tnctl ssh" is not available to a TeknoirBot: a bot has no terminal: use tnctl exec <device> -- <command>.` `exec`, `logs`, `wg status`, `port-forward` and `ansible` work at Act as me with device access. |
+| `wg-proxy`, `ansible-inventory` run by hand | They are a bot's own children: `tnctl` starts them from a device command, with the run's device grant. |
+| the other `wg` subcommands, `ansible-inventory` run by hand | `wg` other than `status` opens tunnels no grant covers; `ansible-inventory` is a bot's own child (it needs the run's grant). |
 | `bootstrap` (and its subcommands) | It generates the scripts that install a device. |
 | `add` (and its subcommands), `domain` | They change where `tnctl` points, and a bot's platform is `$TEKNOIRBOT_API`. |
 | `ns` **with** a teamspace | A bot has exactly one teamspace. `tnctl ns` without one (or with `--list`) lists them. |

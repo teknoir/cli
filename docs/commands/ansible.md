@@ -89,6 +89,37 @@ play. The hub URL is `https://wg.<domain>`; override it with `TNCTL_WG_HUB`, and
 | `TNCTL_WG_TURN_SERVER` | TURN `host:port` override. |
 | `TNCTL_NAMESPACE` | Namespace, as for other commands. |
 
+## In a TeknoirBot (bot mode)
+
+At Act as me with device access, `tnctl ansible` / `tnctl ansible-playbook` run against the devices of the bot's
+namespace with the platform's logins, one device check for the whole run:
+
+1. `--list-hosts` runs first, with a listing inventory of the namespace's device names and no login.
+2. One device check covers every selected device. `ansible-playbook` also sends the main playbook's path and
+   sha256. A run becomes root when its argv has `-b`, `--become`, `--become-user` or `-K`, or when the playbook sets
+   `become: yes`/`true`.
+3. The platform hands out each device's login for the grant, and `tnctl` writes the inventory, every device's public
+   key and a signing agent in a `0700` temporary directory. The private key never reaches the bot's computer.
+4. The run is capped at 10m, and `tnctl` ends each host's shared connection (`ssh -O exit`) when it is done.
+
+The argv may not replace the connection, the user, the key or the inventory the platform gives it. These are refused
+with exit 2, in every spelling (`-i x`, `-ix`, `--inventory=x`, `--inventory x`, and so on):
+`-c`/`--connection`, `-i`/`--inventory`, `-u`/`--user`, `--private-key`/`--key-file`, `--ssh-common-args`,
+`--ssh-extra-args`, `--scp-extra-args`, `--sftp-extra-args`, `--become-method`, `-M`/`--module-path`, and any
+`-e`/`--extra-vars` that sets a top-level `ansible_*` variable (the `k=v` form, inline JSON/YAML, and `@file`, which
+is read; a file it cannot parse is refused).
+
+Exit codes: 3 when no device matches (`no device matches`) or a selected device has no usable login; a wg-proxy
+refusal of any host is printed and answers with its own code; `ansible` exiting 8 is exit 1 with
+`ansible exited 8 (a host was unreachable or failed)`, and its 6, 9, 10 and 11 are exit 1 too
+(`the command itself exited N`), since those are tnctl's own codes. Any other status is passed through, and a run
+that ends a risky play (as root, or a playbook with `become: yes`) waits for the person's OK first, like every change.
+
+The device's `ansible_ssh_args` carry the run's signing agent (`IdentityAgent`), the device's public key
+(`IdentityFile`, `IdentitiesOnly`), connection sharing for the run (`ControlMaster=auto`, `ControlPersist=30`,
+`ControlPath`), and a `tnctl wg-proxy` `ProxyCommand` with the grant in its environment. `ansible_become_pass` is
+present only for a root grant.
+
 ## Using the inventory without `tnctl ansible`
 
 `tnctl ansible` writes a small executable shim at `<cache>/tnctl/ansible/<domain>/<namespace>/inventory`:

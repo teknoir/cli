@@ -313,6 +313,14 @@ func runRealRoot(t *testing.T, args ...string) (string, string, error) {
 // be reset fails the test: its value would leak into the next run.
 func resetFlagSet(t *testing.T, fs *pflag.FlagSet) {
 	t.Helper()
+	// pflag records where "--" was only while parsing, and never resets it on the next parse: a
+	// command that saw "--" in one run must not see it in the next. Init resets it and keeps the
+	// flags bound to their variables.
+	name := fs.Name()
+	if name == "" {
+		name = "tnctl"
+	}
+	fs.Init(name, pflag.ContinueOnError)
 	fs.VisitAll(func(f *pflag.Flag) {
 		if lf, ok := f.Value.(*labelFlags); ok {
 			lf.labels = nil
@@ -334,13 +342,10 @@ func TestBotModeRefusesTheCommandsItMayNotRun(t *testing.T) {
 	cases := [][]string{
 		{"login"},
 		{"ssh", "scout"},
-		{"port-forward", "scout"},
 		{"socks-proxy", "scout", "1080"},
 		{"wg"},
 		{"wg", "init", "scout"},
 		{"wg-proxy"},
-		{"ansible", "all", "-m", "ping"},
-		{"ansible-playbook", "site.yml"},
 		{"ansible-inventory", "--list"},
 		{"bootstrap", "scout"},
 		{"add", "domain", "x.example"},
@@ -369,8 +374,9 @@ func TestBotModeRefusesTheCommandsItMayNotRun(t *testing.T) {
 	ownText := map[string]string{
 		"chat": `"tnctl chat" is not available to a TeknoirBot: a bot does not use the person chat.`,
 		"ssh":  `"tnctl ssh" is not available to a TeknoirBot: a bot has no terminal: use tnctl exec <device> -- <command>.`,
-		// wg-proxy is a bot's own child: run by hand it has no device grant.
-		"wg-proxy": "tnctl wg-proxy needs a device grant in bot mode; tnctl starts it itself from a device command",
+		// wg-proxy and ansible-inventory are a bot's own children: run by hand they have no grant.
+		"wg-proxy":          "tnctl wg-proxy needs a device grant in bot mode; tnctl starts it itself from a device command",
+		"ansible-inventory": "tnctl ansible-inventory needs a device grant in bot mode; tnctl starts it itself from a device command",
 	}
 	// The council's person commands say so too: a bot runs only "council serve".
 	for _, p := range []string{"council role", "council role list", "council role get", "council role export", "council role new", "council role archive", "council role apply", "council apply", "council roster", "council roster list", "council roster get", "council roster use", "council roster add", "council roster remove", "council roster delete", "council roster apply"} {

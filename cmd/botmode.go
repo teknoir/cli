@@ -115,20 +115,16 @@ func deviceInTurn() bool {
 
 // botRefused are the commands a TeknoirBot may not run, matched on the command path's first word.
 // They hold device logins, open tunnels no grant covers, or change what this computer is. The
-// device commands (exec, logs, config --wait, wg status and wg-proxy with a grant) are handled in
-// botPreRun, since only part of those groups is open to a bot.
+// device commands (exec, logs, config --wait, wg status, port-forward, ansible, ansible-playbook)
+// are handled in botPreRun, since only part of those groups is open to a bot.
 var botRefused = map[string]bool{
-	"login":             true,
-	"ssh":               true,
-	"port-forward":      true,
-	"socks-proxy":       true,
-	"ansible":           true,
-	"ansible-playbook":  true,
-	"ansible-inventory": true,
-	"bootstrap":         true,
-	"add":               true,
-	"domain":            true,
-	"chat":              true,
+	"login":       true,
+	"ssh":         true,
+	"socks-proxy": true,
+	"bootstrap":   true,
+	"add":         true,
+	"domain":      true,
+	"chat":        true,
 }
 
 // botRefusedText is the refusal's own text, for the commands whose reason is not a tunnel or a device
@@ -232,6 +228,14 @@ func botPreRun(cmd *cobra.Command, args []string) error {
 		if strings.TrimSpace(os.Getenv(envBotDeviceGrant)) == "" {
 			cmd.SilenceUsage = true
 			return newErr(codeAuth, "tnctl wg-proxy needs a device grant in bot mode; tnctl starts it itself from a device command")
+		}
+	}
+	// "tnctl ansible-inventory" is the inventory shim a bot's ansible run starts: it reads only the
+	// run's inventory file, and only with the run's device grant.
+	if first == "ansible-inventory" {
+		if strings.TrimSpace(os.Getenv(envBotDeviceGrant)) == "" {
+			cmd.SilenceUsage = true
+			return newErr(codeAuth, "tnctl ansible-inventory needs a device grant in bot mode; tnctl starts it itself from a device command")
 		}
 	}
 	// A bot runs "tnctl council serve" and nothing else of the council (the host agent runs without a
