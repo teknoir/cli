@@ -273,13 +273,13 @@ func (r *UserauthRequest) checkKey(keyBlob []byte, alg string) error {
 	return nil
 }
 
-// checkHostKey checks the request is bound to hostKey. A nil hostKey accepts either method.
+// checkHostKey checks a hostbound request is bound to hostKey. A plain publickey request is always
+// accepted: a device on OpenSSH before 8.9 (Ubuntu 20.04 ships 8.2) cannot send the hostbound
+// method, and a plain signature only logs in to a server that trusts this device's own key. A nil
+// hostKey accepts either method with any host key.
 func (r *UserauthRequest) checkHostKey(hostKey ssh.PublicKey) error {
-	if hostKey == nil {
+	if hostKey == nil || r.Method != MethodPublicKeyHostBound {
 		return nil
-	}
-	if r.Method != MethodPublicKeyHostBound {
-		return fmt.Errorf("method: %q, want %q (a host key is pinned)", r.Method, MethodPublicKeyHostBound)
 	}
 	if !bytes.Equal(r.HostKeyBlob, hostKey.Marshal()) {
 		return fmt.Errorf("server host key blob: does not match the pinned host key")

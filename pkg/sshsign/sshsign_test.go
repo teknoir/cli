@@ -576,6 +576,7 @@ func TestCheck(t *testing.T) {
 		{"plain, no pinned host key", plain, "testuser", key.pub, ssh.KeyAlgoRSASHA256, nil},
 		{"hostbound, no pinned host key", bound, "testuser", key.pub, ssh.KeyAlgoRSASHA256, nil},
 		{"hostbound, pinned host key", bound, "testuser", key.pub, ssh.KeyAlgoRSASHA256, hostKey},
+		{"plain, pinned host key (sshd before 8.9)", plain, "testuser", key.pub, ssh.KeyAlgoRSASHA256, hostKey},
 	} {
 		if err := tc.req.Check(tc.user, tc.key, tc.alg, tc.hostKey); err != nil {
 			t.Errorf("%s: %v", tc.name, err)
@@ -592,7 +593,6 @@ func TestCheck(t *testing.T) {
 		{"alg", plain.Check("testuser", key.pub, ssh.KeyAlgoRSASHA512, nil), "public key algorithm"},
 		{"nil key", plain.Check("testuser", nil, ssh.KeyAlgoRSASHA256, nil), "public key"},
 		{"wrong host key", bound.Check("testuser", key.pub, ssh.KeyAlgoRSASHA256, otherHostKey), "server host key blob"},
-		{"plain with a pinned host key", plain.Check("testuser", key.pub, ssh.KeyAlgoRSASHA256, hostKey), "method"},
 	} {
 		if tc.err == nil {
 			t.Errorf("%s: accepted", tc.name)
@@ -705,7 +705,6 @@ func TestAgentSignHostKey(t *testing.T) {
 		want string
 	}{
 		{"wrong host key", marshalFields(hostboundFields(key.pub, otherHostKey, ssh.KeyAlgoRSASHA256)), "host key"},
-		{"plain with a pinned host key", marshalFields(publickeyFields(key.pub, ssh.KeyAlgoRSASHA256)), "method"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if sig, err := pinned.SignWithFlags(key.pub, tc.data, agent.SignatureFlagRsaSha256); err == nil {
@@ -716,11 +715,14 @@ func TestAgentSignHostKey(t *testing.T) {
 		})
 	}
 
-	// Without a pinned host key, a plain publickey request is still accepted: an older device
+	// A plain publickey request is accepted with or without a pinned host key: an older device
 	// sshd (before OpenSSH 8.9) sends it.
 	plain := marshalFields(publickeyFields(key.pub, ssh.KeyAlgoRSASHA256))
 	if _, err := unpinned.SignWithFlags(key.pub, plain, agent.SignatureFlagRsaSha256); err != nil {
 		t.Errorf("agent without a pinned host key refused a plain publickey request: %v", err)
+	}
+	if _, err := pinned.SignWithFlags(key.pub, plain, agent.SignatureFlagRsaSha256); err != nil {
+		t.Errorf("agent with a pinned host key refused a plain publickey request: %v", err)
 	}
 }
 
