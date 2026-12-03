@@ -2,7 +2,8 @@
 
 A **TeknoirBot** is a computer with an AI council for a person. Inside it, `tnctl` runs in **bot mode**:
 every fleet API call goes to the bot API with the bot's own key, instead of to the platform with the user's
-Keycloak login. The bot works only in its own teamspace, cannot read device logins, and cannot open tunnels.
+Keycloak login. The bot works only in its own teamspace and cannot read device logins. At **Act as me** with
+device access on, it runs device commands with its creator's rights (see [What a bot may do](#what-a-bot-may-do)).
 
 A person's `tnctl` and a bot's `tnctl` are the same binary; the environment decides which it is.
 
@@ -56,19 +57,41 @@ A bot's `mcp` runs without the council tools: `--council` is for a person's own 
 --council` and `tnctl agent install --mcp --council` are both refused before anything starts (exit 2) with
 `--council is for a person's own agent: a TeknoirBot cannot drive a council`.
 
-A bot may **not** run the commands that open a session or hold a device login, nor a person's `chat` and
-`council` commands. They are refused before anything runs, with exit code 6 and a message on stderr. Nothing goes to
-stdout. stderr of `tnctl ssh amr-02`, exit 6:
+### Device commands
 
-```text
-Error: "tnctl ssh" is not available to a TeknoirBot: it cannot open tunnels or hold device logins. For logs use "tnctl inspect logs".
-```
+At **Act as me** with device access on, a bot runs device commands the way its creator does, with the
+creator's live rights: `exec`, `logs`, `port-forward`, `wg status`, `ansible` and `ansible-playbook`, and
+`config … --wait=applied|ready` / `config wait … --for applied|ready`. Reads run at once, and a risky command
+waits for the person's OK: `tnctl` exits **10**, an approval card appears in the bot's chat, and running the
+same command again keeps waiting. Exit **11** means the person said no or it expired; exit **6** is a refusal.
+
+- `tnctl exec <device|robot> [--root] -- <command>` is non-interactive (`--timeout` 2m by default, at most 10m).
+- `tnctl logs <target> <resource|pod> --tail N`; following needs `-f --for <dur>` of at most 2m.
+- `tnctl port-forward <device> <service-id> -- <command>` runs the command with the tunnel open on `127.0.0.1`
+  (`TNCTL_FORWARD_PORT`, `TNCTL_FORWARD_URL`), or `--for <dur>` of at most 10m. A forward to ssh/22 is refused.
+- `tnctl ansible …` / `tnctl ansible-playbook …` run with `--check` (and `--diff`) first; the real run waits
+  for one OK that names the playbook and hosts. `--check`, `--syntax-check`, `--list-hosts`, `--list-tasks` and
+  the modules `ping`/`setup` run without an OK.
+
+Risky device commands wait for the person's OK: `kubectl` and `helm` writes, container writes,
+`systemctl start|stop|restart|enable|disable`, reboot/shutdown, a recursive or forced `rm` outside `/tmp`,
+writes to system files, package installs/removals, network changes, `mount`/`mkfs`/`dd`, cron, downloading
+into a shell, and sending data off the device. Device secrets (keys, k3s tokens, `/etc/shadow`, sudoers, the
+WireGuard config, `kubectl get secret`) are refused. Never run an interactive `tnctl ssh`, `socks-proxy`, or
+background a device command with `&`.
+
+At Read only, Off, or Act as me with device access off, device commands are refused (exit 6): give the person
+the exact command.
+
+### Refused commands
+
+A bot may **not** run the commands that hold a device login, nor a person's `chat` and `council` commands.
+They are refused before anything runs, with exit code 6 and a message on stderr. Nothing goes to stdout.
 
 | Refused | Why |
 | --- | --- |
 | `login` | A bot has no user login to make. |
-| `ssh`, `exec`, `logs`, `port-forward`, `socks-proxy`, `wg` (every subcommand), `wg-proxy` | They reach the device through a tunnel, which needs the device login. |
-| `ansible`, `ansible-playbook`, `ansible-inventory` | They are an inventory of tunneled devices. |
+| `ssh` (interactive), `socks-proxy`, `wg-proxy` | They need an interactive terminal or a whole-network proxy a bot does not have. `exec`, `logs`, `port-forward` and `wg status` work at Act as me with device access. |
 | `bootstrap` (and its subcommands) | It generates the scripts that install a device. |
 | `add` (and its subcommands), `domain` | They change where `tnctl` points, and a bot's platform is `$TEKNOIRBOT_API`. |
 | `ns` **with** a teamspace | A bot has exactly one teamspace. `tnctl ns` without one (or with `--list`) lists them. |
@@ -78,8 +101,8 @@ Error: "tnctl ssh" is not available to a TeknoirBot: it cannot open tunnels or h
 `--domain` and `--config` are refused with them (exit 2): a bot's platform comes from `$TEKNOIRBOT_API`.
 
 A write that waits on the robot itself (`config … --wait`, and a bare `--wait`, which means `ready`) needs a
-device shell, so in bot mode it works only with `--wait=published`: `applied` and `ready` are refused
-before anything is written (exit 6).
+device shell: `--wait=published` always works, and `applied` and `ready` work at Act as me with device access.
+Without device access they are refused before anything is written (exit 6).
 
 A bot's **risky writes** wait for its creator's OK: a delete, a device disable, or turning a
 resource off answers with the approval's id and **exit 10** (`-o json` code `approval_pending`), and

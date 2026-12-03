@@ -933,9 +933,10 @@ func TestAgentAudienceFlag(t *testing.T) {
 	if out, _, err := runCLI(t, nil, "agent", "list", "--agent", "claude", "--user", "--audience", "bot-read", "--check"); err != nil {
 		t.Fatalf("list --audience bot-read --check: %v\n%s", err, out)
 	}
-	// The default audience is person, and the kit carries no tags, so the person's check is in sync too.
-	if out, _, err := runCLI(t, nil, "agent", "list", "--agent", "claude", "--user", "--check"); err != nil {
-		t.Fatalf("list --check with the default audience: %v\n%s", err, out)
+	// The default audience is person, and its rendering differs from bot-read's: the bot-read install
+	// does not check clean under it.
+	if _, _, err := runCLI(t, nil, "agent", "list", "--agent", "claude", "--user", "--check"); err == nil {
+		t.Error("the bot-read install checked clean as the person's kit")
 	}
 	if _, _, err := runCLI(t, nil, "agent", "list", "--user", "--audience", "bot"); err == nil {
 		t.Error("list --audience bot was allowed")
@@ -955,6 +956,13 @@ func TestAgentAudienceFlag(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "teknoir-platform", "SKILL.md")); !os.IsNotExist(err) {
 		t.Error("the skills survived the uninstall")
+	}
+	// The default audience installs the person's rendering, and checks clean under it.
+	if out, _, err := runCLI(t, nil, "agent", "install", "--agent", "claude", "--user"); err != nil {
+		t.Fatalf("install with the default audience: %v\n%s", err, out)
+	}
+	if out, _, err := runCLI(t, nil, "agent", "list", "--agent", "claude", "--user", "--check"); err != nil {
+		t.Fatalf("list --check with the default audience: %v\n%s", err, out)
 	}
 }
 

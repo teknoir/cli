@@ -29,6 +29,11 @@ to know whether a TeknoirBot may call a route at all.
   <teamspace>…`. A `read` route at access Off answers 403 `This TeknoirBot's agent has no platform
   access (Off)…`. In every case: report it and stop; the bot cannot widen its own access.
 - Query parameters are sent as written; percent-encode values that contain `/`, `?` or `&`.
+- **Device commands are not routes here.** At Act as me with device access, a bot runs device
+  commands through `tnctl exec`, `tnctl logs`, `tnctl port-forward`, `tnctl wg status` and
+  `tnctl ansible*`, with the creator's rights and the risky ones waiting for the person's OK. The
+  `credentials` routes stay `never` for every bot: a device's login is still not something a bot
+  reads.
 
 ## The bot's own teamspace
 

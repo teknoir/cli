@@ -5,7 +5,6 @@ package agentkit
 // heading outside a fenced code block.
 
 import (
-	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -591,9 +590,8 @@ func relTo(base, target string) (string, error) {
 	return strings.TrimPrefix(target, base+"/"), nil
 }
 
-// kitAudienceViews are the readers every kit markdown file must render as itself for: a person's
-// agent and a TeknoirBot at each access level. Today's kit carries no tags, so each view renders the
-// file byte for byte; a later task that tags passages replaces this list with per-file expectations.
+// kitAudienceViews are the readers every kit markdown file is written for: a person's agent and a
+// TeknoirBot at each access level, device access on and off, and with root on its own computer.
 var kitAudienceViews = []struct {
 	name string
 	view render.View
@@ -649,9 +647,9 @@ func TestKitTagsLint(t *testing.T) {
 	}
 }
 
-// TestKitRendersAsItself: the kit as embedded carries no tags, so it renders byte for byte as it is
-// for every reader: a person's agent, and a TeknoirBot at every level.
-func TestKitRendersAsItself(t *testing.T) {
+// TestKitRendersPerAudience: every kit markdown file renders for every reader the kit is written for
+// - a person's agent, and a TeknoirBot at each access level - and no tag line survives the render.
+func TestKitRendersPerAudience(t *testing.T) {
 	for _, name := range kitMarkdown(t) {
 		data, err := fs.ReadFile(FS, name)
 		if err != nil {
@@ -663,9 +661,155 @@ func TestKitRendersAsItself(t *testing.T) {
 				t.Errorf("%s for the %s view: %v", name, tc.name, err)
 				continue
 			}
-			if !bytes.Equal(got, data) {
-				t.Errorf("%s for the %s view: the rendering differs from the source", name, tc.name)
+			if line := tagLine(got); line != "" {
+				t.Errorf("%s for the %s view: an unrendered tag line: %q", name, tc.name, line)
 			}
 		}
 	}
+}
+
+// tagLine returns the first line of text that is or looks like an audience tag outside a fenced code
+// block, or "" when there is none.
+func tagLine(text []byte) string {
+	inFence := false
+	for _, line := range strings.Split(string(text), "\n") {
+		s := strings.TrimSpace(line)
+		if _, ok := fenceStart(s); ok {
+			// Markdown allows mixed fence styles, but every block in the kit uses one character, so a
+			// plain toggle tracks the fences here.
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if strings.HasPrefix(s, "<!--") && strings.Contains(s, "for") {
+			return line
+		}
+	}
+	return ""
+}
+
+// fenceStart reports whether line opens or closes a fenced code block: three or more backticks or
+// tildes after optional spaces.
+func fenceStart(s string) (byte, bool) {
+	if len(s) < 3 || (s[0] != '`' && s[0] != '~') {
+		return 0, false
+	}
+	ch := s[0]
+	n := 0
+	for n < len(s) && s[n] == ch {
+		n++
+	}
+	return ch, n >= 3
+}
+
+// rendered reads the embedded kit file name and renders it for the view, failing the test on error.
+func rendered(t *testing.T, name string, view render.View) string {
+	t.Helper()
+	data, err := fs.ReadFile(FS, name)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	got, err := render.Render(data, view)
+	if err != nil {
+		t.Fatalf("%s for the %s view: %v", name, viewLabel(view), err)
+	}
+	return string(got)
+}
+
+// viewLabel names a view for a message.
+func viewLabel(view render.View) string {
+	switch {
+	case view.Person:
+		return "person"
+	case view.Device:
+		return "bot creator with device access"
+	case view.Level == "creator":
+		return "bot creator without device access"
+	default:
+		return "bot " + view.Level
+	}
+}
+
+// TestKitAudienceText checks that the passages tagged for one audience say what is true for it.
+func TestKitAudienceText(t *testing.T) {
+	person := render.View{Person: true}
+	none := render.View{Level: "none"}
+	read := render.View{Level: "read"}
+	nodevice := render.View{Level: "creator"}
+	device := render.View{Level: "creator", Device: true}
+
+	const kitSkills = "skills/"
+	platformSkill := kitSkills + "teknoir-platform/SKILL.md"
+	configSkill := kitSkills + "teknoir-config/SKILL.md"
+
+	t.Run("platform: device commands at Act as me with device access", func(t *testing.T) {
+		got := rendered(t, platformSkill, device)
+		for _, want := range []string{"## Device commands (Act as me)", "tnctl exec", "tnctl port-forward", "tnctl wg status"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the device view of %s does not contain %q", platformSkill, want)
+			}
+		}
+		for _, banned := range []string{"Device shells are not available to a bot", "which an agent never runs"} {
+			if strings.Contains(got, banned) {
+				t.Errorf("the device view of %s still says %q", platformSkill, banned)
+			}
+		}
+	})
+
+	t.Run("platform: the person still runs the device commands", func(t *testing.T) {
+		got := rendered(t, platformSkill, person)
+		for _, want := range []string{"tnctl ssh", "tnctl exec"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the person view of %s does not contain %q", platformSkill, want)
+			}
+		}
+		if strings.Contains(got, "## Device commands (Act as me)") {
+			t.Errorf("the person view of %s carries the bot's device-command section", platformSkill)
+		}
+	})
+
+	t.Run("platform: read points at Act as me", func(t *testing.T) {
+		got := rendered(t, platformSkill, read)
+		for _, want := range []string{"Act as me", "tnctl exec"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the read view of %s does not contain %q", platformSkill, want)
+			}
+		}
+		if strings.Contains(got, "## Device commands (Act as me)") {
+			t.Errorf("the read view of %s carries the bot's device-command section", platformSkill)
+		}
+	})
+
+	t.Run("platform: nodevice says device access is not enabled", func(t *testing.T) {
+		got := rendered(t, platformSkill, nodevice)
+		if !strings.Contains(got, "Device access is not enabled") {
+			t.Errorf("the creator-without-device view of %s does not say device access is not enabled", platformSkill)
+		}
+	})
+
+	t.Run("platform: off gives the command", func(t *testing.T) {
+		got := rendered(t, platformSkill, none)
+		if !strings.Contains(got, "give the person the exact command") {
+			t.Errorf("the off view of %s does not point at the person's command", platformSkill)
+		}
+	})
+
+	t.Run("config: applied and ready at Act as me with device access", func(t *testing.T) {
+		got := rendered(t, configSkill, device)
+		if strings.Contains(got, "**refused**") {
+			t.Errorf("the device view of %s still refuses a wait level", configSkill)
+		}
+		if !strings.Contains(got, "--wait=applied") {
+			t.Errorf("the device view of %s does not name --wait=applied", configSkill)
+		}
+	})
+
+	t.Run("config: applied and ready refused at Read only", func(t *testing.T) {
+		got := rendered(t, configSkill, read)
+		if !strings.Contains(got, "**refused**") {
+			t.Errorf("the read view of %s does not call a wait level refused", configSkill)
+		}
+	})
 }

@@ -93,14 +93,18 @@ func actionsOf(res *Result) []string {
 
 const skillRel = "teknoir-platform/SKILL.md"
 
-// kitSkill is the embedded SKILL.md.
+// kitSkill is the embedded SKILL.md as an install at the default audience (person) writes it.
 func kitSkill(t *testing.T) []byte {
 	t.Helper()
 	b, err := fs.ReadFile(kit.FS, "skills/"+skillRel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return b
+	out, err := Render(b, View{Person: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func TestInstallAgentsAndScopes(t *testing.T) {

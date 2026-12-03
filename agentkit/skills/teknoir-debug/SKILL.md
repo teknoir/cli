@@ -3,7 +3,7 @@ name: teknoir-debug
 description: Find out why a Teknoir robot, device or app is unhealthy - offline, Degraded, waiting for its device, an app that crash-loops, restarts, cannot pull its image or fails its readiness check, or a robot whose Shell or Tunneling is off. Use it when a task says a robot is broken, down, offline, degraded, erroring, OOM-killed or not running, or asks for its logs, pods, events, metrics or a root cause. Triage in order with tnctl whoami, the fleet API overview and problems, robot access, config state, tnctl inspect and Prometheus. Not for changing what a robot runs (teknoir-config) and not for creating robots or onboarding a computer (teknoir-robots).
 license: Apache-2.0
 metadata:
-  teknoir-kit-version: "0.4.0"
+  teknoir-kit-version: "0.5.0"
 ---
 
 # Why a robot is unhealthy
@@ -284,13 +284,19 @@ admin right, or a physical check.
 | the robot is `Offline` for more than 5 minutes | power or network on site | the last-seen age and the tunnel state |
 | the robot is `Registered` | it was never bootstrapped | `tnctl bootstrap <device> ...` (teknoir-robots); it needs the device login |
 | `WaitingForDevice` for more than a minute | no device, no keys, or a conflict with another robot or a TeknoirBot | the `phaseMessage`; a teamspace admin |
+<!-- for: person, none, read, nodevice -->
 | `disk`, `node-pressure`, or anything needing `df`, `journalctl` or `kube-system` | needs a shell on the device | `tnctl exec <robot> -- df -h /`, `tnctl logs <robot> <resource>` |
+<!-- /for -->
+<!-- for: device -->
+| `disk`, `node-pressure`, or anything needing `df`, `journalctl` or `kube-system` | needs a shell on the device | run it yourself: `tnctl exec --root <device> -- df -h /`, `tnctl logs <device> <resource>` |
+<!-- /for -->
 | exit 6 and the message names the developer role or pods/exec, or a bot at Read only | rights, not a fault | ask a teamspace admin, or switch the bot to Act as me |
 | the fix is a configuration change and the bot is at `read` | writes need `creator` | the exact `tnctl config` command, from teknoir-config |
 | a virtual device's `NotAdmitted` or `Failed` | the fleet API does not return it | the device or bot page in the portal; an admin changes the allowance |
 
-Person-only tools, with the exact command. They all run over WireGuard and are refused for a bot
-(exit 6):
+<!-- for: person, none, read, nodevice -->
+Person-only tools, with the exact command. They run over WireGuard, and a bot at Off, Read only or
+without device access is refused them (exit 6):
 
 ```bash
 tnctl ssh <device>                                   # a shell on the robot
@@ -298,8 +304,33 @@ tnctl exec --root <robot> -- k3s kubectl get pods -A  # one command, as root (tn
 tnctl logs <robot> <resource|pod> --tail 100         # live logs over the tunnel
 tnctl wg status <device>                             # is the tunnel up, and where it goes
 ```
+<!-- /for -->
+<!-- for: device -->
+These tools, with the exact command. They all run over WireGuard, and you run them yourself:
 
+```bash
+tnctl ssh <device>                                   # a shell on the robot (a person only: you have no terminal)
+tnctl exec --root <robot> -- k3s kubectl get pods -A  # one command, as root (tnctl answers sudo's password prompt)
+tnctl logs <robot> <resource|pod> --tail 100         # live logs over the tunnel
+tnctl wg status <device>                             # is the tunnel up, and where it goes
+```
+
+Root reads run at once; root changes wait for the person's OK (exit 10: run the same command again to
+keep waiting).
+<!-- /for -->
+
+<!-- for: none, read, nodevice -->
 A bot has `tnctl inspect logs` instead of `tnctl logs`, and nothing instead of `ssh` and `exec`.
+<!-- /for -->
+<!-- for: person -->
+A bot at Off, Read only or without device access has `tnctl inspect logs` instead of `tnctl logs`, and
+nothing instead of `ssh` and `exec`; at Act as me with device access it runs `exec`, `logs` and
+`wg status` itself.
+<!-- /for -->
+<!-- for: device -->
+You have `tnctl exec`, `tnctl logs` and `tnctl wg status`; `tnctl inspect logs` still works. Use
+`tnctl exec` rather than an interactive `tnctl ssh`.
+<!-- /for -->
 
 When `exec --root`, `logs` or `--wait=applied|ready` says that sudo refused the device login or its
 password, do not run it again, and never start several of them at once on one robot: on a robot that
@@ -338,7 +369,16 @@ own bash is fine) and needs jq 1.6 or newer.
 | `tnctl config get` and `config wait --for published` | no | yes | yes |
 | `tnctl inspect pod`, `logs`, `release` | no | **no**: exit 6 | yes |
 | `tnctl mqtt stream .../state/events` | no | yes | yes |
+<!-- for: none, read, nodevice -->
 | `tnctl ssh`, `exec`, `logs`, `wg`, `port-forward` | refused, whatever the access | refused | refused |
+<!-- /for -->
+<!-- for: person -->
+| `tnctl ssh` | refused, whatever the access | refused | refused |
+| `tnctl exec`, `logs`, `wg status` | refused, whatever the access | refused | yes at Act as me with device access |
+<!-- /for -->
+<!-- for: device -->
+| `tnctl exec`, `logs`, `wg status` | refused, whatever the access | refused | yes: with the creator's rights |
+<!-- /for -->
 
 - Branch on `.bot.access`, never on the text of an error message (the one exception: the inspect
   table above, where the message tells apart codes that share an exit code).
@@ -348,16 +388,35 @@ own bash is fine) and needs jq 1.6 or newer.
 - At `read`, `inspect` is refused because it needs `creator` ("Act as me"). Use the fleet API's
   problems, Prometheus and the MQTT event stream instead, and tell the person what to check in the
   portal.
-- A bot has no device shell and no WireGuard: it never turns a Shell on, never runs `exec`, and never
-  reads the robot's files. When a fix needs one, hand it over.
+<!-- for: none, read, nodevice -->
+- A bot without device access has no device shell and no WireGuard: it never turns a Shell on, never
+  runs `exec`, and never reads the robot's files. When a fix needs one, hand it over.
+<!-- /for -->
+<!-- for: person -->
+- A bot without device access has no device shell and no WireGuard: it never turns a Shell on, never
+  runs `exec`, and never reads the robot's files. At Act as me with device access it runs `exec`,
+  `logs` and `wg status` itself.
+<!-- /for -->
+<!-- for: device -->
+- You have a device shell at Act as me with device access, so you run `tnctl exec`, `tnctl logs` and
+  `tnctl wg status` yourself: root reads at once, root changes after the person's OK (exit 10). You
+  still never turn a Shell on, and never run an interactive `tnctl ssh`.
+<!-- /for -->
 - An exit 6 in bot mode is a permission: do not retry it and do not look for a workaround.
 - The bot's own computer, its cluster and its limits are in
   [../teknoir-platform/references/bot-vm.md](../teknoir-platform/references/bot-vm.md).
 
 ## Safety
 
+<!-- for: person, none, read, nodevice -->
 - Everything here is a read. Never run `tnctl exec`, `tnctl logs`, `tnctl ssh` or turn a Shell on; give
   the person the command.
+<!-- /for -->
+<!-- for: device -->
+- Everything here is a read. `tnctl exec` with a read command, `tnctl logs` and `tnctl wg status` you
+  may run yourself; a root change waits for the person's OK. Never turn a Shell on, and never run an
+  interactive `tnctl ssh`.
+<!-- /for -->
 - Never print a device login, a bot key, a token or a password. Logs and events are redacted by the
   platform, but the redaction is not a guarantee: quote only the lines you need, never a whole log.
 - Never call a device's `credentials` route, and never publish to `/devices/<device>/config`,

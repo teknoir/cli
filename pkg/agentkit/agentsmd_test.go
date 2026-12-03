@@ -79,7 +79,13 @@ func TestAgentsMDCreateAndReplace(t *testing.T) {
 	if !strings.HasPrefix(got, agentsMDBegin+"\n") || !strings.HasSuffix(got, agentsMDEnd+"\n") {
 		t.Errorf("AGENTS.md:\n%s", got)
 	}
-	snippet := strings.TrimRight(string(kitFile(t, "AGENTS.snippet.md")), "\n")
+	// The block is the snippet rendered for the default (person) audience.
+	raw := kitFile(t, "AGENTS.snippet.md")
+	rendered, err := Render(raw, View{Person: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snippet := strings.TrimRight(string(rendered), "\n")
 	if !strings.Contains(got, snippet) {
 		t.Errorf("the snippet is not in AGENTS.md:\n%s", got)
 	}

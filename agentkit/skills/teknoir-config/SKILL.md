@@ -3,7 +3,7 @@ name: teknoir-config
 description: Read and change what a Teknoir robot or device runs - chart values, chart version, container images, local Kubernetes items, which apps are off on one robot, and the git revision an app runs. Use it for tnctl config (get, diff, links, kinds, set, unset, delete, on, off, add, remove, reset, promote, try, wait), for an effective configuration, an override, a local item, or a robot that runs the wrong version or misses an app. Not for a broken or unhealthy robot, for its logs or for missing metrics (teknoir-debug), and not for robots, robot types and fleets themselves (teknoir-robots).
 license: Apache-2.0
 metadata:
-  teknoir-kit-version: "0.4.0"
+  teknoir-kit-version: "0.5.0"
 ---
 
 # The configuration of a robot
@@ -107,7 +107,17 @@ Always in this order:
 2. **Write.** On `set`, `delete`, `off`, `on` and `try`, add `--note "why"`: everyone who looks at
    the robot sees it. `unset`, `reset`, `untry`, `add` and `remove` have no `--note`.
 3. **Wait.** `--wait=published` (works in bot mode), `--wait=applied` or `--wait=ready` (a person
-   only; `off` takes `published` or `applied` only). Or, after `set`, `unset`, `delete`, `on`, `off`,
+<!-- for: device -->
+   or you at Act as me with device access, where they read the robot over a device shell;
+<!-- /for -->
+<!-- for: person, none, read, nodevice -->
+   only;
+<!-- /for -->
+   `off` takes `published` or `applied` only).
+<!-- for: none, read, nodevice -->
+   `applied` and `ready` need a device shell and are refused for you: use `--wait=published`.
+<!-- /for -->
+   Or, after `set`, `unset`, `delete`, `on`, `off`,
    `try`, `untry` or `reset`: `tnctl config wait <robot> [<resource>] --for published`. `config wait`
    follows overrides only: after `add` or `remove`, read `tnctl config get <robot>` again (its
    `Published:` hash has changed and the item's row is in, or gone from, the `local` layer).
@@ -245,8 +255,18 @@ has no dry run, so read `config diff` first.
 | Level | Means | Bot |
 |---|---|---|
 | `published` | device-controller evaluated the write and published the configuration; the override is `active` or `redundant` | yes |
+<!-- for: device -->
+| `applied` | the robot has it: a HelmChart with the published values and version and its helm Job succeeded, a workload with the published image | needs a device shell: **yes** |
+| `ready` | applied, and the rollout is complete: pods Ready, no restart for 20 s | needs a device shell: **yes** |
+<!-- /for -->
+<!-- for: person -->
+| `applied` | the robot has it: a HelmChart with the published values and version and its helm Job succeeded, a workload with the published image | needs a device shell: yes for a person, and for a bot at Act as me with device access |
+| `ready` | applied, and the rollout is complete: pods Ready, no restart for 20 s | needs a device shell: yes for a person, and for a bot at Act as me with device access |
+<!-- /for -->
+<!-- for: none, read, nodevice -->
 | `applied` | the robot has it: a HelmChart with the published values and version and its helm Job succeeded, a workload with the published image | needs a device shell: **refused** |
 | `ready` | applied, and the rollout is complete: pods Ready, no restart for 20 s | needs a device shell: **refused** |
+<!-- /for -->
 
 - Write `--wait=applied`, with an equals sign. `--wait applied` makes `applied` an argument and is
   refused with a hint.
@@ -311,14 +331,27 @@ In bot mode everything here works the same, with these differences. Read `.bot.a
 | `set`, `unset`, `delete`, `on`, `off`, `reset <resource>`, `add`, `edit`, `remove`, `try`, `untry` | no: exit 6 | yes |
 | `reset --all` | never | never: `A TeknoirBot may not use this endpoint.` Reset one resource at a time |
 | `promote` | no | yes, and it returns secrets: ask the person first |
+<!-- for: device -->
+| `--wait=applied`, `--wait=ready`, a bare `--wait` | refused | yes: they read the robot over a device shell |
+<!-- /for -->
+<!-- for: none, read, nodevice -->
 | `--wait=applied`, `--wait=ready`, a bare `--wait` | refused | refused |
+<!-- /for -->
 
 - At access `none` every call is refused (exit 6): the bot's creator has turned its access Off.
+<!-- for: device -->
+- `--wait=published` always works; at Act as me with device access `applied` and `ready` work too, and
+  so does `tnctl config wait ... --for applied|ready`: they read the robot over a device shell. A bare
+  `--wait` means `ready` (`applied` for `off`), and is fine. At Read only none of them works: use
+  `--wait=published`.
+<!-- /for -->
+<!-- for: none, read, nodevice -->
 - Only `--wait=published` works: `applied` and `ready` read the robot over a device shell, which a bot
-  never has. A bare `--wait` means `ready` (`applied` for `off`), so it is refused too, with exit 6
-  **before anything is written** (`a TeknoirBot cannot run commands on devices: --wait=<level> needs a
-  device shell; use --wait=published`). `config wait` defaults to `--for ready`: always pass `--for
-  published`.
+  without device access does not have. A bare `--wait` means `ready` (`applied` for `off`), so it is refused
+  too, with exit 6 **before anything is written** (`a TeknoirBot cannot run commands on devices:
+  --wait=<level> needs a device shell; use --wait=published`). `config wait` defaults to `--for ready`:
+  always pass `--for published`.
+<!-- /for -->
 - A 401 means the bot's key was not accepted: a person must re-create the bot. Never run `tnctl login`
   from a bot and never type a Teknoir password into its computer.
 - After a write, check it with `tnctl config get`, `tnctl inspect pod`, `tnctl inspect logs` and

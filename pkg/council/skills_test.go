@@ -99,11 +99,17 @@ func TestSkillBookMatchesTheEmbeddedKit(t *testing.T) {
 	}
 	lines := make([]string, 0, len(skillNames))
 	for _, name := range skillNames {
-		description, body := splitSkill(embeddedGuide(t, name))
+		description, raw := splitSkill(embeddedGuide(t, name))
 		if description == "" {
 			t.Fatalf("%s has no description", name)
 		}
 		lines = append(lines, name+": "+description)
+		// The body is what testReadView's reader sees: the tags of other audiences removed.
+		rendered, err := agentkit.RenderBody([]byte(raw), testReadView())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		body := string(rendered)
 
 		text, digest, err := book.read(name, 0, testReadView())
 		if err != nil {

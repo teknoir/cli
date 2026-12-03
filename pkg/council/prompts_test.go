@@ -279,7 +279,14 @@ func TestReadSkill(t *testing.T) {
 		t.Errorf("offset -1: %v", err)
 	}
 	book := testBook()
-	body := book.skills["teknoir-platform"].text
+	// The rendered body is what a reader sees; the empty-guide case below reuses book, so the body
+	// is rendered from a book of its own and book's cache stays empty.
+	fresh := testBook()
+	bodyBytes, err := fresh.body("teknoir-platform", fresh.skills["teknoir-platform"].text, testReadView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(bodyBytes)
 	_, _, err = testBook().read("teknoir-platform", 1<<20, testReadView())
 	if err == nil || !strings.Contains(err.Error(), "offset must be below") || !strings.Contains(err.Error(), strconv.Itoa(len(body))) {
 		t.Errorf("a far offset: %v", err)
@@ -340,7 +347,11 @@ func nextPageLine(offset int) string {
 // A guide longer than a page is read in pages that join back into the body.
 func TestReadSkillPages(t *testing.T) {
 	book := testBook()
-	body := book.skills["teknoir-platform"].text
+	bodyBytes, err := book.body("teknoir-platform", book.skills["teknoir-platform"].text, testReadView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(bodyBytes)
 	if len(body) <= maxSkillText {
 		t.Fatalf("the fixture guide is %d bytes; a paging test needs one over %d", len(body), maxSkillText)
 	}
@@ -354,7 +365,7 @@ func TestReadSkillPages(t *testing.T) {
 		if err != nil {
 			t.Fatalf("offset %d: %v", offset, err)
 		}
-		if digest != cutUTF8(testBook().skills["teknoir-platform"].text, maxSkillDigest, "…") {
+		if digest != cutUTF8(body, maxSkillDigest, "…") {
 			t.Error("a later page carries another digest")
 		}
 		if len(page) > maxSkillText+maxNextPageLine {

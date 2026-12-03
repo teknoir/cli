@@ -1,6 +1,6 @@
 {
   "name": "teknoir",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Operate Teknoir devices, robots and fleets: skills plus the read-only tnctl MCP server.",
   "author": {
     "name": "Teknoir"
