@@ -660,7 +660,19 @@ func (w *wgExec) asRoot(attempt func(mode, first string, onRun func()) (rootAtte
 // in the words ssh or its proxy said. The device was not reached, so this is not sudo's answer
 // (rootVerdict) and not final: nothing is kept for the session, and the next call may connect.
 func (w *wgExec) unreached(said string) error {
+	// A bot's ssh fails through its wg-proxy and agent, which write what the platform or the hub
+	// said to the side channel (contract 5.4): that answer is the real one, not ssh's 255.
+	if berr := sshFailedBot(w); berr != nil {
+		return berr
+	}
 	return fmt.Errorf("cannot reach %s over WireGuard: %s", w.sess.device, firstNonEmptyLine(said))
+}
+
+// deadlineExceeded reports whether ctx, the context a run was started with, hit its deadline while
+// parent (the command's own context) did not: the run was ended by --timeout or --for, not by the
+// person stopping tnctl.
+func deadlineExceeded(ctx, parent context.Context) bool {
+	return ctx.Err() == context.DeadlineExceeded && parent.Err() != context.DeadlineExceeded
 }
 
 // RunRoot runs a sh script as root and captures its output.

@@ -36,6 +36,13 @@ Services       ssh (external, tcp)
 
 The exit status is 0 when a session was made and the ssh service answered, 1 otherwise.
 
+In a **TeknoirBot** at Act as me, `tnctl wg status` is the one `wg` command a bot may run. It works inside a
+council turn only (exit **2** outside one), asks the platform for a device grant first, and the hub ticket for
+the tunnel comes from the platform for that grant; the hub listener is `wg-device.<domain>:8084` and there is
+no direct path. Exit **6** is a refusal (device access off, not at Act as me, or bot tunnels off), **9** too
+many tunnels. The other `wg` subcommands and `wg-proxy` run by hand are refused. See
+[bot mode](../bot-mode.md#device-commands).
+
 | Flag | Description |
 | --- | --- |
 | `--no-p2p` | Skip the direct-path attempt (reports `via hub`). |

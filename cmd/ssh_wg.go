@@ -30,6 +30,9 @@ type proxyArgs struct {
 	TURNServer     string // optional
 	P2P            bool
 	HubURL         string
+	// StatusFile is the bot mode side channel: wg-proxy writes its refusal there before it exits
+	// non-zero (contract 5.4). Empty for a person.
+	StatusFile string
 }
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_@+=:,./-]+$`)
@@ -50,11 +53,15 @@ func quoteArg(s, goos string) string {
 // expands %-tokens (%h, %p, ...) in it, so every literal '%' is doubled.
 func buildProxyCommand(a proxyArgs, goos string) string {
 	words := []string{a.Exe, "wg-proxy"}
+	// A bot takes its domain from $TEKNOIR_DOMAIN, and bot mode refuses --domain and --config:
+	// neither is passed when it is empty.
 	if a.ConfigFile != "" {
 		words = append(words, "--config", a.ConfigFile)
 	}
+	if a.Domain != "" {
+		words = append(words, "--domain", a.Domain)
+	}
 	words = append(words,
-		"--domain", a.Domain,
 		"--namespace", a.Namespace,
 		"--device", a.Device,
 		"--port", strconv.Itoa(a.Port),
@@ -64,6 +71,9 @@ func buildProxyCommand(a proxyArgs, goos string) string {
 		words = append(words, "--turn-server", a.TURNServer)
 	}
 	words = append(words, "--hub-url", a.HubURL)
+	if a.StatusFile != "" {
+		words = append(words, "--status-file", a.StatusFile)
+	}
 	if a.P2P {
 		words = append(words, "--p2p")
 	}
@@ -103,10 +113,11 @@ func validLoginName(u string) error {
 // list (ending in user@device) and a 0700 directory with the private key (0600) and the
 // known_hosts file that wg-proxy fills in. Close removes the directory.
 type wgSSHSession struct {
-	baseArgs []string
-	password string
-	tmpDir   string
-	device   string
+	baseArgs  []string
+	password  string
+	tmpDir    string
+	device    string
+	namespace string
 }
 
 // openWGSSH prepares an ssh to the device over WireGuard (the same device login as the
@@ -160,10 +171,11 @@ func openWGSSH(domain, ns, deviceName string, login *api.FleetDeviceCredentials)
 	}, runtime.GOOS)
 
 	return &wgSSHSession{
-		baseArgs: buildSSHArgs(proxy, knownHosts, wgapi.KnownHostsAlias(ns, deviceName), keyFile, username, deviceName),
-		password: password,
-		tmpDir:   tmpDir,
-		device:   deviceName,
+		baseArgs:  buildSSHArgs(proxy, knownHosts, wgapi.KnownHostsAlias(ns, deviceName), keyFile, username, deviceName),
+		password:  password,
+		tmpDir:    tmpDir,
+		device:    deviceName,
+		namespace: ns,
 	}, nil
 }
 

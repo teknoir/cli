@@ -60,18 +60,22 @@ A bot's `mcp` runs without the council tools: `--council` is for a person's own 
 ### Device commands
 
 At **Act as me** with device access on, a bot runs device commands the way its creator does, with the
-creator's live rights: `exec`, `logs`, `port-forward`, `wg status`, `ansible` and `ansible-playbook`, and
-`config … --wait=applied|ready` / `config wait … --for applied|ready`. Reads run at once, and a risky command
-waits for the person's OK: `tnctl` exits **10**, an approval card appears in the bot's chat, and running the
-same command again keeps waiting. Exit **11** means the person said no or it expired; exit **6** is a refusal.
+creator's live rights: `exec`, `logs`, `wg status` and `config … --wait=applied|ready` /
+`config wait … --for applied|ready`. Reads run at once, and a risky command waits for the person's OK:
+`tnctl` exits **10**, an approval card appears in the bot's chat, and running the same command again keeps
+waiting. Exit **11** means the person said no, or the approval already ran; exit **8** means it is already
+running; exit **6** is a refusal (the platform's own sentence is printed). Exit **2** means the command was
+run outside a council turn: device commands run only inside one.
 
-- `tnctl exec <device|robot> [--root] -- <command>` is non-interactive (`--timeout` 2m by default, at most 10m).
-- `tnctl logs <target> <resource|pod> --tail N`; following needs `-f --for <dur>` of at most 2m.
-- `tnctl port-forward <device> <service-id> -- <command>` runs the command with the tunnel open on `127.0.0.1`
-  (`TNCTL_FORWARD_PORT`, `TNCTL_FORWARD_URL`), or `--for <dur>` of at most 10m. A forward to ssh/22 is refused.
-- `tnctl ansible …` / `tnctl ansible-playbook …` run with `--check` (and `--diff`) first; the real run waits
-  for one OK that names the playbook and hosts. `--check`, `--syntax-check`, `--list-hosts`, `--list-tasks` and
-  the modules `ping`/`setup` run without an OK.
+- `tnctl exec <device|robot> [--root] -- <command>` is non-interactive: `--timeout` defaults to 2m and is 1s to 10m,
+  and it bounds the command only, never the wait for a person's OK.
+- `tnctl logs <target> <resource|pod> [--tail N]`; following needs `-f` with `--for <dur>` of at most 2m:
+  `-f` without `--for` is refused (`follow with --for 1m, or read --tail N`).
+- `tnctl config <target> … --wait=applied|ready` and `tnctl config wait <target> --for applied|ready`
+  ask for one grant for the whole wait.
+
+The exit codes 2, 6, 8, 9, 10 and 11 are always `tnctl`'s answers, never a command's: a command on the
+device that exits with one of them is exit **1** with "the command itself exited N".
 
 Risky device commands wait for the person's OK: `kubectl` and `helm` writes, container writes,
 `systemctl start|stop|restart|enable|disable`, reboot/shutdown, a recursive or forced `rm` outside `/tmp`,
@@ -79,6 +83,10 @@ writes to system files, package installs/removals, network changes, `mount`/`mkf
 into a shell, and sending data off the device. Device secrets (keys, k3s tokens, `/etc/shadow`, sudoers, the
 WireGuard config, `kubectl get secret`) are refused. Never run an interactive `tnctl ssh`, `socks-proxy`, or
 background a device command with `&`.
+
+The device's private key never reaches the bot's computer: `tnctl` lists only the device's public key and asks
+the platform to sign each SSH login (`tnctl wg status` shows whether the tunnel comes up). `port-forward`,
+`ansible` and `ansible-playbook` are not open to a bot yet.
 
 At Read only, Off, or Act as me with device access off, device commands are refused (exit 6): give the person
 the exact command.
@@ -91,7 +99,9 @@ They are refused before anything runs, with exit code 6 and a message on stderr.
 | Refused | Why |
 | --- | --- |
 | `login` | A bot has no user login to make. |
-| `ssh` (interactive), `socks-proxy`, `wg-proxy` | They need an interactive terminal or a whole-network proxy a bot does not have. `exec`, `logs`, `port-forward` and `wg status` work at Act as me with device access. |
+| `ssh` (interactive), `socks-proxy` | They need an interactive terminal or a whole-network proxy a bot does not have: `"tnctl ssh" is not available to a TeknoirBot: a bot has no terminal: use tnctl exec <device> -- <command>.` `exec`, `logs` and `wg status` work at Act as me with device access. |
+| `wg-proxy` run by hand | It is a bot's own child: `tnctl` starts it from a device command with a device grant. |
+| `port-forward`, `ansible`, `ansible-playbook`, `ansible-inventory`, the other `wg` subcommands | Not open to a bot yet. |
 | `bootstrap` (and its subcommands) | It generates the scripts that install a device. |
 | `add` (and its subcommands), `domain` | They change where `tnctl` points, and a bot's platform is `$TEKNOIRBOT_API`. |
 | `ns` **with** a teamspace | A bot has exactly one teamspace. `tnctl ns` without one (or with `--list`) lists them. |

@@ -217,7 +217,7 @@ func (e *cliEnv) runOffOn(cmd *cobra.Command, args []string, f *offFlags, off bo
 	}
 
 	w := s.waiter()
-	defer w.close()
+	defer w.close(nil)
 
 	var res *api.OverrideWriteResult
 	var appRes *api.ApplicationOffResult
@@ -368,10 +368,10 @@ func (s *session) finishOff(res *api.OverrideWriteResult, raw json.RawMessage, w
 	start := s.e.clock()
 	switch {
 	case waiting:
-		defer w.close()
+		defer w.close(nil)
 		werr = w.wait(s.cmd.Context(), info)
 	case w != nil:
-		w.close()
+		w.close(nil)
 	}
 	if s.format != "table" {
 		raw = addWarnings(raw, warnings)

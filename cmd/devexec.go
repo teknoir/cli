@@ -89,6 +89,9 @@ func buildSSHExecArgs(base []string, controlPath, remote string) []string {
 type wgExec struct {
 	sess        *wgSSHSession
 	controlPath string
+	// bot, when set, is the bot's remote-signing agent and side channels. A bot has no ControlMaster
+	// (a --wait poll reconnects), and its grant travels only in ssh's environment.
+	bot *botSSH
 
 	// rootErr is the first failure to become root. It stays: see rootError. rootAsks: sudo on
 	// this device asked for a password, so root commands carry it from then on (asRoot).
@@ -135,7 +138,27 @@ func newWGExecWith(ctx context.Context, fl *api.Fleet, domain, ns, deviceName st
 	return &wgExec{sess: sess, controlPath: filepath.Join(sess.tmpDir, "cm")}, nil
 }
 
+// newBotWGExec opens the bot's device shell: the login comes from the platform for a device grant,
+// and the session signs through it. No tunnel is opened here; wg-proxy does that as ssh's
+// ProxyCommand, with the grant from ssh's environment.
+func newBotWGExec(ctx context.Context, fl *api.Fleet, grant, domain, ns, deviceName string) (deviceExec, error) {
+	login, err := botLoginFor(ctx, fl, grant, deviceName)
+	if err != nil {
+		// The login route's own answer: a 400 is tnctl's mistake, a 403 its code's text.
+		return nil, deviceGrantError(err, ns, deviceName)
+	}
+	sess, bot, err := openBotWGSSH(domain, ns, deviceName, login, fl, grant)
+	if err != nil {
+		return nil, classify(err)
+	}
+	return &wgExec{sess: sess, bot: bot}, nil
+}
+
 func (w *wgExec) command(ctx context.Context, cmdline string, multiplex bool) *exec.Cmd {
+	if w.bot != nil {
+		// What an earlier run's wg-proxy or agent left must not answer for this one (contract 5.4).
+		w.bot.forgetSideChannels()
+	}
 	cp := ""
 	if multiplex {
 		cp = w.controlPath
@@ -143,6 +166,9 @@ func (w *wgExec) command(ctx context.Context, cmdline string, multiplex bool) *e
 	args := buildSSHExecArgs(w.sess.baseArgs, cp, cmdline)
 	if config.Debug {
 		fmt.Fprintf(os.Stderr, "DEBUG: Executing command: ssh %v\n", args)
+	}
+	if w.bot != nil {
+		return botSSHCommand(ctx, args, w.bot.grant)
 	}
 	return exec.CommandContext(ctx, "ssh", args...)
 }
@@ -166,6 +192,10 @@ func (w *wgExec) capture(ctx context.Context, cmd *exec.Cmd) (execResult, error)
 	case errors.As(err, &ee):
 		res.Code = ee.ExitCode()
 		if res.Code == sshConnectFailed {
+			// A bot's wg-proxy or agent says why in the side channel; otherwise ssh's own words.
+			if berr := sshFailedBot(w); berr != nil {
+				return res, berr
+			}
 			return res, fmt.Errorf("cannot reach %s over WireGuard: %s", w.sess.device, firstNonEmptyLine(res.Stderr))
 		}
 		return res, nil
@@ -187,13 +217,19 @@ func (w *wgExec) Stream(ctx context.Context, cmdline string, stdin io.Reader, st
 	return 0, err
 }
 
-// Close stops the multiplexed ssh master (so it does not outlive tnctl) and removes the key.
+// Close stops the multiplexed ssh master (so it does not outlive tnctl) and removes the key. A bot
+// has no master: it stops its agent and removes the public key and known_hosts.
 func (w *wgExec) Close() {
-	if _, err := os.Stat(w.controlPath); err == nil {
-		dest := w.sess.baseArgs[len(w.sess.baseArgs)-1]
-		args := append([]string{}, w.sess.baseArgs[:len(w.sess.baseArgs)-1]...)
-		args = append(args, "-o", "ControlPath="+w.controlPath, "-O", "exit", dest)
-		_ = exec.Command("ssh", args...).Run()
+	if w.controlPath != "" {
+		if _, err := os.Stat(w.controlPath); err == nil {
+			dest := w.sess.baseArgs[len(w.sess.baseArgs)-1]
+			args := append([]string{}, w.sess.baseArgs[:len(w.sess.baseArgs)-1]...)
+			args = append(args, "-o", "ControlPath="+w.controlPath, "-O", "exit", dest)
+			_ = exec.Command("ssh", args...).Run()
+		}
+	}
+	if w.bot != nil {
+		w.bot.Close()
 	}
 	w.sess.Close()
 }

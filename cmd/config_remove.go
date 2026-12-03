@@ -90,13 +90,13 @@ Exit 8 also means the item is not local, so it cannot be removed here; the messa
 			gone := &goneItem{id: id, kind: kind, ns: ns, name: name}
 			if !f.dryRun && s.level != waitNone {
 				if err := w.prepareRemove(ctx, target, id, gone); err != nil {
-					w.close()
+					w.close(err)
 					return err
 				}
 			}
 			res, raw, err := s.fl.RemoveLocalItem(ctx, target, id, f.dryRun)
 			if err != nil {
-				w.close()
+				w.close(classify(removeNotFoundHint(err, target)))
 				return classify(removeNotFoundHint(err, target))
 			}
 			out, errw := cmd.OutOrStdout(), cmd.ErrOrStderr()
@@ -111,14 +111,14 @@ Exit 8 also means the item is not local, so it cannot be removed here; the messa
 			start := e.clock()
 			switch {
 			case waiting && !res.Noop:
-				defer w.close()
+				defer w.close(nil)
 				gone.targetNS = removedTargetNS(res, ns)
 				if res.RevertsTo != nil {
 					gone.revertsTo = res.RevertsTo.Layer
 				}
 				werr = w.wait(ctx, writeInfo{gone: gone})
 			default:
-				w.close()
+				w.close(nil)
 			}
 			if s.format != "table" {
 				if waiting {

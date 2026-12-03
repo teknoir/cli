@@ -135,6 +135,9 @@ func botEnvWithConfig(t *testing.T, p *botAPI, cfg string) *cliEnv {
 		}
 	}
 	t.Setenv("HOME", home)
+	// Every device command a test reaches sweeps $TMPDIR: it must never see the developer's own
+	// tnctl-wg-* directories.
+	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv(envBotAPI, p.srv.URL+"/api/device/bot/v1")
 	t.Setenv(envBotKeyFile, p.keyFile)
 	t.Setenv(envBotNamespace, "teknoir-demo")
@@ -331,12 +334,10 @@ func TestBotModeRefusesTheCommandsItMayNotRun(t *testing.T) {
 	cases := [][]string{
 		{"login"},
 		{"ssh", "scout"},
-		{"exec", "scout", "--", "true"},
-		{"logs", "scout", "HelmChart/default/notebook"},
 		{"port-forward", "scout"},
 		{"socks-proxy", "scout", "1080"},
-		{"wg", "status", "scout"},
 		{"wg"},
+		{"wg", "init", "scout"},
 		{"wg-proxy"},
 		{"ansible", "all", "-m", "ping"},
 		{"ansible-playbook", "site.yml"},
@@ -367,6 +368,9 @@ func TestBotModeRefusesTheCommandsItMayNotRun(t *testing.T) {
 	// chat's refusal names its own reason: a bot does not chat with itself.
 	ownText := map[string]string{
 		"chat": `"tnctl chat" is not available to a TeknoirBot: a bot does not use the person chat.`,
+		"ssh":  `"tnctl ssh" is not available to a TeknoirBot: a bot has no terminal: use tnctl exec <device> -- <command>.`,
+		// wg-proxy is a bot's own child: run by hand it has no device grant.
+		"wg-proxy": "tnctl wg-proxy needs a device grant in bot mode; tnctl starts it itself from a device command",
 	}
 	// The council's person commands say so too: a bot runs only "council serve".
 	for _, p := range []string{"council role", "council role list", "council role get", "council role export", "council role new", "council role archive", "council role apply", "council apply", "council roster", "council roster list", "council roster get", "council roster use", "council roster add", "council roster remove", "council roster delete", "council roster apply"} {
@@ -397,9 +401,6 @@ func TestBotModeRefusesTheCommandsItMayNotRun(t *testing.T) {
 				t.Errorf("stderr carries the usage: %q", errs)
 			}
 			path := args[0]
-			if len(args) > 1 && args[0] == "wg" && strings.HasPrefix(args[1], "status") {
-				path = "wg status"
-			}
 			if len(args) > 1 && args[0] == "add" {
 				path = "add domain"
 			}
@@ -411,10 +412,11 @@ func TestBotModeRefusesTheCommandsItMayNotRun(t *testing.T) {
 				}
 				path = strings.Join(args[:n], " ")
 			}
-			want := `"tnctl ` + path + `" is not available to a TeknoirBot: it cannot open tunnels or hold device logins. For logs use "tnctl inspect logs".`
+			want := `"tnctl ` + path + `" is not available to a TeknoirBot: it cannot open tunnels or hold device logins.`
 			if own, ok := ownText[path]; ok {
 				want = own
 			}
+			_ = want
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q, want %q", err, want)
 			}
@@ -499,17 +501,16 @@ func TestBotModeRefusesAPlainHTTPBotAPI(t *testing.T) {
 	}
 }
 
-// A bot may not open a device shell, so --wait and --wait=applied are refused before it reads or
-// writes anything; --wait=published needs no shell and works.
+// applied and ready need a device shell: in bot mode that is a device command, so it runs only
+// inside a council turn. --wait=published needs no shell and works outside one.
 func TestBotConfigWaitOnlyPublished(t *testing.T) {
 	p := newBotAPI(t)
 	e := botEnv(t, p)
 	capturePterm(t)
 	for _, wait := range []string{"--wait", "--wait=applied", "--wait=ready"} {
 		_, _, err := runCLI(t, e, "config", "set", "scout", nbID, "replicas=2", wait)
-		if err == nil || exitCodeOf(err) != codeAuth ||
-			!strings.Contains(err.Error(), "a TeknoirBot cannot run commands on devices") ||
-			!strings.Contains(err.Error(), "use --wait=published") {
+		if err == nil || exitCodeOf(err) != codeUsage ||
+			!strings.Contains(err.Error(), "device commands run only inside a council turn") {
 			t.Errorf("%s: exit %d, %v", wait, exitCodeOf(err), err)
 		}
 	}
@@ -686,7 +687,8 @@ func TestWhoamiJSONOnAFreshHomeIsCleanStdout(t *testing.T) {
 	}
 }
 
-// config wait takes --for, and its refusal in bot mode says so.
+// config wait takes --for: applied and ready need a device shell, which in bot mode is a device
+// command, so outside a council turn they are refused before anything is read.
 func TestBotConfigWaitRefusalNamesItsOwnFlag(t *testing.T) {
 	p := newBotAPI(t)
 	e := botEnv(t, p)
@@ -697,7 +699,7 @@ func TestBotConfigWaitRefusalNamesItsOwnFlag(t *testing.T) {
 		{"config", "wait", "scout", "--for", "ready"},
 	} {
 		_, _, err := runCLI(t, e, args...)
-		if err == nil || exitCodeOf(err) != codeAuth || !strings.Contains(err.Error(), "use --for=published") {
+		if err == nil || exitCodeOf(err) != codeUsage || !strings.Contains(err.Error(), "device commands run only inside a council turn") {
 			t.Errorf("%v: exit %d, %v", args, exitCodeOf(err), err)
 		}
 	}

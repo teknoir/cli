@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -32,7 +33,15 @@ for the login user's password. With --root tnctl answers with the password the p
 the login, on stdin of the ssh session only (never in a command line, the environment or a log),
 and sends it once: a password that sudo does not accept ends the command. A device whose login has
 passwordless sudo is not sent a password to check. Without --root there is no terminal for sudo to
-ask on, so 'tnctl exec <device> -- sudo ...' only works where sudo needs no password.`,
+ask on, so 'tnctl exec <device> -- sudo ...' only works where sudo needs no password.
+
+In a TeknoirBot at Act as me, exec works only inside a council turn. tnctl asks the platform for the
+device first (a read runs at once, a dangerous command waits for the bot's creator to approve it in
+the chat), and runs it with the device's login key only on the platform: no private key reaches the
+bot's computer. --timeout there defaults to 2m and is at most 10m (1s to 10m). The exit codes 2 (outside a
+turn), 6 (refused), 8 (already running), 9 (too many), 10 (waiting: run the same command again) and
+11 (declined) are tnctl's, so a command of the device that exits with one of them is exit 1 with "the
+command itself exited N".`,
 		Example: `  tnctl exec vision-station-01 -- uname -a
   tnctl exec --root vision-station-01 -- k3s kubectl -n kube-system get helmcharts
   tnctl exec --root vision-station-01 -- 'journalctl -u k3s -n 20 --no-pager'
@@ -64,16 +73,28 @@ ask on, so 'tnctl exec <device> -- sudo ...' only works where sudo needs no pass
 				line = shJoin(command)
 			}
 			cmd.SilenceUsage = true
+			botOn, _, _, _ := botEnabled()
+			if botOn {
+				// A device command runs only inside a council turn, and only there may it ask for a
+				// device grant: refused before any call.
+				if err := deviceOutsideTurn(); err != nil {
+					return err
+				}
+				sweepBotTmpDirs()
+				if !cmd.Flags().Changed("timeout") {
+					timeout = 2 * time.Minute // a bot's default; it may ask for up to 10m
+				}
+				if timeout <= 0 || timeout > 10*time.Minute {
+					return usageErr("--timeout must be 1s to 10m in bot mode")
+				}
+			}
 			fl, domain, ns, err := e.targetClient()
 			if err != nil {
 				return err
 			}
+			// The command's own context carries no timeout: --timeout bounds the command, never the
+			// device check or the wait for a person's approval (contract 1.7).
 			ctx := cmd.Context()
-			if timeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, timeout)
-				defer cancel()
-			}
 			// Connecting writes the device key to a temporary directory: a signal must not skip the cleanup.
 			// Once the command runs, Stream forwards the signals to it instead.
 			sctx, stop := signalContext(ctx)
@@ -86,29 +107,53 @@ ask on, so 'tnctl exec <device> -- sudo ...' only works where sudo needs no pass
 			if view.Target.Device != "" {
 				dev = view.Target.Device
 			}
-			ex, err := e.newExec(sctx, domain, ns, dev)
-			if err != nil {
-				return classify(err)
-			}
-			defer ex.Close()
-			run := ex.Stream
-			if asRoot {
-				run = ex.StreamRoot
-			}
-			code, err := run(ctx, line, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
-			if err != nil {
-				if ctx.Err() == context.DeadlineExceeded {
-					return newErr(codeTimeout, "the command did not finish within %s", timeout)
+			streamTo := func(sctx context.Context, stdout, stderr io.Writer) error {
+				runCtx := sctx
+				if timeout > 0 {
+					var cancel context.CancelFunc
+					runCtx, cancel = context.WithTimeout(sctx, timeout)
+					defer cancel()
 				}
-				return classify(fmt.Errorf("cannot run the command on %s: %w", dev, err))
+				ex, err := e.newExec(runCtx, domain, ns, dev)
+				if err != nil {
+					return classify(err)
+				}
+				defer ex.Close()
+				run := ex.Stream
+				if asRoot {
+					run = ex.StreamRoot
+				}
+				code, err := run(runCtx, line, cmd.InOrStdin(), stdout, stderr)
+				if deadlineExceeded(runCtx, sctx) {
+					// A killed ssh says nothing: the run was ended by --timeout, whatever its status.
+					return timedOut(timeout)
+				}
+				if err != nil {
+					return classify(fmt.Errorf("cannot run the command on %s: %w", dev, err))
+				}
+				if code == sshConnectFailed {
+					// The tunnel or the signer may have said why: the status file, then the agent.
+					if berr := sshFailedBot(ex); berr != nil {
+						return berr
+					}
+					return newErr(codeError, "ssh could not reach %s over WireGuard, or the command itself exited 255 (see: tnctl wg status %s)", dev, dev)
+				}
+				if code != 0 {
+					return &exitError{code: code}
+				}
+				return nil
 			}
-			if code == sshConnectFailed {
-				return newErr(codeError, "ssh could not reach %s over WireGuard, or the command itself exited 255 (see: tnctl wg status %s)", dev, dev)
+			if botOn {
+				req := newDeviceCheckRequest("exec", []string{dev}, asRoot, line, deviceSeconds(timeout))
+				tail := &tailWriter{}
+				out := io.MultiWriter(cmd.OutOrStdout(), tail)
+				errOut := io.MultiWriter(cmd.ErrOrStderr(), tail)
+				return runDeviceChecked(sctx, fl, req, func(grant string) error {
+					// The grant is in the context only: newDeviceExec reads it there, never argv.
+					return streamTo(withDeviceGrant(sctx, grant), out, errOut)
+				}, tail)
 			}
-			if code != 0 {
-				return &exitError{code: code}
-			}
-			return nil
+			return streamTo(sctx, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	c.Flags().DurationVar(&timeout, "timeout", 0, "stop the command after this long (exit code 4); 0 means no limit")

@@ -261,7 +261,7 @@ func (f *Fleet) Approval(ctx context.Context, id string) (*Approval, json.RawMes
 		return nil, nil, err
 	}
 	v, raw, err := decode[Approval](f.do(ctx, "GET", f.approvalURL(id), token, nil))
-	if err == nil && v.Kind == "host" {
+	if err == nil && (v.Kind == "host" || v.Kind == "device") {
 		v.Result = hostResultOf(v.Result)
 	}
 	return &v, raw, err
@@ -323,12 +323,25 @@ func (f *Fleet) approvalOutcome(method, heldURL string, v *Approval) (bool, json
 	switch v.State {
 	case "approved":
 		// A host command is run by the bot's computer, not the hub: an approved one stays approved
-		// until the same command is asked again, so there is nothing more to wait for. A platform
-		// write is approved and then executed by the hub, which is the answer to wait for.
-		if v.Kind == "host" {
+		// until the same command is asked again, so there is nothing more to wait for. A device
+		// command is the same: the caller sends the identical device check again, which the platform
+		// answers with a grant and approval.state=executing. A platform write is approved and then
+		// executed by the hub, which is the answer to wait for.
+		if v.Kind == "host" || v.Kind == "device" {
 			return true, nil, &ApprovalApproved{ID: v.ID}
 		}
+	case "executing":
+		// A device approval's command is already running (the same command, from another ask):
+		// this one must not run it too, and no answer will ever come.
+		if v.Kind == "device" {
+			return true, nil, &DeviceApprovalRunning{ID: v.ID, Summary: v.Summary}
+		}
 	case "done":
+		if v.Kind == "device" {
+			// An approval that already ran is never a successful wait: the command may have run
+			// with its own result, but it was not this ask that ran it.
+			return true, nil, &DeviceApprovalRan{ID: v.ID, Summary: v.Summary}
+		}
 		if v.Result == nil {
 			return true, nil, nil
 		}
@@ -338,6 +351,9 @@ func (f *Fleet) approvalOutcome(method, heldURL string, v *Approval) (bool, json
 			// A host command that exited non-zero: the stored status is its exit code and the body
 			// its output, not a replay the platform refused.
 			return true, nil, nil
+		}
+		if v.Kind == "device" {
+			return true, nil, &DeviceApprovalRan{ID: v.ID, Summary: v.Summary}
 		}
 		return true, nil, FailedApprovalError(method, v)
 	case "denied", "expired":
