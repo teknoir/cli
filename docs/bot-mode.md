@@ -95,7 +95,11 @@ the platform to sign each SSH login (`tnctl wg status` shows whether the tunnel 
   `local-port:host:port` form and `--port` are refused: a bot reaches ssh through `tnctl exec`.
 - `tnctl ansible …` / `tnctl ansible-playbook …` run against the devices the namespace lists, with one device check
   for the whole run: `--list-hosts` first (with the namespace's device names and no login; the bot's own `tb-*`
-  computer is never one), then one grant for every selected device, then the play. A run is capped at 10m. The argv
+  computer is never one), then one grant for every selected device, then the play. A run is capped at 10m, covers at
+  most 16 devices (split it with `--limit`; each host's shared ssh connection holds one hub session and the hub
+  admits 20 per bot) and takes at most `--forks 16`: more is exit 2 before the device check. `ansible-playbook`
+  copies the main playbook next to the original and runs the copy, so the sha256 the check carried is what runs (a
+  directory it cannot write falls back to re-hashing the original right before the start, exit 2 on a change). The argv
   may not set its own connection, user, key, inventory or playbook directory: `-i/--inventory/--inventory-file`,
   `-c/--connection`, `-u/--user`, `--private-key/--key-file`, `--ssh-common-args`, `--ssh-extra-args`,
   `--scp-extra-args`, `--sftp-extra-args`, `--become-method`, `-M/--module-path`, `--playbook-dir`,

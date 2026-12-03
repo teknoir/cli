@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -38,7 +39,22 @@ const (
 	envAnsibleInventoryFile = "TNCTL_ANSIBLE_INVENTORY_FILE"
 	// ansibleCheckSeconds is the check's time for an ansible run (contract 1.3).
 	ansibleCheckSeconds = 600
+	// botAnsibleMaxDevices and botAnsibleMaxForks bound a bot's ansible run: the hub admits at most
+	// 20 client sessions per bot, and each host's ssh master holds one while it is idle for
+	// ControlPersist. 16 leaves the bot room for its own other tunnels.
+	botAnsibleMaxDevices = 16
+	botAnsibleMaxForks   = 16
 )
+
+// botAnsibleDevicesErr is the refusal of an ansible run over more devices than a bot may hold.
+func botAnsibleDevicesErr(n int) error {
+	return usageErr("a TeknoirBot runs ansible on at most %d devices at a time: split the run with --limit (%d listed)", botAnsibleMaxDevices, n)
+}
+
+// botAnsibleForksErr is the refusal of more forks than a bot's hub session cap leaves it.
+func botAnsibleForksErr(v string) error {
+	return usageErr("a TeknoirBot runs ansible with at most %d forks (--forks %s): use --forks %d or less", botAnsibleMaxForks, v, botAnsibleMaxForks)
+}
 
 var (
 	// ansibleRunCap bounds one bot ansible run.
@@ -116,6 +132,20 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 	if err != nil {
 		return err
 	}
+	// The approved playbook sha must describe the bytes ansible reads. The main playbook is copied
+	// next to the original (so its relative roles, includes and vars files still resolve) and the
+	// argv names the copy; when the directory cannot be written, the original is re-read and
+	// re-hashed right before the start instead, and a changed one is refused (exit 2).
+	runPlaybook, runSHA := "", ""
+	if tool == "ansible-playbook" {
+		if snap, ok := snapshotBotPlaybook(playbook, playbookData); ok {
+			runArgs = withBotAnsiblePlaybook(runArgs, snap)
+			defer func() { _ = os.Remove(snap) }()
+		} else {
+			sum := sha256.Sum256(playbookData)
+			runPlaybook, runSHA = playbook, hex.EncodeToString(sum[:])
+		}
+	}
 
 	hosts, err := botAnsibleListHosts(ctx, fl, bin, dir, runArgs, cmd.ErrOrStderr())
 	if err != nil {
@@ -123,6 +153,11 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 	}
 	if len(hosts) == 0 {
 		return newErr(codeNotFound, "no device matches")
+	}
+	// The hub gives a bot 20 client sessions, and each host's master holds one: a larger run is
+	// refused before the check, where the person would otherwise approve a run that cannot finish.
+	if len(hosts) > botAnsibleMaxDevices {
+		return botAnsibleDevicesErr(len(hosts))
 	}
 
 	req := newDeviceCheckRequest(tool, hosts, root, shJoin(args), ansibleCheckSeconds)
@@ -142,6 +177,7 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 		return botAnsibleRun(ctx, botAnsibleRunInput{
 			fleet: fl, grant: grant, tool: tool, bin: bin, dir: dir,
 			domain: domain, ns: ns, hosts: hosts, root: root, args: runArgs,
+			playbookPath: runPlaybook, playbookSHA: runSHA,
 			stdin: cmd.InOrStdin(), stdout: out, stderr: errOut,
 		})
 	}, tail)
@@ -275,6 +311,96 @@ func ansibleMainPlaybook(args []string) string {
 		return ""
 	}
 	return pos[0]
+}
+
+// ansibleMainPlaybookIndex is the index of the first positional argument of an argv (the main
+// playbook), or -1. It reads the argv exactly as walkAnsibleArgs does, so the flag it skips and the
+// argument it names are the same ones ansible's parser sees.
+func ansibleMainPlaybookIndex(args []string) int {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return -1
+		case strings.HasPrefix(a, "--"):
+			name, _, hasVal := strings.Cut(a[2:], "=")
+			canonical, ok := ansibleLongOpts[name]
+			if !ok {
+				return -1
+			}
+			if !hasVal && ansibleLongValue[canonical] {
+				i++
+			}
+		case len(a) > 1 && a[0] == '-':
+			cluster := a[1:]
+			for j := 0; j < len(cluster); j++ {
+				canonical, ok := ansibleShortOpts[cluster[j]]
+				if !ok {
+					return -1
+				}
+				if ansibleLongValue[canonical] {
+					if j+1 == len(cluster) {
+						i++
+					}
+					break
+				}
+			}
+		default:
+			return i
+		}
+	}
+	return -1
+}
+
+// withBotAnsiblePlaybook names copyPath in place of the main playbook of an ansible-playbook argv.
+func withBotAnsiblePlaybook(args []string, copyPath string) []string {
+	i := ansibleMainPlaybookIndex(args)
+	if i < 0 {
+		return args
+	}
+	out := append([]string{}, args...)
+	out[i] = copyPath
+	return out
+}
+
+// snapshotBotPlaybook copies the main playbook into a hidden file next to the original and returns
+// its path: ansible reads the bytes the check hashed, and the playbook's relative roles, includes
+// and vars files still resolve. The copy is 0600 and the caller removes it on every exit path. ok is
+// false when the directory cannot be written, and the caller re-hashes the original instead.
+func snapshotBotPlaybook(path string, data []byte) (string, bool) {
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	f, err := os.CreateTemp(dir, "."+base+".tnctl-")
+	if err != nil {
+		return "", false
+	}
+	name := f.Name()
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr == nil {
+		werr = os.Chmod(name, 0o600)
+	}
+	if werr != nil || cerr != nil {
+		_ = os.Remove(name)
+		return "", false
+	}
+	return name, true
+}
+
+// checkBotPlaybookUnchanged re-reads the playbook and refuses (exit 2) when it is no longer the file
+// the check approved: the person approved a sha, and that sha is what runs.
+func checkBotPlaybookUnchanged(path, sum string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return newErr(codeError, "cannot read the playbook %s: %s", path, oneLine(err.Error()))
+	}
+	got := sha256.Sum256(b)
+	if hex.EncodeToString(got[:]) != sum {
+		return usageErr("the playbook %s changed after it was checked: run the command again so the person approves the new one", path)
+	}
+	return nil
 }
 
 // botComputerPrefix is the name prefix of a TeknoirBot's own computer. A bot computer is never a
@@ -453,6 +579,11 @@ func checkBotAnsibleArgv(args []string) error {
 		}
 		if name == "extra-vars" {
 			return checkBotExtraVars(value)
+		}
+		if name == "forks" {
+			if n, cerr := strconv.Atoi(strings.TrimSpace(value)); cerr == nil && n > botAnsibleMaxForks {
+				return botAnsibleForksErr(value)
+			}
 		}
 		return nil
 	})
@@ -837,10 +968,12 @@ func writeBotAnsibleConfig(dir string) error {
 // host_vars/group_vars file next to the playbook or the inventory, and every play var (contract
 // 1.3). ansible merges -e left to right, so the last one is the last word.
 const (
-	botAnsiblePinHostTemplate       = "{{ tnctl_hosts[inventory_hostname].host }}"
-	botAnsiblePinUserTemplate       = "{{ tnctl_hosts[inventory_hostname].user }}"
-	botAnsiblePinSSHArgsTemplate    = "{{ tnctl_hosts[inventory_hostname].ssh_args }}"
-	botAnsiblePinBecomePassTemplate = "{{ tnctl_hosts[inventory_hostname].become_pass }}"
+	botAnsiblePinHostTemplate    = "{{ tnctl_hosts[inventory_hostname].host }}"
+	botAnsiblePinUserTemplate    = "{{ tnctl_hosts[inventory_hostname].user }}"
+	botAnsiblePinSSHArgsTemplate = "{{ tnctl_hosts[inventory_hostname].ssh_args }}"
+	// A host without a password has no become_pass key at all, so the template defaults to "": an
+	// empty password keeps sudo's -n, so a passwordless sudo still works on a mixed fleet.
+	botAnsiblePinBecomePassTemplate = "{{ tnctl_hosts[inventory_hostname].become_pass | default('') }}"
 )
 
 // botAnsiblePinPath is the run's extra-vars pin; botAnsibleListPinPath is the listing's, which holds
@@ -1058,6 +1191,10 @@ type botAnsibleRunInput struct {
 	hosts  []string
 	root   bool
 	args   []string
+	// playbookPath and playbookSHA bind the run to the approved bytes when the playbook could not be
+	// copied next to itself: the original is re-read and re-hashed right before the start, and a
+	// changed one is refused (exit 2). Empty when the run reads a snapshot instead.
+	playbookPath, playbookSHA string
 
 	stdin          io.Reader
 	stdout, stderr io.Writer
@@ -1110,6 +1247,13 @@ func botAnsibleRun(ctx context.Context, in botAnsibleRunInput) error {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
+	// The approved playbook sha is the one that runs: when the copy could not be made, the original
+	// is the playbook, and it must still be the bytes the check carried.
+	if in.playbookPath != "" {
+		if err := checkBotPlaybookUnchanged(in.playbookPath, in.playbookSHA); err != nil {
+			return err
+		}
+	}
 	if err := c.Start(); err != nil {
 		return newErr(codeError, "cannot run %s: %s", in.tool, oneLine(err.Error()))
 	}

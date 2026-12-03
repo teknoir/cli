@@ -618,7 +618,7 @@ exit 0
 		t.Fatalf("the cleanup did not run: %v", err)
 	}
 	env := string(b)
-	for _, bad := range []string{"TNCTL_DEVICE_GRANT=", "TNCTL_ACT_REPORT=", "SSH_AUTH_SOCK="} {
+	for _, bad := range []string{envBotDeviceGrant + "=", envActReport + "=", "SSH_AUTH_SOCK="} {
 		if strings.Contains(env, bad) {
 			t.Errorf("the masters' ssh inherited %s", bad)
 		}

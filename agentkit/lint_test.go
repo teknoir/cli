@@ -893,3 +893,123 @@ func TestPluginTreeInSync(t *testing.T) {
 		}
 	}
 }
+
+// platformQuotes are the sentences a guide may quote that the platform says, not tnctl: their text
+// lives in Backstage and wg-hub, so the Go sources of this repo cannot carry them.
+var platformQuotes = map[string]string{
+	"A TeknoirBot may not use this endpoint.":                                "a Backstage bot route's 403 (device_backend)",
+	"The Shell of <robot> is off. Ask a person to turn it on in the portal.": "the fleet API's terminal_off answer",
+	"This would make the <robot>'s Device N KiB. At most 1228 KiB (1.2 MiB) fits, because the cluster stores a Device in at most 1.5 MiB. Remove something first.": "Backstage's config size check",
+	"valuesContent is too large (N characters, at most 65536).": "Backstage's config size check",
+	"The note can be at most 512 characters.":                   "Backstage's note check",
+}
+
+// refusalMarkers mark a quoted sentence as a tnctl refusal rather than an example or a description.
+var refusalMarkers = []string{
+	"is not available to", "cannot run", "run only inside", "at most", "is off", "needs a device shell", "not enabled",
+}
+
+// TestSkillRefusalQuotesExist: a guide that quotes a tnctl refusal must quote one tnctl still prints.
+// A sentence that lives only in a guide is drift: a model told to match on it will not recognise the
+// real refusal. A quote written `"<command>" is not available …` is checked from its first sentence
+// after the command (the command itself is `%q` in the Go source).
+func TestSkillRefusalQuotesExist(t *testing.T) {
+	names := kitMarkdown(t)
+	if len(names) == 0 {
+		t.Skip("no skills/ next to the test")
+	}
+	src, err := goSources("..")
+	if err != nil {
+		t.Fatalf("read the Go sources: %v", err)
+	}
+	for _, name := range names {
+		data, err := fs.ReadFile(FS, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, quote := range quotedRefusals(string(data)) {
+			if _, ok := platformQuotes[quote]; ok {
+				continue
+			}
+			if !quotedSentenceIn(quote, src) {
+				t.Errorf("%s quotes %q, which no Go source prints: quote the real refusal, or describe the exit code only", name, quote)
+			}
+		}
+	}
+}
+
+// quotedRefusals is every single-line code span of a markdown text that is a whole sentence naming a
+// refusal, outside a fenced code block. A sentence ends with "." and carries one of refusalMarkers.
+func quotedRefusals(text string) []string {
+	var out []string
+	inFence := false
+	for _, line := range strings.Split(text, "\n") {
+		if _, ok := fenceStart(strings.TrimSpace(line)); ok {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		for _, loc := range codeSpan.FindAllStringSubmatchIndex(line, -1) {
+			s := line[loc[2]:loc[3]]
+			// A whole sentence: it ends with a full stop, inside the span or right after it.
+			if len(s) < 24 || (!strings.HasSuffix(s, ".") && !strings.HasPrefix(line[loc[1]:], ".")) {
+				continue
+			}
+			for _, marker := range refusalMarkers {
+				if strings.Contains(s, marker) {
+					out = append(out, s)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+// codeSpan matches one inline code span of a line.
+var codeSpan = regexp.MustCompile("`([^`\\n]+)`")
+
+// quotedSentenceIn reports whether the sentence of quote is in src: the quote as it is, or the part
+// after its last double quote (a quote that begins with the command, which the source writes as %q).
+func quotedSentenceIn(quote, src string) bool {
+	flat := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	src = flat(src)
+	cands := []string{quote}
+	if i := strings.LastIndex(quote, `"`); i >= 0 {
+		cands = append(cands, quote[i+1:])
+	}
+	for _, c := range cands {
+		if c = strings.TrimSpace(c); len(c) >= 24 && strings.Contains(src, flat(c)) {
+			return true
+		}
+	}
+	return false
+}
+
+// goSources is every non-test Go file of the module, joined: what the tnctl binary can print.
+func goSources(root string) (string, error) {
+	var b strings.Builder
+	for _, dir := range []string{"cmd", "pkg"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+				return nil
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			b.Write(data)
+			b.WriteByte('\n')
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	return b.String(), nil
+}

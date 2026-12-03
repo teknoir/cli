@@ -269,18 +269,22 @@ func actReportRead(r actReport) bool {
 }
 
 // actReportVerb is the verb of the report an act call can trust: the device verb of its resolved
-// command — exec, logs, port-forward, ansible and ansible-playbook as themselves, wg status as
-// wg-status and a pure config wait as config-wait — and false for every other command. A command
-// whose resolved leaf is a platform write (config set … --wait=applied and the like: any verb
-// outside readVerbs) is false: a report of the device check that follows its write may never stand
-// in for that write, which must still reach the Critic.
+// command — exec, logs, wg status as wg-status and a pure config wait as config-wait — and false for
+// every other command.
+//
+// ansible, ansible-playbook and port-forward are deliberately absent: a report may not turn a call
+// that runs arbitrary local code on the bot's computer into a read, and such a child can outlive
+// tnctl and rewrite the report file (contract 8). A command whose resolved leaf is a platform write
+// (config set … --wait=applied and the like: any verb outside readVerbs) is false too: a report of
+// the device check that follows its write may never stand in for that write, which must still reach
+// the Critic.
 func actReportVerb(path []string) (string, bool) {
 	if len(path) == 0 {
 		return "", false
 	}
 	leaf := path[len(path)-1]
 	switch path[0] {
-	case "exec", "logs", "port-forward", "ansible", "ansible-playbook":
+	case "exec", "logs":
 		return path[0], leaf == path[0]
 	case "wg":
 		if len(path) == 2 && leaf == "status" {

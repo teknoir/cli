@@ -96,11 +96,18 @@ namespace with the platform's logins, one device check for the whole run:
 
 1. `--list-hosts` runs first, with a listing inventory of the namespace's device names and no login.
 2. One device check covers every selected device. `ansible-playbook` also sends the main playbook's path and
-   sha256. A run becomes root when its argv has `-b`, `--become`, `--become-user` or `-K`, or when the playbook sets
-   `become: yes`/`true`.
+   sha256; the playbook is copied to a hidden `0600` file next to the original and the copy is what runs, so the
+   approved sha is the bytes ansible reads (when the directory cannot be written, the original is re-hashed right
+   before the start and a changed one is refused with exit 2). A run becomes root when its argv has `-b`,
+   `--become`, `--become-user` or `-K`, or when the playbook sets `become: yes`/`true`.
 3. The platform hands out each device's login for the grant, and `tnctl` writes the inventory, every device's public
    key and a signing agent in a `0700` temporary directory. The private key never reaches the bot's computer.
 4. The run is capped at 10m, and `tnctl` ends each host's shared connection (`ssh -O exit`) when it is done.
+
+A bot's run is limited to **16 devices** and **16 forks**: each host's shared ssh connection holds one hub client
+session, and the hub admits 20 per bot. A run over more devices is refused with exit 2 after the listing and before
+the device check (`a TeknoirBot runs ansible on at most 16 devices at a time: split the run with --limit`), and so is
+`--forks` above 16.
 
 The argv may not replace the connection, the user, the key, the inventory or the playbook directory the platform
 gives it. These are refused with exit 2, in every spelling (`-i x`, `-ix`, `--inventory=x`, `--inventory-file x`,

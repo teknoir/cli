@@ -215,11 +215,11 @@ func (b *skillBook) body(name, raw string, v agentkit.View) ([]byte, error) {
 
 // viewKey is one string per view, for the rendered-body cache: two equal views share a rendering.
 func viewKey(v agentkit.View) string {
-	return fmt.Sprintf("%t|%s|%t|%t", v.Person, v.Level, v.Device, v.Host)
+	return fmt.Sprintf("%t|%s|%t|%t|%t|%t", v.Person, v.Level, v.Device, v.Host, v.LeadDevice, v.NoDevice)
 }
 
 // kitViewFor is the view of the kit a role running at level reads, on a bot whose computer may or
-// may not be its own and whose hub may or may not give it device access: a bot view, never a
+// may not be its own and whose tools may or may not run device commands: a bot view, never a
 // person's. Device access is meaningful at creator only.
 func kitViewFor(level string, hostAccess, deviceAccess bool) agentkit.View {
 	level = levelOrNone(level)

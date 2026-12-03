@@ -489,6 +489,38 @@ func TestHostApprovedEndsTheWait(t *testing.T) {
 	}
 }
 
+// A device approval's own texts: the command is the one to send again, never "approval wait".
+func TestDeviceApprovalTexts(t *testing.T) {
+	pending := &ApprovalPending{ID: "apr_d", Kind: "device", Live: true, Summary: "exec df -h on scout"}
+	want := "Waiting for the person's OK on approval apr_d: exec df -h on scout. Run the same device command again (tnctl exec, logs, ansible, ...) to keep waiting; do not use tnctl approval wait for it."
+	if got := pending.Error(); got != want {
+		t.Errorf("a pending device approval = %q", got)
+	}
+	approved := &ApprovalApproved{ID: "apr_d", Kind: "device"}
+	if got := approved.Error(); got != "Approved: run the same device command again now; it runs once." {
+		t.Errorf("an approved device approval = %q", got)
+	}
+	// A platform write keeps its own texts.
+	if got := (&ApprovalPending{ID: "apr_p", Kind: "platform", Live: true, Summary: "s"}).Error(); !strings.Contains(got, `Run "tnctl approval wait apr_p"`) {
+		t.Errorf("a pending platform approval = %q", got)
+	}
+	// The approval view's kind reaches the pending error of a wait that runs out.
+	fastPoll(t)
+	s := newApprovalServer(t)
+	s.approval = func(string) (int, string) {
+		return 200, `{"id":"apr_d","kind":"device","state":"pending","live":true,"summary":"exec df -h on scout"}`
+	}
+	bot := NewBotFleet(s.srv.URL+"/api/device/bot/v1", "ns", writeKey(t))
+	_, _, err := bot.WaitApproval(context.Background(), "apr_d", 30*time.Millisecond)
+	var ap *ApprovalPending
+	if !errors.As(err, &ap) || ap.Kind != "device" {
+		t.Fatalf("err = %v, want a live device *ApprovalPending", err)
+	}
+	if !strings.Contains(err.Error(), "do not use tnctl approval wait for it") {
+		t.Errorf("message %q", err)
+	}
+}
+
 // Approval is the bot's route only.
 func TestApprovalNeedsTheBotClient(t *testing.T) {
 	f := &Fleet{Base: "https://x/api/device/fleet/ns", Token: func(context.Context) (string, error) { return "t", nil }}

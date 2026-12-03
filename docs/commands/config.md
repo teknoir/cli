@@ -479,8 +479,10 @@ In a **TeknoirBot** at Act as me, `published` needs no device shell and works ev
 for the whole wait (the check carries `tnctl config <target> --wait=<level>`), the wait's checks then run
 through the bot's device shell, and the approval's result is posted when the wait ends. Exit **10** waits for
 the bot's creator to approve it (run the same command again), **11** is a no, **6** a refusal with the
-platform's sentence. A bot's `--timeout`/`--wait` is 1s to 10m (`--timeout is at most 10m in bot mode`).
-See [bot mode](../bot-mode.md#device-commands).
+platform's sentence. For `applied` and `ready` a bot's `--timeout` is 1s to 10m (`--timeout is at most 10m
+in bot mode`); `published` polls only the platform and takes any timeout, as it always did. The device
+check runs when the wait starts, after the write has returned — a write the platform holds for its
+creator's OK does not use up the grant's life. See [bot mode](../bot-mode.md#device-commands).
 
 ## Output
 

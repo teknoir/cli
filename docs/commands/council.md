@@ -160,9 +160,13 @@ creator's rights. Reads run at once; a change waits for the person's OK as an ap
 The Coder's prompt carries the same rules as tnctl commands it runs in its own shell: a risky platform
 write exits 10 and is followed with `tnctl approval wait <id>`, and a risky device command is run again
 instead (it takes no `tnctl approval wait`). A member gets the device paragraph only when the turn
-offers it `run_tnctl`. The agent kit is rendered for the same level and the same gate: a creator with
-device access reads the kit's `device` text, a creator without it the `nodevice` text; the Coder, which
-runs tnctl in its own shell, gets the device text from its level and the snapshot.
+offers it `run_tnctl`, and then only when it runs at creator. The agent kit is rendered for the same
+level and the same gate: a creator with device access reads the kit's `device` text, a creator without
+it the `nodevice` text; the Coder, which runs tnctl in its own shell, gets the device text from its
+level and the snapshot. A reader that runs no device command while the bot itself has Act as me with
+device access gets the `devicelead` text (the lead, another member that may act, or the person runs
+it), and a bot at read the `botread` text (Act as me is the way to hands); `nodevice` — "not enabled
+on this platform" — is only for a platform whose device access is off.
 
 A device command runs for 3 minutes, or 11 (a minute more than tnctl's own 10m `--timeout`) for
 `ansible`, `ansible-playbook`, a `port-forward` with `--for` over 2 minutes, an `exec` with `--timeout`
@@ -174,13 +178,15 @@ itself; a turn with no time left runs nothing.
 After a device check, tnctl writes what it decided to the file `TNCTL_ACT_REPORT` names: a fresh 0700
 directory the daemon makes for that one `run_tnctl` call, read once and removed. `{"v":1,"verb",
 "decision","class","approval"}` (at most 4 KiB). The daemon trusts it only when the path is a regular
-file of mode 0600 and `verb` is the device verb of the command it ran (`exec`, `logs`, `port-forward`,
-`ansible`, `ansible-playbook`, `wg status` → `wg-status`, a pure `config wait` → `config-wait`); then a
-report that says the command was allowed and only read makes the call a read, and it does not ask for
-the Critic. A platform write (`config set … --wait=applied` and the like) never takes a read from the
-report: its write still reaches the Critic, as does a missing or unreadable file (a FIFO or a link at
-the path, another mode). After tnctl exits, the daemon kills its process group before it reads the
-file, so a child tnctl left behind cannot rewrite it. The Coder never gets the variable.
+file of mode 0600 and `verb` is the device verb of the command it ran (`exec`, `logs`, `wg status` →
+`wg-status`, a pure `config wait` → `config-wait`); then a report that says the command was allowed and
+only read makes the call a read, and it does not ask for the Critic. Three calls never take a read from
+the report, whatever it says: `ansible`, `ansible-playbook` and `port-forward`, which run arbitrary local
+code on the bot's computer as the same uid, and a platform write (`config set … --wait=applied` and the
+like), whose write still reaches the Critic. A missing or unreadable file (a FIFO or a link at the path,
+another mode) is no report either. After tnctl exits, the daemon kills its process group before it reads
+the file, but a child that called `setsid` can outlive it and rewrite the file: that is why those three
+verbs are outside the report. The Coder never gets the variable.
 
 The Critic, like any reviewer, gets no tool at all. The Captain and Fleet also get `read_skill`, which reads
 one of the kit's seven guides (`teknoir-platform`, `teknoir-robots`, `teknoir-config`, `teknoir-debug`,

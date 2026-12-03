@@ -180,9 +180,14 @@ run with the creator's rights, and a risky one waits for the person's OK. A risk
 10 too, but you run the same command again to keep waiting; never `tnctl approval wait` for it. Exit
 11: stop; do not retry within 10 minutes.
 <!-- /for -->
-<!-- for: none, read -->
+<!-- for: none, botread -->
 Device shells are not available to a bot at this level: give the person the exact `tnctl exec ...`
 command. Act as me with device access lets the bot run it.
+<!-- /for -->
+<!-- for: devicelead -->
+Device commands are not yours to run at this level or with your tools: the lead, another member that may
+act, or the person runs them. Give the exact `tnctl exec ...` command; never pretend to have run it, and do
+not tell the person to switch the bot to Act as me — this bot already has it with device access.
 <!-- /for -->
 <!-- for: nodevice -->
 Device access is not enabled on this platform yet: give the person the exact `tnctl exec ...` command.

@@ -1017,8 +1017,12 @@ applied it but it fails (the helm Job failed, a pod is in CrashLoopBackOff or Im
 			if level == waitNone {
 				level = waitReady
 			}
-			if err := botWaitTimeout(f.timeout); err != nil {
-				return err
+			// Only applied and ready run a device check that carries the limit (contract 1.3): a
+			// published wait polls the platform alone.
+			if level == waitApplied || level == waitReady {
+				if err := botWaitTimeout(f.timeout); err != nil {
+					return err
+				}
 			}
 			cmd.SilenceUsage = true
 			fl, domain, ns, err := e.targetClient()

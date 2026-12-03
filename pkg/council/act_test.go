@@ -1049,6 +1049,12 @@ func TestActReportVerb(t *testing.T) {
 		{"logs trusts its own verb", `["logs","dev"]`, "logs", true, "the device check ran logs"},
 		{"wg status trusts wg-status", `["wg","status","dev"]`, "wg-status", true, "the device check ran wg status"},
 		{"a pure config wait trusts config-wait", `["config","wait","robot-1","--for","applied"]`, "config-wait", true, "the device check ran config wait"},
+		// ansible, ansible-playbook and a port-forward run-through command run arbitrary local code
+		// as the same uid: a child that outlives tnctl can rewrite the report, so it is never trusted.
+		{"ansible never trusts a report", `["ansible","dev","-m","ping"]`, "ansible", false, "ansible runs local code a report may not vouch for"},
+		{"ansible-playbook never trusts a report", `["ansible-playbook","site.yml"]`, "ansible-playbook", false, "ansible-playbook runs local code a report may not vouch for"},
+		{"a port-forward run-through command never trusts a report", `["port-forward","dev","grafana","--","curl","-s","http://x"]`, "port-forward", false, "the command runs local code a report may not vouch for"},
+		{"a port-forward never trusts a report", `["port-forward","dev","grafana","--for","5m"]`, "port-forward", false, "port-forward is not one of the verbs the report may cover"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeActExec(t, func(_ context.Context, _ string, _, env []string, _ string, _ time.Duration) (int, string, bool, error) {

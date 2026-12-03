@@ -693,28 +693,30 @@ func TestMemberSystemActRules(t *testing.T) {
 // TestDeviceLine: the paragraph each level gets about device commands.
 func TestDeviceLine(t *testing.T) {
 	for _, tc := range []struct {
-		name                      string
-		level                     string
-		device, unattended, mayCh bool
-		want                      string
+		name                               string
+		level                              string
+		device, unattended, mayCh, botRead bool
+		want                               string
 	}{
-		{"creator with device", "creator", true, false, false, deviceTools + deviceAttended},
-		{"creator with device, may-change routine", "creator", true, false, true, deviceTools + deviceAttended},
-		{"creator with device, routine", "creator", true, true, true, deviceTools + deviceUnattended},
-		{"creator with device, routine without mayChange", "creator", true, true, false, ""},
-		{"creator without device", "creator", false, false, false, deviceNotEnabled},
-		{"creator without device, may-change routine", "creator", false, true, true, deviceNotEnabled},
-		{"read", "read", false, false, false, deviceReadOnly},
-		{"read with the flag", "read", true, false, false, deviceReadOnly},
-		{"read in a may-change routine", "read", false, true, true, deviceReadOnly},
-		{"read in a routine", "read", false, true, false, ""},
-		{"none", "none", false, false, false, ""},
-		{"none with the flag", "none", true, false, false, ""},
-		{"unknown", "admin", false, false, false, ""},
+		{"creator with device", "creator", true, false, false, false, deviceTools + deviceAttended},
+		{"creator with device, may-change routine", "creator", true, false, true, false, deviceTools + deviceAttended},
+		{"creator with device, routine", "creator", true, true, true, false, deviceTools + deviceUnattended},
+		{"creator with device, routine without mayChange", "creator", true, true, false, false, ""},
+		{"creator without device", "creator", false, false, false, false, deviceNotEnabled},
+		{"creator without device, may-change routine", "creator", false, true, true, false, deviceNotEnabled},
+		{"read on a read bot", "read", false, false, false, true, deviceReadOnly},
+		{"read with the flag", "read", true, false, false, true, deviceReadOnly},
+		{"read in a may-change routine", "read", false, true, true, true, deviceReadOnly},
+		{"read below the bot's level", "read", false, false, false, false, deviceNotAtLevel},
+		{"read below the bot's level, may-change routine", "read", false, true, true, false, deviceNotAtLevel},
+		{"read in a routine", "read", false, true, false, true, ""},
+		{"none", "none", false, false, false, false, ""},
+		{"none with the flag", "none", true, false, false, false, ""},
+		{"unknown", "admin", false, false, false, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := deviceLine(tc.level, tc.device, tc.unattended, tc.mayCh); got != tc.want {
-				t.Errorf("deviceLine(%q, %v, %v, %v) = %q, want %q", tc.level, tc.device, tc.unattended, tc.mayCh, got, tc.want)
+			if got := deviceLine(tc.level, tc.device, tc.unattended, tc.mayCh, tc.botRead); got != tc.want {
+				t.Errorf("deviceLine(%q, %v, %v, %v, %v) = %q, want %q", tc.level, tc.device, tc.unattended, tc.mayCh, tc.botRead, got, tc.want)
 			}
 		})
 	}

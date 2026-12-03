@@ -16,8 +16,15 @@ import (
 type View struct {
 	Person bool   // a person's agent (tnctl agent install default)
 	Level  string // bot only: "none" | "read" | "creator"
-	Device bool   // bot only: device access is on (meaningful at creator)
+	Device bool   // bot only: this reader runs device commands (meaningful at creator)
 	Host   bool   // bot only: root on its own computer is on
+	// LeadDevice: the platform gives this bot device access and the bot itself is at Act as me, but
+	// this reader runs no device command (its own level or tools are below the one that does). The
+	// lead, another member that may act, or the person runs them; "Act as me" is no answer.
+	LeadDevice bool
+	// NoDevice: the platform gives this bot no device access. The words "not enabled on this
+	// platform" are right for every reader that would otherwise run a device command.
+	NoDevice bool
 }
 
 // The audience tokens a block's `for:` line may name.
@@ -29,13 +36,15 @@ const (
 	audienceCreator  = "creator"
 	audienceDevice   = "device"
 	audienceNoDevice = "nodevice"
+	audienceLead     = "devicelead"
+	audienceBotRead  = "botread"
 	audienceHost     = "host"
 )
 
 // audienceTokens are the tokens a block may name, for the error and the lint.
 var audienceTokens = []string{
 	audiencePerson, audienceBot, audienceNone, audienceRead, audienceCreator,
-	audienceDevice, audienceNoDevice, audienceHost,
+	audienceDevice, audienceNoDevice, audienceLead, audienceBotRead, audienceHost,
 }
 
 var (
@@ -50,7 +59,9 @@ var (
 )
 
 // audience is the set of tokens the view's reader answers to: a person's view is {person}; a bot's
-// view is {bot, <level>}, plus device or nodevice at creator and host when root is on.
+// view is {bot, <level>} plus, at creator, device or nodevice, and at read one of botread (the bot
+// itself is at read, so Act as me is the way to hands), devicelead (the bot has device access but
+// this reader runs no device command) or nodevice; host when root is on.
 func (v View) audience() map[string]bool {
 	if v.Person {
 		return map[string]bool{audiencePerson: true}
@@ -59,11 +70,24 @@ func (v View) audience() map[string]bool {
 	if v.Level != "" {
 		set[v.Level] = true
 	}
-	if v.Level == audienceCreator {
-		if v.Device {
+	switch v.Level {
+	case audienceCreator:
+		switch {
+		case v.Device:
 			set[audienceDevice] = true
-		} else {
+		case v.LeadDevice:
+			set[audienceLead] = true
+		default:
 			set[audienceNoDevice] = true
+		}
+	case audienceRead:
+		switch {
+		case v.LeadDevice:
+			set[audienceLead] = true
+		case v.NoDevice:
+			set[audienceNoDevice] = true
+		default:
+			set[audienceBotRead] = true
 		}
 	}
 	if v.Host {

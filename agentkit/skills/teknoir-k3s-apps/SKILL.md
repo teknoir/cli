@@ -222,8 +222,8 @@ At Act as me with device access the bot also has a device shell: `tnctl exec`, `
 `tnctl port-forward` reach another device, with risky commands waiting for the person's OK (skill
 `teknoir-platform`). Everything else in this skill applies to the bot's own computer only.
 <!-- /for -->
-<!-- for: none, read, nodevice -->
-The bot has no shell on a device and no `ssh`, `exec` or `port-forward` over Tunneling. Everything
+<!-- for: none, read, nodevice, devicelead -->
+You have no shell on a device and no `ssh`, `exec` or `port-forward` over Tunneling. Everything
 else in this skill applies to the bot's own computer only.
 <!-- /for -->
 <!-- for: person -->

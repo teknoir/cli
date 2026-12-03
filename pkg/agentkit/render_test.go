@@ -11,8 +11,11 @@ var renderViews = map[string]View{
 	"person":             {Person: true},
 	"bot none":           {Level: "none"},
 	"bot read":           {Level: "read"},
+	"bot read no device": {Level: "read", NoDevice: true},
+	"bot read with lead": {Level: "read", LeadDevice: true},
 	"bot creator":        {Level: "creator"},
 	"bot creator device": {Level: "creator", Device: true},
+	"bot creator lead":   {Level: "creator", LeadDevice: true},
 	"bot creator host":   {Level: "creator", Host: true},
 	"bot read host":      {Level: "read", Host: true},
 	"bot none with host": {Level: "none", Host: true},
@@ -44,15 +47,18 @@ func TestRenderUntagged(t *testing.T) {
 
 // TestRenderTokens: each token is kept exactly for the views whose audience it names.
 func TestRenderTokens(t *testing.T) {
-	tokens := []string{"person", "bot", "none", "read", "creator", "device", "nodevice", "host"}
+	tokens := []string{"person", "bot", "none", "read", "creator", "device", "nodevice", "devicelead", "botread", "host"}
 	want := map[string][]string{
 		"person":             {"person"},
 		"bot none":           {"bot", "none"},
-		"bot read":           {"bot", "read"},
+		"bot read":           {"bot", "read", "botread"},
+		"bot read no device": {"bot", "read", "nodevice"},
+		"bot read with lead": {"bot", "read", "devicelead"},
 		"bot creator":        {"bot", "creator", "nodevice"},
 		"bot creator device": {"bot", "creator", "device"},
+		"bot creator lead":   {"bot", "creator", "devicelead"},
 		"bot creator host":   {"bot", "creator", "nodevice", "host"},
-		"bot read host":      {"bot", "read", "host"},
+		"bot read host":      {"bot", "read", "botread", "host"},
 		"bot none with host": {"bot", "none", "host"},
 		"bot (no level)":     {"bot"},
 	}
@@ -118,7 +124,9 @@ func TestRenderNoDevice(t *testing.T) {
 	}{
 		{"creator without device", View{Level: "creator"}, "nodev\n"},
 		{"creator with device", View{Level: "creator", Device: true}, "dev\n"},
-		{"read, which has no device flag", View{Level: "read"}, ""},
+		{"creator below the bot's level", View{Level: "creator", LeadDevice: true}, ""},
+		{"read on a read bot", View{Level: "read"}, ""},
+		{"read on a bot without device access", View{Level: "read", NoDevice: true}, "nodev\n"},
 		{"read with the device flag set", View{Level: "read", Device: true}, ""},
 		{"person", View{Person: true}, ""},
 	}

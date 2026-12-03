@@ -284,13 +284,17 @@ const (
 	deviceUnattended = " Reads run; a change that needs the owner's OK is refused here (exit 6, unattended): report the exact command under Waiting. " + deviceNeverRules
 	// deviceNotEnabled is for a creator whose platform gives its bots no device access.
 	deviceNotEnabled = "Device commands (exec, logs, Ansible, port-forward) are not enabled for this bot on this platform: give the person the exact tnctl command."
-	// deviceReadOnly is for a bot that only reads.
+	// deviceReadOnly is for a bot that only reads: Act as me is the way to hands.
 	deviceReadOnly = "You cannot run commands on devices: give the person the exact `tnctl exec <device> -- <command>`; Act as me lets this bot run it."
+	// deviceNotAtLevel is for a reader below the bot's own level on a platform with device access: the
+	// bot already has Act as me, so the limit is the reader's level or tools.
+	deviceNotAtLevel = "Device commands are not yours to run at this level: the person, or a role whose level and tools allow it, runs them. Give the exact `tnctl exec <device> -- <command>` command; this bot already has Act as me with device access."
 )
 
 // deviceLine is the paragraph about device commands at a turn's level, or "" when there is nothing
-// to say. A routine without mayChange runs at read and nobody reads it: it gets no line.
-func deviceLine(level string, deviceAccess, unattended, mayChange bool) string {
+// to say. botRead is the bot's own level being read, where Act as me is the way to hands. A routine
+// without mayChange runs at read and nobody reads it: it gets no line.
+func deviceLine(level string, deviceAccess, unattended, mayChange, botRead bool) string {
 	level = levelOrNone(level)
 	if unattended && !mayChange {
 		return ""
@@ -305,7 +309,10 @@ func deviceLine(level string, deviceAccess, unattended, mayChange bool) string {
 		}
 		return deviceTools + deviceAttended
 	case "read":
-		return deviceReadOnly
+		if botRead {
+			return deviceReadOnly
+		}
+		return deviceNotAtLevel
 	}
 	return ""
 }
@@ -322,7 +329,7 @@ func leadDeviceLine(c *turnCouncil) string {
 	if level == tools.LevelCreator && !c.leadActs() {
 		return ""
 	}
-	return deviceLine(level, c.snap.DeviceAccess, c.unattended(), c.snap.MayChange)
+	return deviceLine(level, c.snap.DeviceAccess, c.unattended(), c.snap.MayChange, c.botLevel == "read")
 }
 
 // roleDeviceLine is a member's device paragraph: only a member the turn offers run_tnctl at creator
@@ -331,18 +338,24 @@ func roleDeviceLine(c *turnCouncil, r *runRole) string {
 	if c == nil || c.snap == nil || r == nil || r.runLevel != tools.LevelCreator || !slices.Contains(r.Tools, toolRunTnctl) {
 		return ""
 	}
-	return deviceLine(r.runLevel, c.snap.DeviceAccess, c.unattended(), c.snap.MayChange)
+	return deviceLine(r.runLevel, c.snap.DeviceAccess, c.unattended(), c.snap.MayChange, c.botLevel == "read")
 }
 
 // kitView is the kit as r reads it this turn: its run level, the hub's device access, and root on
 // this bot's own computer when the turn offers r run_host. Device access follows the tool that runs
 // the commands: run_tnctl for a role, its own shell for the Coder. A nil council is no council: no
 // host and no device.
+//
+// A reader that runs no device command is told so, not that the platform lacks device access: when
+// the platform gives the bot device access and the bot itself is at Act as me, the reader gets the
+// devicelead words (the lead, another member that may act, or the person runs the command); the
+// "not enabled on this platform" words are for a platform whose device access is off.
 func (c *turnCouncil) kitView(r *runRole) agentkit.View {
 	level, host, device := "none", false, false
 	if r != nil {
 		level = r.runLevel
 	}
+	leadDevice, noDevice := false, false
 	if c != nil && c.snap != nil {
 		if r != nil && r.Runtime == runtimeCoder {
 			// The Coder runs tnctl in its own shell, not through run_tnctl: its level and the
@@ -352,8 +365,20 @@ func (c *turnCouncil) kitView(r *runRole) agentkit.View {
 			device = c.snap.DeviceAccess && r != nil && r.runLevel == tools.LevelCreator && slices.Contains(r.Tools, toolRunTnctl)
 		}
 		host = c.snap.HostAccess && r != nil && r.runLevel == tools.LevelCreator && slices.Contains(r.Tools, toolRunHost)
+		if level == tools.LevelCreator || level == "read" {
+			if c.snap.DeviceAccess {
+				// The bot acts as its creator with device access: a reader that runs no device
+				// command here is limited by its own level or tools, not by the platform.
+				leadDevice = !device && c.botLevel == tools.LevelCreator
+			} else if level == "read" {
+				// At creator, nodevice is the creator's own token.
+				noDevice = true
+			}
+		}
 	}
-	return kitViewFor(level, host, device)
+	v := kitViewFor(level, host, device)
+	v.LeadDevice, v.NoDevice = leadDevice, noDevice
+	return v
 }
 
 // leadParagraphs are the paragraphs the lead's two prompts share at their head.

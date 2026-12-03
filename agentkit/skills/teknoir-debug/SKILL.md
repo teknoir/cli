@@ -254,8 +254,12 @@ exit code. The Code column gives the platform's name for reference.
 | `device_error` | 502 | 1 | the read failed on the robot | retry once; then a person |
 | `timeout` | 504 | 4 | the read took too long | retry once with a smaller tail |
 
-<!-- for: person, none, read, nodevice -->
+<!-- for: person, none, botread, nodevice -->
 When a row sends you to `tnctl logs`, a person runs `tnctl logs` from their computer.
+<!-- /for -->
+<!-- for: devicelead -->
+When a row sends you to `tnctl logs`, the lead or another member that may act runs it, or the person:
+give the exact `tnctl logs` command.
 <!-- /for -->
 <!-- for: device -->
 When a row sends you to `tnctl logs`, run it yourself: `tnctl logs <robot> <resource|pod> --tail N`.
@@ -316,9 +320,10 @@ physical check.
 | `disk`, `node-pressure`, or anything needing `df`, `journalctl` or `kube-system` | needs a shell on the device | run it yourself: `tnctl exec --root <device> -- df -h /`, `tnctl logs <device> <resource>` |
 <!-- /for -->
 
-<!-- for: person, none, read, nodevice -->
-Person-only tools, with the exact command. They run over WireGuard, and a bot at Off, Read only or
-without device access is refused them (exit 6):
+<!-- for: person, none, read, nodevice, devicelead -->
+Person-only tools, with the exact command. They run over WireGuard, and a reader without a device
+shell here (Off, Read only, below the bot's own level, or without device access) is refused them
+(exit 6):
 
 ```bash
 tnctl ssh <device>                                   # a shell on the robot
@@ -339,8 +344,9 @@ tnctl wg status <device>                             # is the tunnel up, and whe
 Root reads run at once; root changes wait for the person's OK (exit 10: run the same command again to
 keep waiting).
 <!-- /for -->
-<!-- for: none, read, nodevice -->
-A bot has `tnctl inspect logs` instead of `tnctl logs`, and nothing instead of `ssh` and `exec`.
+<!-- for: none, read, nodevice, devicelead -->
+At this level you have `tnctl inspect logs` instead of `tnctl logs`, and nothing instead of `ssh` and
+`exec`.
 <!-- /for -->
 <!-- for: person -->
 A bot at Off, Read only or without device access has `tnctl inspect logs` instead of `tnctl logs`, and
@@ -415,9 +421,9 @@ own bash is fine) and needs jq 1.6 or newer.
 - At `read`, `inspect` is refused because it needs `creator` ("Act as me"). Use the fleet API's
   problems, Prometheus and the MQTT event stream instead, and tell the person what to check in the
   portal.
-<!-- for: none, read, nodevice -->
-- A bot without device access has no device shell and no WireGuard: it never turns a Shell on, never
-  runs `exec`, and never reads the robot's files. When a fix needs one, hand it over.
+<!-- for: none, read, nodevice, devicelead -->
+- Without a device shell here there is no WireGuard: never turn a Shell on, never run `exec`, and never
+  read the robot's files. When a fix needs one, hand it over.
 <!-- /for -->
 <!-- for: person -->
 - A bot without device access has no device shell and no WireGuard: it never turns a Shell on, never
@@ -435,9 +441,9 @@ own bash is fine) and needs jq 1.6 or newer.
 
 ## Safety
 
-<!-- for: person, none, read, nodevice -->
+<!-- for: person, none, read, nodevice, devicelead -->
 - Everything here is a read. Never run `tnctl exec`, `tnctl logs`, `tnctl ssh` or turn a Shell on; give
-  the person the command.
+  the command to the person or to a role that may run it.
 <!-- /for -->
 <!-- for: device -->
 - Everything here is a read. `tnctl exec` with a read command, `tnctl logs` and `tnctl wg status` you

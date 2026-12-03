@@ -658,6 +658,46 @@ func TestApprovalWaitHostApprovedIsFinal(t *testing.T) {
 	}
 }
 
+// A device approval has its own texts in "approval wait": still pending, run the same device command
+// again (never "approval wait"); approved, run it again now. The command's own exit-10 help says so.
+func TestApprovalWaitDeviceApproval(t *testing.T) {
+	// Still pending at the timeout: the device protocol, not the platform write's.
+	p := newBotAPI(t)
+	p.on("GET", "/council/approvals/apr_d", 200, `{"id":"apr_d","kind":"device","state":"pending","live":true,"summary":"exec df -h on scout"}`)
+	e := botEnv(t, p)
+	t.Setenv("TNCTL_APPROVAL_WAIT", "50ms")
+	_, _, err := approvalArgs(t, e, "wait", "apr_d")
+	if c := exitCodeOf(err); c != codeWaiting {
+		t.Fatalf("exit %d (%v)", c, err)
+	}
+	for _, want := range []string{"same device command again", "do not use tnctl approval wait for it"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the pending device approval lacks %q: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), `Run "tnctl approval wait`) {
+		t.Errorf("the pending device approval tells the model to keep waiting with approval wait: %v", err)
+	}
+
+	// Approved: the same device command, sent again, is what runs.
+	p2 := newBotAPI(t)
+	p2.on("GET", "/council/approvals/apr_d", 200, `{"id":"apr_d","kind":"device","state":"approved","live":true,"summary":"exec df -h on scout"}`)
+	e2 := botEnv(t, p2)
+	t.Setenv("TNCTL_APPROVAL_WAIT", "1h")
+	_, _, err = approvalArgs(t, e2, "wait", "apr_d")
+	if c := exitCodeOf(err); c != codeWaiting || err.Error() != "Approved: run the same device command again now; it runs once." {
+		t.Errorf("exit %d: %v", exitCodeOf(err), err)
+	}
+
+	// The command's own help names the device step.
+	if long := newApprovalCmd(e2).Long; !strings.Contains(long, "the same device\n      command for a device one") {
+		t.Errorf("the approval help does not name the device step:\n%s", long)
+	}
+	if long := newApprovalWaitCmd(e2).Long; !strings.Contains(long, "For a device approval, run the\nsame device command again") {
+		t.Errorf("approval wait's help does not name the device step:\n%s", long)
+	}
+}
+
 // The hub keeps a host command's exit code in status and its output in body: "approval wait"
 // prints them as the command's own answer.
 func TestApprovalWaitHostResultStatusAndBody(t *testing.T) {

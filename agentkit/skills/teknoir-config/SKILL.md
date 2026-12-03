@@ -114,7 +114,7 @@ Always in this order:
    only;
 <!-- /for -->
    `off` takes `published` or `applied` only).
-<!-- for: none, read, nodevice -->
+<!-- for: none, read, nodevice, devicelead -->
    `applied` and `ready` need a device shell and are refused for you: use `--wait=published`.
 <!-- /for -->
    Or, after `set`, `unset`, `delete`, `on`, `off`,
@@ -360,12 +360,13 @@ In bot mode everything here works the same, with these differences. Read `.bot.a
   `--wait` means `ready` (`applied` for `off`), and is fine. At Read only none of them works: use
   `--wait=published`.
 <!-- /for -->
-<!-- for: none, read, nodevice -->
-- Only `--wait=published` works: `applied` and `ready` read the robot over a device shell, which a bot
-  without device access does not have. A bare `--wait` means `ready` (`applied` for `off`), so it is refused
-  too, with exit 6 **before anything is written** (`a TeknoirBot cannot run commands on devices:
-  --wait=<level> needs a device shell; use --wait=published`). `config wait` defaults to `--for ready`:
-  always pass `--for published`.
+<!-- for: none, read, nodevice, devicelead -->
+- Only `--wait=published` works: `applied` and `ready` read the robot over a device shell, which this
+  bot has no way to open here. A bare `--wait` means `ready` (`applied` for `off`), so it is refused
+  too, **before anything is written**. The refusal is not one fixed message: in a council turn the
+  device check's own answer is printed (exit 6: device access off, or this level not allowed), and
+  outside a turn tnctl exits 2 (`device commands run only inside a council turn`). Branch on the
+  exit code, never on the text. `config wait` defaults to `--for ready`: always pass `--for published`.
 <!-- /for -->
 <!-- for: person -->
 - `config wait` defaults to `--for ready`: without device access a bot passes `--for published`.

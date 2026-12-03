@@ -42,6 +42,7 @@ var ProcessStart time.Time
 // returns for a 428 with an approval body that is not yet decided.
 type ApprovalPending struct {
 	ID        string
+	Kind      string // platform, host or device; "" when the 428 body carried none
 	Live      bool
 	Summary   string
 	Reason    string
@@ -54,6 +55,12 @@ type ApprovalPending struct {
 func (e *ApprovalPending) Error() string {
 	summary := e.summary()
 	if e.Live {
+		if e.Kind == "device" {
+			// A device approval is not a stored write the platform runs: the same device command,
+			// sent again, is what keeps waiting and what runs once the person approves.
+			return "Waiting for the person's OK on approval " + e.ID + ": " + summary +
+				". Run the same device command again (tnctl exec, logs, ansible, ...) to keep waiting; do not use tnctl approval wait for it."
+		}
 		return "Waiting for the person's OK on approval " + e.ID + ": " + summary +
 			`. Run "tnctl approval wait ` + e.ID + `" to keep waiting; do not run the command again.`
 	}
@@ -88,12 +95,19 @@ func (e *ApprovalDeclined) Error() string {
 	return "The person said no to approval " + e.ID + " (" + summary + ")."
 }
 
-// ApprovalApproved is a host approval the person approved. The bot's computer runs the command when
-// the same host command is asked again, once, so the wait ends at the approval.
-type ApprovalApproved struct{ ID string }
+// ApprovalApproved is a host or device approval the person approved. The bot's computer runs a host
+// command, and a device command runs from the same check sent again, once: so the wait ends at the
+// approval.
+type ApprovalApproved struct {
+	ID   string
+	Kind string // host or device
+}
 
 // Error is what tnctl prints: the one step that runs the command.
 func (e *ApprovalApproved) Error() string {
+	if e.Kind == "device" {
+		return "Approved: run the same device command again now; it runs once."
+	}
 	return `Approved: run the same "tnctl host run" again now; it runs once.`
 }
 
@@ -159,7 +173,7 @@ func (r *ApprovalResult) RawBody() json.RawMessage { return rawResultBody(r.Body
 // Approval is one approval as the bot API's GET /council/approvals/<id> shows it.
 type Approval struct {
 	ID        string          `json:"id"`
-	Kind      string          `json:"kind"` // platform or host
+	Kind      string          `json:"kind"` // platform, host or device
 	State     string          `json:"state"`
 	Live      bool            `json:"live"`
 	ExpiresAt Time            `json:"expiresAt"`
@@ -177,6 +191,7 @@ func parseApprovalPending(body []byte) (*ApprovalPending, bool) {
 		Error    *struct{ Name, Message string } `json:"error"`
 		Approval *struct {
 			ID        string `json:"id"`
+			Kind      string `json:"kind"`
 			Live      bool   `json:"live"`
 			ExpiresAt Time   `json:"expiresAt"`
 			Summary   string `json:"summary"`
@@ -188,6 +203,7 @@ func parseApprovalPending(body []byte) (*ApprovalPending, bool) {
 	}
 	p := &ApprovalPending{
 		ID:        v.Approval.ID,
+		Kind:      v.Approval.Kind,
 		Live:      v.Approval.Live,
 		Summary:   cleanMessage(v.Approval.Summary),
 		Reason:    cleanMessage(v.Approval.Reason),
@@ -331,7 +347,7 @@ func (f *Fleet) approvalOutcome(method, heldURL string, v *Approval) (bool, json
 		// answers with a grant and approval.state=executing. A platform write is approved and then
 		// executed by the hub, which is the answer to wait for.
 		if v.Kind == "host" || v.Kind == "device" {
-			return true, nil, &ApprovalApproved{ID: v.ID}
+			return true, nil, &ApprovalApproved{ID: v.ID, Kind: v.Kind}
 		}
 	case "executing":
 		// A device approval's command is already running (the same command, from another ask):
@@ -369,7 +385,7 @@ func (f *Fleet) approvalOutcome(method, heldURL string, v *Approval) (bool, json
 func pendingOf(id string, v *Approval) *ApprovalPending {
 	p := &ApprovalPending{ID: id}
 	if v != nil {
-		p = &ApprovalPending{ID: v.ID, Live: v.Live, Summary: cleanMessage(v.Summary), Reason: cleanMessage(v.Reason), ExpiresAt: v.ExpiresAt}
+		p = &ApprovalPending{ID: v.ID, Kind: v.Kind, Live: v.Live, Summary: cleanMessage(v.Summary), Reason: cleanMessage(v.Reason), ExpiresAt: v.ExpiresAt}
 	}
 	return p
 }

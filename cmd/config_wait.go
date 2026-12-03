@@ -77,7 +77,9 @@ func (f *waitFlags) level() (waitLevel, error) {
 	if err != nil {
 		return l, err
 	}
-	if l != waitNone {
+	// Only applied and ready carry their seconds to the device check (contract 1.3): a published
+	// wait polls the platform alone, and has no bot cap.
+	if l == waitApplied || l == waitReady {
 		if err := botWaitTimeout(f.timeout); err != nil {
 			return waitNone, err
 		}
@@ -339,8 +341,17 @@ func configWaitDescriptor(target string, level waitLevel) string {
 // prepare runs before the write: for applied and ready it records what the device has now, so
 // that "a new helm Job" can be told from the old one. It fails before anything is written when the
 // device cannot be reached.
+//
+// A bot's prepare does nothing: its device check mints a grant whose TTL (the check's seconds plus a
+// minute) does not cover a write the platform may hold for an approval for minutes. The check runs
+// when the wait actually starts, after the write has returned, as the pure `config wait` does, and
+// with the same limit; like that wait it runs without a baseline (a succeeded helm Job counts as
+// applied).
 func (w *waiter) prepare(ctx context.Context, ids []string) error {
 	if w.level != waitApplied && w.level != waitReady {
+		return nil
+	}
+	if on, _, _, _ := botEnabled(); on {
 		return nil
 	}
 	ctx = w.interruptible(ctx)

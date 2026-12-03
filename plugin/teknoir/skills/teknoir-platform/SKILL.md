@@ -284,8 +284,6 @@ with these differences.
 | `none` | Off | No platform route at all. Every read and write is refused. |
 | `read` | Read only | Reads: robots, devices, types, fleets, config, overview, problems, Prometheus, MQTT stream. Writes, `inspect` and `config promote` (it returns secrets as typed) are refused. |
 | `creator` | Act as me | The creator's rights inside the bot's unit, with the risky steps waiting for the person's OK (below). |
-| `.bot.access` | UI label | What works |
-|---|---|---|
 | `creator`, with device access | Act as me | The same, and device commands: `exec`, `logs`, `port-forward`, `wg status`, `ansible*` run with the creator's live rights, and a risky one waits for the person's OK. |
 | `creator`, device access off | Act as me | The same; device access is not enabled on this platform yet, so device commands stay the person's. |
 

@@ -51,8 +51,9 @@ Exit codes:
   6   the platform refused the write (401, 403)
   8   the stored write conflicted (409)
   9   too many requests (429)
-  10  waiting for a person's OK: the approval is still pending, or (a host command) approved:
-      run the same "tnctl host run" again
+  10  waiting for a person's OK: the approval is still pending, or (a host or device command)
+      approved: run the same command again — "tnctl host run" for a host command, the same device
+      command for a device one
   11  the person said no (now, or to the same write a moment ago), or the approval expired
 
 A failed write exits with the code of its stored status: 3, 5, 6, 8, 9, or 1.
@@ -206,8 +207,12 @@ func newApprovalWaitCmd(e *cliEnv) *cobra.Command {
 
 The bot polls the approval every 2s until it is decided or the wait is over: 100s by default,
 counted from the start of this tnctl; $TNCTL_APPROVAL_WAIT sets it (a Go duration; 0 does not wait)
-and --timeout overrides both, up to 20m. When it is approved, the platform runs the stored write
-itself and its result is printed; the bot exits with the write's status. Still pending is exit 10;
+and --timeout overrides both, up to 20m. When a platform write is approved, the platform runs the
+stored write itself and its result is printed; the bot exits with the write's status.
+
+A host approval and a device approval run nothing here: the same command, sent again once it is
+approved, is what runs, so the wait ends at the approval (exit 10). For a device approval, run the
+same device command again — do not use "tnctl approval wait" for it. Still pending is exit 10;
 denied or expired is exit 11.`,
 		Example: `  tnctl approval wait apr_01JABCDEF
   tnctl approval wait apr_01JABCDEF --timeout 10m`,

@@ -293,8 +293,9 @@ admin right, or a physical check.
 |---|---|---|
 | `disk`, `node-pressure`, or anything needing `df`, `journalctl` or `kube-system` | needs a shell on the device | `tnctl exec <robot> -- df -h /`, `tnctl logs <robot> <resource>` |
 
-Person-only tools, with the exact command. They run over WireGuard, and a bot at Off, Read only or
-without device access is refused them (exit 6):
+Person-only tools, with the exact command. They run over WireGuard, and a reader without a device
+shell here (Off, Read only, below the bot's own level, or without device access) is refused them
+(exit 6):
 
 ```bash
 tnctl ssh <device>                                   # a shell on the robot
@@ -366,7 +367,7 @@ own bash is fine) and needs jq 1.6 or newer.
 ## Safety
 
 - Everything here is a read. Never run `tnctl exec`, `tnctl logs`, `tnctl ssh` or turn a Shell on; give
-  the person the command.
+  the command to the person or to a role that may run it.
 - Never print a device login, a bot key, a token or a password. Logs and events are redacted by the
   platform, but the redaction is not a guarantee: quote only the lines you need, never a whole log.
 - Never call a device's `credentials` route, and never publish to `/devices/<device>/config`,
