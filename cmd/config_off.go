@@ -719,8 +719,14 @@ func impactWarnings(impacts []api.OffImpact) []string {
 // prepareOffOn runs before an off or on write: for applied and ready it makes sure the robot is
 // reachable before anything is written, and takes the baseline of the HelmCharts (so that a new
 // helm Job can be told from the old one).
+//
+// A bot's prepare does nothing (contract 1.3, X0): the write may be held for an approval longer than
+// a grant minted now would live, so the check runs when the wait starts, after the write returns.
 func (w *waiter) prepareOffOn(ctx context.Context, helmIDs []string) error {
 	if w.level != waitApplied && w.level != waitReady {
+		return nil
+	}
+	if on, _, _, _ := botEnabled(); on {
 		return nil
 	}
 	ctx = w.interruptible(ctx)

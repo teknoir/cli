@@ -379,3 +379,257 @@ func TestBotPublishedWaitTakesZeroTimeout(t *testing.T) {
 		t.Fatalf("--timeout 0: %v\n%s", err, errs)
 	}
 }
+
+// ---------- X0: the other pre-write helpers ----------
+//
+// config off, config off --app, config remove and config add each had a pre-write device check of
+// their own. Like waiter.prepare before C6, they must not mint a grant before a write the platform
+// may hold for an approval longer than the grant lives: the check comes from the wait, after the
+// write and its approval, with the wait's own seconds.
+
+// botScoutView points a fixture view at the bot's own robot.
+func botScoutView(v *api.ConfigTargetView) *api.ConfigTargetView {
+	v.Target = api.ConfigTargetRef{Kind: "robot", Name: "scout", Device: "scout", Robot: "scout"}
+	return v
+}
+
+// botHeldWrite is the 428 of a write the platform holds for a person's OK.
+const botHeldWrite = `{"error":{"name":"ApprovalRequired","message":"the person must approve this"},"approval":{"id":"apr_1","live":true,"summary":"held for the person"}}`
+
+// botGrant is the device check's allow answer.
+const botGrant = `{"decision":"allow","class":"read","grant":{"token":"tbg_a","expiresAt":1,"devices":["scout"],"root":true}}`
+
+// botHeldApproval answers the approval polls of a held write: pending for two polls, then done with
+// body as the write's stored result. It returns the poll count.
+func botHeldApproval(t *testing.T, p *botAPI, body string) *int {
+	t.Helper()
+	polls := 0
+	p.onFunc("GET", "/council/approvals/apr_1", func(rec) (int, string) {
+		polls++
+		if polls < 3 {
+			return 200, `{"id":"apr_1","kind":"platform","state":"pending","live":true,"summary":"held for the person"}`
+		}
+		return 200, `{"id":"apr_1","kind":"platform","state":"done","live":true,"decidedBy":"anders","result":{"status":200,"by":"hub","body":` + strconvQuote(body) + `}}`
+	})
+	return &polls
+}
+
+// botCheckAfterWrite asserts that the one device check came after the write write picks out of the
+// requests and after the last approval poll, and that it carried the wait's own seconds.
+func botCheckAfterWrite(t *testing.T, p *botAPI, write func(rec) bool, seconds int) {
+	t.Helper()
+	p.mu.Lock()
+	firstWrite, firstCheck, lastPoll := -1, -1, -1
+	for i, r := range p.reqs {
+		if r.Method == "POST" && r.Path == "/council/device/check" && firstCheck < 0 {
+			firstCheck = i
+			continue
+		}
+		if firstWrite < 0 && write(r) {
+			firstWrite = i
+		}
+		if r.Method == "GET" && strings.HasPrefix(r.Path, "/council/approvals/") {
+			lastPoll = i
+		}
+	}
+	p.mu.Unlock()
+	if firstCheck < 0 {
+		t.Fatal("the wait never checked the device")
+	}
+	if firstWrite < 0 {
+		t.Fatal("the held write was never sent")
+	}
+	if lastPoll < 0 {
+		t.Fatal("the write was not held for an approval")
+	}
+	if firstCheck < firstWrite || firstCheck < lastPoll {
+		t.Errorf("the device check (request %d) came before the write (%d) or its approval (%d)", firstCheck, firstWrite, lastPoll)
+	}
+	checks := p.seen("POST", "/council/device/check")
+	if len(checks) != 1 {
+		t.Fatalf("%d device checks, want one", len(checks))
+	}
+	if req := checkBody(t, checks[0]); req.Verb != "config-wait" || req.Seconds != seconds {
+		t.Errorf("the wait's check: %+v, want config-wait with the wait's own %ds", req, seconds)
+	}
+}
+
+// botGoneDevice answers the probes of a helm item that is on the robot at the first probe and gone
+// from the second. The probe's script names the release, so a mismatch is caught here.
+func botGoneDevice(t *testing.T, release, targetNS string) *fakeExec {
+	t.Helper()
+	probes := 0
+	return &fakeExec{run: func(script string) (execResult, error) {
+		probes++
+		if !strings.Contains(script, release) || !strings.Contains(script, targetNS) {
+			t.Errorf("probe script: %s", script)
+		}
+		if probes == 1 {
+			return execResult{Stdout: sectionMark + "obj\nhelmchart.helm.cattle.io/" + release + "\n" +
+				sectionMark + "release\nsecret/sh.helm.release.v1." + release + ".v1\n"}, nil
+		}
+		return execResult{Stdout: sectionMark + "obj\n\n" + sectionMark + "release\nNo resources found in " + targetNS + " namespace.\n" +
+			sectionMark + "deletejob\n" + `{"metadata":{"name":"helm-delete-` + release + `"},"status":{"conditions":[{"type":"Complete","status":"True"}],"succeeded":1}}` + "\n"}, nil
+	}}
+}
+
+// X0: config off <item> --wait=applied.
+func TestBotConfigOffWaitsForItsGrantAfterTheWrite(t *testing.T) {
+	p := newBotAPI(t)
+	e := botEnv(t, p)
+	botTurnEnv(t)
+	capturePterm(t)
+
+	p.on("GET", "/fleet/teknoir-demo/config/scout", 200, jsonOf(t, botScoutView(offView(api.StateOff, true))))
+	p.onFunc("PATCH", "/fleet/teknoir-demo/config/scout/overrides/resource", func(r rec) (int, string) {
+		if strings.Contains(r.Query, "dryRun=1") {
+			return 200, offWrite(nbID, true, false, offImpact(""))
+		}
+		return 428, botHeldWrite
+	})
+	polls := botHeldApproval(t, p, offWrite(nbID, false, false, offImpact("")))
+	p.on("POST", "/council/device/check", 200, botGrant)
+	e.newExec = func(context.Context, string, string, string) (deviceExec, error) {
+		return botGoneDevice(t, "notebook", "notebook-ns"), nil
+	}
+
+	_, errs, err := runCLI(t, e, "config", "off", "scout", nbID, "--wait=applied", "--timeout", "1m")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if *polls < 3 {
+		t.Fatalf("the write was not held for the approval: %d polls", *polls)
+	}
+	if !strings.Contains(errs, "applied after") {
+		t.Errorf("the wait did not reach applied:\n%s", errs)
+	}
+	botCheckAfterWrite(t, p, func(r rec) bool {
+		return r.Method == "PATCH" && r.Path == "/fleet/teknoir-demo/config/scout/overrides/resource" && !strings.Contains(r.Query, "dryRun=1")
+	}, 60)
+}
+
+// X0: config off --app <app> --wait=applied.
+func TestBotConfigOffAppWaitsForItsGrantAfterTheWrite(t *testing.T) {
+	p := newBotAPI(t)
+	e := botEnv(t, p)
+	botTurnEnv(t)
+	capturePterm(t)
+
+	p.on("GET", "/fleet/teknoir-demo/config/scout", 200, jsonOf(t, botScoutView(offView(api.StateOff, true))))
+	p.onFunc("PATCH", "/fleet/teknoir-demo/config/scout/overrides/application/off", func(r rec) (int, string) {
+		if strings.Contains(r.Query, "dryRun=1") {
+			return 200, appOffAnswer(true, "")
+		}
+		return 428, botHeldWrite
+	})
+	polls := botHeldApproval(t, p, appOffAnswer(false, ""))
+	p.on("POST", "/council/device/check", 200, botGrant)
+	e.newExec = func(context.Context, string, string, string) (deviceExec, error) {
+		return botGoneDevice(t, "notebook", "notebook-ns"), nil
+	}
+
+	_, errs, err := runCLI(t, e, "config", "off", "scout", "--app", "apps/mock-vision", "--wait=applied", "--timeout", "1m")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if *polls < 3 {
+		t.Fatalf("the write was not held for the approval: %d polls", *polls)
+	}
+	if !strings.Contains(errs, "applied after") {
+		t.Errorf("the wait did not reach applied:\n%s", errs)
+	}
+	botCheckAfterWrite(t, p, func(r rec) bool {
+		return r.Method == "PATCH" && r.Path == "/fleet/teknoir-demo/config/scout/overrides/application/off" && !strings.Contains(r.Query, "dryRun=1")
+	}, 60)
+}
+
+// X0: config remove --wait=applied.
+func TestBotConfigRemoveWaitsForItsGrantAfterTheWrite(t *testing.T) {
+	p := newBotAPI(t)
+	e := botEnv(t, p)
+	botTurnEnv(t)
+	capturePterm(t)
+
+	// The hash before the delete, then the config published without the item.
+	gets := 0
+	p.onFunc("GET", "/fleet/teknoir-demo/config/scout", func(rec) (int, string) {
+		gets++
+		v := localView(false)
+		if gets > 1 {
+			v = localView(true)
+		}
+		return 200, jsonOf(t, botScoutView(v))
+	})
+	p.onFunc("DELETE", "/fleet/teknoir-demo/config/scout/local", func(r rec) (int, string) {
+		if strings.Contains(r.Query, "dryRun=1") {
+			return 200, removedBody(llmID, true, "")
+		}
+		return 428, botHeldWrite
+	})
+	polls := botHeldApproval(t, p, removedBody(llmID, false, ""))
+	p.on("POST", "/council/device/check", 200, botGrant)
+	e.newExec = func(context.Context, string, string, string) (deviceExec, error) {
+		return botGoneDevice(t, "local-llm", "llm-ns"), nil
+	}
+
+	_, errs, err := runCLI(t, e, "config", "remove", "scout", llmID, "--wait=applied", "--timeout", "1m")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if *polls < 3 {
+		t.Fatalf("the write was not held for the approval: %d polls", *polls)
+	}
+	if !strings.Contains(errs, "applied after") {
+		t.Errorf("the wait did not reach applied:\n%s", errs)
+	}
+	botCheckAfterWrite(t, p, func(r rec) bool {
+		return r.Method == "DELETE" && r.Path == "/fleet/teknoir-demo/config/scout/local" && !strings.Contains(r.Query, "dryRun=1")
+	}, 60)
+}
+
+// X0: config add --wait=applied.
+func TestBotConfigAddWaitsForItsGrantAfterTheWrite(t *testing.T) {
+	p := newBotAPI(t)
+	e := botEnv(t, p)
+	botTurnEnv(t)
+	capturePterm(t)
+
+	// The hash before the add, then the config with the item.
+	gets := 0
+	p.onFunc("GET", "/fleet/teknoir-demo/config/scout", func(rec) (int, string) {
+		gets++
+		h := "h1"
+		if gets > 1 {
+			h = "h2"
+		}
+		return 200, jsonOf(t, botScoutView(addedView(h, true)))
+	})
+	p.on("PUT", "/fleet/teknoir-demo/config/scout/local", 428, botHeldWrite)
+	p.on("GET", "/fleet/teknoir-demo/config/scout/resource", 200, renderedDetail(stampV2, 1))
+	polls := botHeldApproval(t, p, writeResult(whoamiID, "replace", false, storedDeployment("whoami", "traefik/whoami:v1.11.0", stampV2, 1), nil))
+	p.on("POST", "/council/device/check", 200, botGrant)
+	probes := 0
+	e.newExec = func(context.Context, string, string, string) (deviceExec, error) {
+		return &fakeExec{run: func(script string) (execResult, error) {
+			probes++
+			if probes == 1 {
+				return execResult{Stdout: probeOutput(map[string]string{"obj": "", "pods": "{}"})}, nil
+			}
+			return execResult{Stdout: probeOutput(map[string]string{"obj": deployOnDevice(stampV2, 2, 2, 1, 0, 0), "pods": "{}"})}, nil
+		}}, nil
+	}
+
+	_, errs, err := runCLI(t, e, "config", "add", "scout", "-f", tempFile(t, "w.yaml", whoamiYAML), "--replace", "--wait=applied", "--timeout", "1m")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if *polls < 3 {
+		t.Fatalf("the write was not held for the approval: %d polls", *polls)
+	}
+	if !strings.Contains(errs, "applied after") {
+		t.Errorf("the wait did not reach applied:\n%s", errs)
+	}
+	botCheckAfterWrite(t, p, func(r rec) bool {
+		return r.Method == "PUT" && r.Path == "/fleet/teknoir-demo/config/scout/local"
+	}, 60)
+}

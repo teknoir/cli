@@ -48,9 +48,11 @@ func pendingCheck(p *botAPI) {
 
 // ---------- 1. config off|on|add|remove --wait keeps the check's answer ----------
 
-// A device check's refusal or pending approval before the change is the command's own answer, with
-// its exit code and its exact text, never "cannot check the robot before the change" at exit 1.
-func TestConfigWaitPreparesKeepTheCheckAnswer(t *testing.T) {
+// A device check's refusal or pending approval during the wait is the command's own answer, with its
+// exit code and its exact text, never "cannot check the robot" at exit 1. In bot mode the check runs
+// after the write (contract 1.3), so each fixture lets the write and the published wait go through
+// and answers the check the wait takes.
+func TestConfigWaitKeepsTheCheckAnswer(t *testing.T) {
 	manifest := filepath.Join(t.TempDir(), "cm.yaml")
 	if err := os.WriteFile(manifest, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: settings\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -60,11 +62,56 @@ func TestConfigWaitPreparesKeepTheCheckAnswer(t *testing.T) {
 	cases := []struct {
 		name string
 		args []string
+		// set serves the write and the views that reach the wait's device check.
+		set func(t *testing.T, p *botAPI)
 	}{
-		{"off", []string{"config", "off", "vision-station-01", nbID, "--wait=applied"}},
-		{"on", []string{"config", "on", "vision-station-01", nbID, "--wait=applied"}},
-		{"add", []string{"config", "add", "vision-station-01", "-f", manifest, "--wait=applied"}},
-		{"remove", []string{"config", "remove", "vision-station-01", llmID, "--wait=applied"}},
+		{"off", []string{"config", "off", "vision-station-01", nbID, "--wait=applied"}, func(t *testing.T, p *botAPI) {
+			p.on("GET", "/fleet/teknoir-demo/config/vision-station-01", 200, jsonOf(t, offView(api.StateOff, true)))
+			p.onFunc("PATCH", "/fleet/teknoir-demo"+patchPath, func(r rec) (int, string) {
+				return 200, offWrite(nbID, strings.Contains(r.Query, "dryRun=1"), false, offImpact(""))
+			})
+		}},
+		{"on", []string{"config", "on", "vision-station-01", nbID, "--wait=applied"}, func(t *testing.T, p *botAPI) {
+			p.on("GET", "/fleet/teknoir-demo/config/vision-station-01", 200, jsonOf(t, offView(api.StateActive, false)))
+			p.onFunc("PATCH", "/fleet/teknoir-demo"+patchPath, func(r rec) (int, string) {
+				return 200, offWrite(nbID, false, false, offImpact(""))
+			})
+			p.on("GET", "/fleet/teknoir-demo/config/vision-station-01/resource", 200, "{}")
+		}},
+		{"add", []string{"config", "add", "vision-station-01", "-f", manifest, "--wait=applied"}, func(t *testing.T, p *botAPI) {
+			// The hash before the add, then the config with the ConfigMap in the local layer.
+			gets := 0
+			p.onFunc("GET", "/fleet/teknoir-demo/config/vision-station-01", func(rec) (int, string) {
+				gets++
+				v := addedView("h1", false)
+				if gets > 1 {
+					v = addedView("h2", false)
+					cm := api.FleetConfigResource{Identity: "ConfigMap-settings-default", Kind: "ConfigMap", Name: "settings",
+						Namespace: "default", Layer: api.LayerLocal, Source: "backstage", Status: "winner"}
+					v.Configuration.Resources = append(v.Configuration.Resources, cm)
+					v.Configuration.Effective = append(v.Configuration.Effective, cm)
+				}
+				return 200, jsonOf(t, v)
+			})
+			p.on("PUT", "/fleet/teknoir-demo"+addPath, 200, writeResult("ConfigMap/default/settings", "create", false,
+				map[string]any{"kind": "ConfigMap", "metadata": map[string]any{"name": "settings", "namespace": "default"}}, nil))
+			p.on("GET", "/fleet/teknoir-demo/config/vision-station-01/resource", 200, "{}")
+		}},
+		{"remove", []string{"config", "remove", "vision-station-01", llmID, "--wait=applied"}, func(t *testing.T, p *botAPI) {
+			// The hash before the delete, then the config published without the item.
+			gets := 0
+			p.onFunc("GET", "/fleet/teknoir-demo/config/vision-station-01", func(rec) (int, string) {
+				gets++
+				v := localView(false)
+				if gets > 1 {
+					v = localView(true)
+				}
+				return 200, jsonOf(t, v)
+			})
+			p.onFunc("DELETE", "/fleet/teknoir-demo"+removePath, func(r rec) (int, string) {
+				return 200, removedBody(llmID, strings.Contains(r.Query, "dryRun=1"), "")
+			})
+		}},
 	}
 	for _, c := range cases {
 		for _, ans := range []struct {
@@ -78,12 +125,8 @@ func TestConfigWaitPreparesKeepTheCheckAnswer(t *testing.T) {
 		} {
 			t.Run(c.name+"/"+ans.name, func(t *testing.T) {
 				p := newBotAPI(t)
+				c.set(t, p)
 				ans.set(p)
-				p.on("GET", "/fleet/teknoir-demo/config/vision-station-01", 200, jsonOf(t, offView("", false)))
-				p.onFunc("PATCH", "/fleet/teknoir-demo"+patchPath, func(r rec) (int, string) {
-					return 200, offWrite(nbID, strings.Contains(r.Query, "dryRun=1"), false, "")
-				})
-				p.on("DELETE", "/fleet/teknoir-demo"+removePath, 200, removedBody(llmID, true, ""))
 				e := botCmdEnv(t, p, &fakeExec{}, nil)
 				capturePterm(t)
 				_, _, err := runCLI(t, e, c.args...)
@@ -102,6 +145,22 @@ func TestConfigWaitPreparesKeepTheCheckAnswer(t *testing.T) {
 				}
 				if n := len(p.seen("POST", "/council/device/check")); n != 1 {
 					t.Errorf("%d checks", n)
+				}
+				// The check came after the write it follows, never before it (contract 1.3).
+				p.mu.Lock()
+				firstWrite, firstCheck := -1, -1
+				for i, r := range p.reqs {
+					switch {
+					case firstCheck < 0 && r.Method == "POST" && r.Path == "/council/device/check":
+						firstCheck = i
+					case firstWrite < 0 && r.Method != "GET" && !strings.Contains(r.Query, "dryRun=1") &&
+						strings.HasPrefix(r.Path, "/fleet/teknoir-demo/config/"):
+						firstWrite = i
+					}
+				}
+				p.mu.Unlock()
+				if firstWrite < 0 || firstCheck < firstWrite {
+					t.Errorf("the device check (request %d) did not come after the write (%d)", firstCheck, firstWrite)
 				}
 			})
 		}

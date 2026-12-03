@@ -65,6 +65,10 @@ func (a *addedItem) stamp() string {
 // prepareAdd runs before the first write of an add: it records the config hash that
 // device-controller has published, and for applied and ready it makes sure the robot can be
 // reached and takes the baseline of the HelmCharts, so nothing is written for a wait that cannot work.
+//
+// A bot's reachability check and baseline are skipped (contract 1.3, X0): the write may be held for
+// an approval longer than a grant minted now would live, so the device check runs when the wait
+// starts, after the write returns. The config hash is not a device read and is still recorded.
 func (w *waiter) prepareAdd(ctx context.Context, target string, helmIDs []string) (string, error) {
 	v, _, err := w.fl.ConfigTarget(ctx, target)
 	if err != nil {
@@ -76,6 +80,9 @@ func (w *waiter) prepareAdd(ctx context.Context, target string, helmIDs []string
 		hash = v.Published.Hash
 	}
 	if w.level != waitApplied && w.level != waitReady {
+		return hash, nil
+	}
+	if on, _, _, _ := botEnabled(); on {
 		return hash, nil
 	}
 	ctx = w.interruptible(ctx)

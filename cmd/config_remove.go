@@ -294,6 +294,10 @@ func (e *stillThereError) Error() string { return e.msg }
 // prepareRemove runs before the delete. It records the config hash device-controller has published,
 // and for applied it makes sure the robot is reachable before anything is removed. A removal that
 // hands the item to a git copy (a dry run says so) needs no robot, it is followed in the published view.
+//
+// A bot's reachability check is skipped (contract 1.3, X0): the write may be held for an approval
+// longer than a grant minted now would live, so the device check runs when the wait starts. The
+// config hash is not a device read and is still recorded.
 func (w *waiter) prepareRemove(ctx context.Context, target, id string, g *goneItem) error {
 	v, _, err := w.fl.ConfigTarget(ctx, target)
 	if err != nil {
@@ -311,6 +315,9 @@ func (w *waiter) prepareRemove(ctx context.Context, target, id string, g *goneIt
 		return classify(removeNotFoundHint(err, target))
 	}
 	if pre.RevertsTo != nil || pre.Noop {
+		return nil
+	}
+	if on, _, _, _ := botEnabled(); on {
 		return nil
 	}
 	ctx = w.interruptible(ctx)
