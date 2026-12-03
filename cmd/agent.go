@@ -208,16 +208,20 @@ func newAgentUninstallCmd(_ *cliEnv) *cobra.Command {
 	var mcp, hooks, agentsMD bool
 	c := &cobra.Command{
 		SilenceUsage: true,
-		Use:          "uninstall [--agent ...] [--user|--project|--managed DIR] [--mcp] [--hooks] [--agents-md]",
+		Use:          "uninstall [--agent ...] [--audience A] [--user|--project|--managed DIR] [--mcp] [--hooks] [--agents-md]",
 		Short:        "Remove the agent kit from this computer",
 		Long: `Remove the agent kit from the scope given: exactly the files the kit's manifests record, while
 they still match, and the manifests. A file you changed is kept and reported.
+
+--audience is the reader the install was made for, so a section it cannot remove is printed as that
+reader's rendering of it: person (the default), bot-none, bot-read, bot-creator, bot-creator-device,
+or raw for the kit's bytes as they are.
 
 --mcp also removes the teknoir MCP server from the agent config files, --hooks the guard hook and its
 PreToolUse entry, --agents-md the section from ./AGENTS.md.`,
 		Example: `  tnctl agent uninstall
   tnctl agent uninstall --agent claude --mcp --hooks
-  tnctl agent uninstall --project --mcp --agents-md`,
+  tnctl agent uninstall --project --mcp --agents-md --audience bot-read`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if agentsMD && !f.project {
@@ -247,6 +251,7 @@ PreToolUse entry, --agents-md the section from ./AGENTS.md.`,
 		},
 	}
 	f.addScopeFlags(c, true, "User scope: ~/.claude and ~/.agents (the default)")
+	f.addAudienceFlag(c)
 	c.Flags().BoolVar(&mcp, "mcp", false, "Also remove the teknoir MCP server from the agent config files")
 	c.Flags().BoolVar(&hooks, "hooks", false, "Also remove the guard hook and its PreToolUse entry")
 	c.Flags().BoolVar(&agentsMD, "agents-md", false, "Also remove the kit's section from ./AGENTS.md")

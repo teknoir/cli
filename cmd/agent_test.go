@@ -747,7 +747,7 @@ func TestAgentInstallManagedJSONWarnings(t *testing.T) {
 	}
 }
 
-// The docs' synopsis of uninstall names --agents-md, as the flag exists.
+// The docs' synopsis of uninstall names --agents-md and --audience, as the flags exist.
 func TestAgentCommandsSynopsis(t *testing.T) {
 	agentHome(t)
 	out, _, err := runCLI(t, nil, "agent", "uninstall", "--help")
@@ -755,8 +755,8 @@ func TestAgentCommandsSynopsis(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The usage line holds the synopsis agentkit/README.md quotes.
-	if !strings.Contains(out, "Usage:\n  tnctl agent uninstall [--agent ...] [--user|--project|--managed DIR] [--mcp] [--hooks] [--agents-md]") {
-		t.Errorf("the uninstall synopsis does not name --agents-md:\n%s", out)
+	if !strings.Contains(out, "Usage:\n  tnctl agent uninstall [--agent ...] [--audience A] [--user|--project|--managed DIR] [--mcp] [--hooks] [--agents-md]") {
+		t.Errorf("the uninstall synopsis does not name --agents-md and --audience:\n%s", out)
 	}
 	out, _, err = runCLI(t, nil, "agent", "list", "--help")
 	if err != nil {
@@ -910,10 +910,18 @@ func TestAgentManagedWithoutClaude(t *testing.T) {
 	}
 }
 
-// TestAgentAudienceFlag: --audience is wired to the install and the list, its default is person, and
-// an unknown value is refused before anything is written.
+// TestAgentAudienceFlag: --audience is wired to the install, the list and the uninstall, its default
+// is person, and an unknown value is refused before anything is written.
 func TestAgentAudienceFlag(t *testing.T) {
 	home, _ := agentHome(t)
+	// An unknown audience is a usage error, and nothing is written: a fresh home gets no skills root.
+	_, _, err := runCLI(t, nil, "agent", "install", "--agent", "claude", "--audience", "bot")
+	if err == nil || !strings.Contains(err.Error(), "unknown audience") {
+		t.Fatalf("install --audience bot: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(home, ".claude", "skills")); !os.IsNotExist(serr) {
+		t.Fatalf("install --audience bot wrote the skills root: %v", serr)
+	}
 	out, _, err := runCLI(t, nil, "agent", "install", "--agent", "claude", "--audience", "bot-read")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -929,12 +937,47 @@ func TestAgentAudienceFlag(t *testing.T) {
 	if out, _, err := runCLI(t, nil, "agent", "list", "--agent", "claude", "--user", "--check"); err != nil {
 		t.Fatalf("list --check with the default audience: %v\n%s", err, out)
 	}
-	// An unknown audience is a usage error, and nothing is written.
-	_, _, err = runCLI(t, nil, "agent", "install", "--agent", "claude", "--audience", "bot")
-	if err == nil || !strings.Contains(err.Error(), "unknown audience") {
-		t.Fatalf("install --audience bot: %v", err)
-	}
 	if _, _, err := runCLI(t, nil, "agent", "list", "--user", "--audience", "bot"); err == nil {
 		t.Error("list --audience bot was allowed")
+	}
+	// The uninstall renders the audience's block in a hint it cannot act on, so an unknown one is
+	// refused before anything is removed.
+	if _, _, err := runCLI(t, nil, "agent", "uninstall", "--audience", "bot"); err == nil ||
+		!strings.Contains(err.Error(), "unknown audience") {
+		t.Errorf("uninstall --audience bot: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "teknoir-platform", "SKILL.md")); err != nil {
+		t.Errorf("uninstall --audience bot removed the skills: %v", err)
+	}
+	// A known audience uninstalls what that audience's install wrote.
+	if out, _, err := runCLI(t, nil, "agent", "uninstall", "--agent", "claude", "--audience", "bot-read"); err != nil {
+		t.Fatalf("uninstall --audience bot-read: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "teknoir-platform", "SKILL.md")); !os.IsNotExist(err) {
+		t.Error("the skills survived the uninstall")
+	}
+}
+
+// uninstall --audience prints the AGENTS.md section it cannot remove as its audience's rendering:
+// the block it asks for is the one the install would write for that audience.
+func TestAgentUninstallAudienceHint(t *testing.T) {
+	_, project := agentHome(t)
+	target := filepath.Join(t.TempDir(), "AGENTS.md")
+	if err := os.WriteFile(target, []byte("# elsewhere\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(project, "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runCLI(t, nil, "agent", "uninstall", "--project", "--agent", "claude", "--agents-md", "--audience", "bot-read")
+	if err == nil || exitCodeOf(err) != codeConflict {
+		t.Fatalf("uninstall: exit %v: %v\n%s", exitCodeOf(err), err, out)
+	}
+	if !strings.Contains(out, "remove <!-- teknoir-agent-kit:begin -->") ||
+		!strings.Contains(out, "<!-- teknoir-agent-kit:end -->") {
+		t.Errorf("the hint does not print the section to remove:\n%s", out)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "# elsewhere\n" {
+		t.Errorf("the link's target was written: %q", got)
 	}
 }

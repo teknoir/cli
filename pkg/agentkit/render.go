@@ -44,6 +44,9 @@ var (
 	forOpenRE = regexp.MustCompile(`^[ \t]*<!--[ \t]+for:[ \t]*(.*?)[ \t]*-->[ \t]*$`)
 	// forCloseRE matches a block's closing line: `<!-- /for -->`.
 	forCloseRE = regexp.MustCompile(`^[ \t]*<!--[ \t]+/for[ \t]*-->[ \t]*$`)
+	// forMalformedRE matches a line that looks like an attempt at a for: tag without being one, so
+	// it is reported rather than left in the text as an invisible comment.
+	forMalformedRE = regexp.MustCompile(`^[ \t]*<!--\s*/?\s*for\b`)
 )
 
 // audience is the set of tokens the view's reader answers to: a person's view is {person}; a bot's
@@ -71,15 +74,22 @@ func (v View) audience() map[string]bool {
 
 // Render returns src with the blocks that do not fit the view removed, tag lines included. Every
 // other byte, line endings included, is kept as it is: a source without tags renders to itself.
+// src is a whole file, so a leading frontmatter is recognised and a tag in it is an error.
 func Render(src []byte, v View) ([]byte, error) {
-	return filterTags(src, v.audience())
+	return filterTags(src, v.audience(), true)
+}
+
+// RenderBody is Render for a guide's body: the text already cut from its file, so a leading "---"
+// line is a markdown divider and not frontmatter, and a tag below it is body text.
+func RenderBody(src []byte, v View) ([]byte, error) {
+	return filterTags(src, v.audience(), false)
 }
 
 // LintTags reports the first bad tag in src, with its 1-based line number: a close without an open,
-// an open inside an open, an open never closed, an unknown or empty token list, or a tag inside the
-// leading frontmatter (which never reaches a reader, so a tag there does nothing).
+// an open inside an open, an open never closed, an unknown or empty token list, a malformed tag, or
+// a tag inside the leading frontmatter (which never reaches a reader, so a tag there does nothing).
 func LintTags(src []byte) error {
-	_, err := filterTags(src, nil)
+	_, err := filterTags(src, nil, true)
 	return err
 }
 
@@ -111,10 +121,11 @@ func splitLines(src []byte) []line {
 }
 
 // frontmatterRange is the range of lines [begin, end] of the leading frontmatter, or 0, -1 if there
-// is none: a first line of exactly "---" up to the next line of exactly "---". An unclosed block is
-// not frontmatter, so its tags are read as ordinary text.
+// is none: a first line of exactly "---" up to the next line of exactly "---". A leading UTF-8 BOM is
+// ignored, as splitSkill ignores it. An unclosed block is not frontmatter, so its tags are read as
+// ordinary text.
 func frontmatterRange(lines []line) (begin, end int) {
-	if len(lines) == 0 || strings.TrimSpace(lines[0].text) != "---" {
+	if len(lines) == 0 || strings.TrimSpace(strings.TrimPrefix(lines[0].text, "\ufeff")) != "---" {
 		return 0, -1
 	}
 	for i := 1; i < len(lines); i++ {
@@ -125,16 +136,66 @@ func frontmatterRange(lines []line) (begin, end int) {
 	return 0, -1
 }
 
+// fence is an open fenced code block: the fence character and the length of its opening run, so a
+// closing fence of the same character and at least that length ends it.
+type fence struct {
+	ch  byte
+	run int
+}
+
+// fenceOf reads a line that opens or closes a fenced code block: after optional spaces, a run of
+// three or more "`" or "~".
+func fenceOf(text string) (fence, bool) {
+	s := strings.TrimLeft(text, " \t")
+	if len(s) < 3 || (s[0] != '`' && s[0] != '~') {
+		return fence{}, false
+	}
+	ch := s[0]
+	i := 0
+	for i < len(s) && s[i] == ch {
+		i++
+	}
+	if i < 3 {
+		return fence{}, false
+	}
+	return fence{ch: ch, run: i}, true
+}
+
+// fenceIn reports whether text is a fence that ends the open one: the same character, and at least
+// the opening run's length, after optional spaces.
+func (f fence) ends(text string) bool {
+	got, ok := fenceOf(text)
+	return ok && got.ch == f.ch && got.run >= f.run
+}
+
 // filterTags walks src and returns the bytes to keep: with aud nil it only checks the tags and
-// returns nothing, which is what LintTags does.
-func filterTags(src []byte, aud map[string]bool) ([]byte, error) {
+// returns nothing, which is what LintTags does. With detectFrontmatter false src is a guide's body,
+// already cut from its file, so a leading "---" is a divider and not frontmatter. A tag line inside a
+// fenced code block is ordinary text: it is neither matched nor removed, and it keeps its fence.
+func filterTags(src []byte, aud map[string]bool, detectFrontmatter bool) ([]byte, error) {
 	lines := splitLines(src)
-	fmBegin, fmEnd := frontmatterRange(lines)
+	fmBegin, fmEnd := 0, -1
+	if detectFrontmatter {
+		fmBegin, fmEnd = frontmatterRange(lines)
+	}
 	var out []byte
 	open, keep, openLine := false, false, 0
+	var fencing *fence
 	for i, ln := range lines {
 		n := i + 1
-		isOpen, isClose := forOpenRE.MatchString(ln.text), forCloseRE.MatchString(ln.text)
+		if fencing != nil {
+			if fencing.ends(ln.text) {
+				fencing = nil
+			}
+		} else if f, ok := fenceOf(ln.text); ok {
+			fencing = &f
+		}
+		// The tags are matched only outside a fence: a tag line there is documentation of the tag,
+		// and a fence that a dropped block drops is dropped with it.
+		isOpen, isClose := false, false
+		if fencing == nil {
+			isOpen, isClose = forOpenRE.MatchString(ln.text), forCloseRE.MatchString(ln.text)
+		}
 		if i >= fmBegin && i <= fmEnd && (isOpen || isClose) {
 			return nil, fmt.Errorf("line %d: a for: tag in the frontmatter: tags belong in the body, below the closing ---", n)
 		}
@@ -159,6 +220,8 @@ func filterTags(src []byte, aud map[string]bool) ([]byte, error) {
 				}
 			}
 			continue
+		case !isOpen && !isClose && fencing == nil && forMalformedRE.MatchString(ln.text):
+			return nil, fmt.Errorf("line %d: malformed for: tag (write <!-- for: tokens --> or <!-- /for -->)", n)
 		}
 		if !open || keep {
 			out = append(out, ln.text...)

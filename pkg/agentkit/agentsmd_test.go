@@ -41,6 +41,32 @@ func changedSnippetFS(t *testing.T, snippet string) fstest.MapFS {
 	return m
 }
 
+// The block a refusal prints is the audience's rendering of the snippet: the sections uninstall
+// cannot remove are the ones the install of that audience would have written.
+func TestAgentsMDRefusalRendersTheAudience(t *testing.T) {
+	const snippet = "shared\n<!-- for: person -->\nperson-only\n<!-- /for -->\n<!-- for: bot -->\nbot-only\n<!-- /for -->\n"
+	cases := []struct{ audience, want, unwanted string }{
+		{"person", "person-only", "bot-only"},
+		{"bot-read", "bot-only", "person-only"},
+	}
+	for _, tc := range cases {
+		o, _, project := testOpts(t)
+		o.Scope, o.Agents, o.AgentsMD, o.Audience = ScopeProject, []Agent{AgentClaude}, true, tc.audience
+		o.FS = changedSnippetFS(t, snippet)
+		// A dangling symlink is refused, and the refusal carries the block to add by hand.
+		if err := os.Symlink(filepath.Join(project, "gone.md"), filepath.Join(project, "AGENTS.md")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Install(o)
+		if err == nil {
+			t.Fatalf("the %s install was allowed", tc.audience)
+		}
+		if !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), tc.unwanted) {
+			t.Errorf("the %s refusal does not print its rendering:\n%v", tc.audience, err)
+		}
+	}
+}
+
 func TestAgentsMDCreateAndReplace(t *testing.T) {
 	o, _, project := testOpts(t)
 	o.Scope, o.Agents, o.AgentsMD = ScopeProject, []Agent{AgentClaude}, true

@@ -579,6 +579,60 @@ func TestReadSkillServesANamedExtraGuide(t *testing.T) {
 	}
 }
 
+// read_skill renders a guide for the reader the turn offers: a creator role with run_host and the
+// hub's host access reads the creator and host text; a read role reads the read text and neither of
+// the others; a turn with no council still reads, without the host text.
+func TestReadSkillRendersForTheReader(t *testing.T) {
+	const guide = "everyone\n" +
+		"<!-- for: creator -->\ncreator-only\n<!-- /for -->\n" +
+		"<!-- for: read -->\nread-only\n<!-- /for -->\n" +
+		"<!-- for: host -->\nhost-only\n<!-- /for -->\n"
+	h := newHarness(t, newWork(kindAsk, "", "x"))
+	h.cfg.Skills = mapKit(map[string]string{"teknoir-platform": guide})
+	d, err := New(h.cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	read := func(tr *turn, r *runRole) string {
+		t.Helper()
+		res := runReadSkill(tr, r, json.RawMessage(`{"name":"teknoir-platform","offset":0}`))
+		if res.IsError {
+			t.Fatalf("read_skill: %s", res.Text)
+		}
+		return res.Text
+	}
+
+	// A creator role offered run_host, on a bot whose root is on: the creator and host text.
+	c := stdAskCouncilAt(t, "creator")
+	c.snap.HostAccess = true
+	r := roleOfSlug(t, c, "fleet")
+	r.Tools = append(r.Tools, toolRunHost)
+	got := read(&turn{d: d, work: newWork(kindAsk, "", "x"), council: c}, r)
+	if !strings.Contains(got, "creator-only") || !strings.Contains(got, "host-only") || strings.Contains(got, "read-only") {
+		t.Errorf("the creator reading with host access = %q", got)
+	}
+
+	// A read-level role: the read text only, whatever the turn grants.
+	c = stdAskCouncilAt(t, "read")
+	c.snap.HostAccess = true
+	r = roleOfSlug(t, c, "fleet")
+	r.Tools = append(r.Tools, toolRunHost)
+	got = read(&turn{d: d, work: newWork(kindAsk, "", "x"), council: c}, r)
+	if !strings.Contains(got, "read-only") || strings.Contains(got, "creator-only") || strings.Contains(got, "host-only") {
+		t.Errorf("the read role = %q", got)
+	}
+
+	// No council at all: the role's own level renders it, and nothing panics. The host text needs a
+	// turn that offers run_host, which a council-less turn never does.
+	c = stdAskCouncilAt(t, "creator")
+	r = roleOfSlug(t, c, "fleet")
+	r.Tools = append(r.Tools, toolRunHost)
+	got = read(&turn{d: d, work: newWork(kindAsk, "", "x")}, r)
+	if !strings.Contains(got, "creator-only") || strings.Contains(got, "host-only") {
+		t.Errorf("the reading without a council = %q", got)
+	}
+}
+
 // The daemon builds one book in New, from Config.Skills, and reads no guide before that.
 func TestDaemonBook(t *testing.T) {
 	h := newHarness(t, newWork(kindAsk, "", "x"))

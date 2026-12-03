@@ -183,8 +183,9 @@ func (b *skillBook) read(name string, offset int, v agentkit.View) (text, digest
 }
 
 // body is the raw body of guide name rendered for the reader's view, from the cache when the view
-// has read it before. A guide whose tags are broken is an error for every reader: the daemon says
-// so in the tool result, and nothing panics.
+// has read it before. raw is already the body splitSkill cut from the file, so its first "---" is a
+// divider and not frontmatter. A guide whose tags are broken is an error for every reader: the
+// daemon says so in the tool result, and nothing panics.
 func (b *skillBook) body(name, raw string, v agentkit.View) ([]byte, error) {
 	key := name + "\x00" + viewKey(v)
 	b.mu.Lock()
@@ -192,7 +193,7 @@ func (b *skillBook) body(name, raw string, v agentkit.View) ([]byte, error) {
 	if got, ok := b.rendered[key]; ok {
 		return got, nil
 	}
-	out, err := agentkit.Render([]byte(raw), v)
+	out, err := agentkit.RenderBody([]byte(raw), v)
 	if err != nil {
 		return nil, fmt.Errorf("the guide %s has broken audience tags: %w", name, err)
 	}

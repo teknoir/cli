@@ -211,6 +211,117 @@ func TestRenderFrontmatterNotClosed(t *testing.T) {
 	}
 }
 
+// TestRenderBodyNoFrontmatter: RenderBody reads a guide's body, already cut from its file, so a
+// leading "---" is a markdown divider and a tag below it is body text. Render, on the whole file,
+// still reports the same text as a tag in the frontmatter.
+func TestRenderBodyNoFrontmatter(t *testing.T) {
+	src := "---\nintro\n<!-- for: person -->\nx\n<!-- /for -->\n---\nrest\n"
+	got, err := RenderBody([]byte(src), View{Person: true})
+	if err != nil {
+		t.Fatalf("RenderBody: %v", err)
+	}
+	if want := "---\nintro\nx\n---\nrest\n"; string(got) != want {
+		t.Errorf("RenderBody = %q, want %q", got, want)
+	}
+	if _, err := Render([]byte(src), View{Person: true}); err == nil ||
+		!strings.Contains(err.Error(), "frontmatter") {
+		t.Errorf("Render on the whole file: %v, want the frontmatter error", err)
+	}
+}
+
+// TestRenderFencedCode: a tag line inside a fenced code block is ordinary text: never matched,
+// never removed and never an error, outside or inside a kept or dropped block.
+func TestRenderFencedCode(t *testing.T) {
+	t.Run("a fence outside the tags renders unchanged", func(t *testing.T) {
+		src := "text\n```\n<!-- for: person -->\nexample\n<!-- /for -->\n```\n"
+		got, err := Render([]byte(src), View{Level: "none"})
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		if string(got) != src {
+			t.Errorf("a bot view = %q, want the fenced example unchanged", got)
+		}
+	})
+	t.Run("a lone tag in a fence lints clean", func(t *testing.T) {
+		if err := LintTags([]byte("text\n~~~\n<!-- for: bot -->\n~~~\n")); err != nil {
+			t.Errorf("a tag inside a fence: %v", err)
+		}
+	})
+	t.Run("a fence inside a kept block is kept", func(t *testing.T) {
+		src := "<!-- for: person -->\n```go\n<!-- for: bot -->\n<!-- /for -->\n```\n<!-- /for -->\n"
+		got, err := Render([]byte(src), View{Person: true})
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		if want := "```go\n<!-- for: bot -->\n<!-- /for -->\n```\n"; string(got) != want {
+			t.Errorf("= %q, want the whole fence %q", got, want)
+		}
+	})
+	t.Run("a fence inside a dropped block goes with it", func(t *testing.T) {
+		src := "keep\n<!-- for: person -->\n```go\n<!-- for: bot -->\n<!-- /for -->\n```\n<!-- /for -->\nafter\n"
+		got, err := Render([]byte(src), View{Level: "none"})
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		if want := "keep\nafter\n"; string(got) != want {
+			t.Errorf("= %q, want %q", got, want)
+		}
+	})
+	t.Run("a longer closing fence ends it", func(t *testing.T) {
+		src := "````\n<!-- for: person -->\n```\n<!-- /for -->\n````\n"
+		got, err := Render([]byte(src), View{Level: "none"})
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		if string(got) != src {
+			t.Errorf("= %q, want the four-backtick fence unchanged", got)
+		}
+	})
+}
+
+// TestLintTagsBOM: a UTF-8 BOM before the frontmatter's "---" is ignored, as splitSkill ignores it,
+// so a tag inside the frontmatter is still reported.
+func TestLintTagsBOM(t *testing.T) {
+	src := "\ufeff---\n<!-- for: person -->\nx\n<!-- /for -->\n---\n"
+	err := LintTags([]byte(src))
+	if err == nil || !strings.Contains(err.Error(), "frontmatter") {
+		t.Errorf("LintTags with a BOM = %v, want the frontmatter error", err)
+	}
+}
+
+// TestRenderMalformedTags: a line that tries to be a for: tag without being one is reported with
+// its line, and never silently kept.
+func TestRenderMalformedTags(t *testing.T) {
+	cases := map[string]string{
+		"<!--for: bot -->":  "line 2: malformed for: tag",
+		"<!--/for-->":       "line 2: malformed for: tag",
+		"<!-- for bot -->":  "line 2: malformed for: tag",
+		"<!-- for: bot":     "line 2: malformed for: tag",
+		"   <!-- /for -->x": "line 2: malformed for: tag",
+	}
+	for line, want := range cases {
+		src := "text\n" + line + "\n"
+		for name, f := range map[string]func([]byte) ([]byte, error){
+			"Render": func(b []byte) ([]byte, error) { return Render(b, View{Person: true}) },
+			"RenderBody": func(b []byte) ([]byte, error) {
+				return RenderBody(b, View{Person: true})
+			},
+		} {
+			_, err := f([]byte(src))
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s(%q) = %v, want %q", name, line, err, want)
+			}
+		}
+		if err := LintTags([]byte(src)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("LintTags(%q) = %v, want %q", line, err, want)
+		}
+	}
+	// A malformed tag inside a fence is ordinary text.
+	if err := LintTags([]byte("```\n<!--for: bot -->\n```\n")); err != nil {
+		t.Errorf("a malformed tag in a fence: %v", err)
+	}
+}
+
 // TestAudienceView: the install audiences map to their views, and an unknown one is refused.
 func TestAudienceView(t *testing.T) {
 	cases := map[string]struct {

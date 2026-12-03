@@ -155,7 +155,7 @@ func (t *turn) offersAct(r *runRole, name string) bool {
 		return false
 	}
 	if name == toolRunHost {
-		return t.council != nil && t.council.snap != nil && t.council.snap.HostAccess
+		return t != nil && t.council != nil && t.council.snap != nil && t.council.snap.HostAccess
 	}
 	return true
 }

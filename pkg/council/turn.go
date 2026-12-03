@@ -1373,7 +1373,9 @@ func runReadSkill(t *turn, r *runRole, input json.RawMessage) tools.Result {
 		msg := "there is no guide named " + cutUTF8(in.Name, 64, "…") + "; use one of the guides your instructions list"
 		return tools.Result{Text: msg, Digest: msg, IsError: true}
 	}
-	hostAccess := t.council != nil && t.council.snap != nil && t.council.snap.HostAccess
+	// The host text is for a role the turn offers run_host: the creator level, the tool in its own
+	// tools, and the hub's grant of root on this bot's computer. A nil council is no council: no host.
+	hostAccess := t.offersAct(r, toolRunHost)
 	text, digest, err := t.d.book.read(in.Name, in.Offset, kitViewFor(r.runLevel, hostAccess))
 	if err != nil {
 		msg := err.Error()
