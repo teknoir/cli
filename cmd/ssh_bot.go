@@ -206,7 +206,11 @@ func waitForAgentSocket(socket string, serveErr <-chan error) error {
 // the user's own ssh config may reach the device: no master or socket, no forwards, no local
 // command, and never the user's agent.
 func buildBotSSHArgs(proxyCommand, knownHosts, hostKeyAlias, pubKeyFile, agentSocket, username, deviceName string) []string {
+	// -F none comes first: no ssh configuration file is read, so nothing listed in the user's own
+	// config (SendEnv, IdentityFile, CertificateFile, Match exec) can reach the device. Every
+	// option tnctl needs is on this line.
 	return []string{
+		"-F", "none",
 		"-o", "ProxyCommand=" + proxyCommand,
 		"-o", "UserKnownHostsFile=" + knownHosts,
 		"-o", "StrictHostKeyChecking=yes",
@@ -280,5 +284,12 @@ func sshFailedBot(ex deviceExec) error {
 func botSSHCommand(ctx context.Context, args []string, grant string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Env = botChildEnv(grant)
+	// The ProxyCommand (tnctl wg-proxy) holds ssh's stderr pipe: without this, a killed ssh would
+	// leave Wait blocked on the pipe until the proxy gives up, tens of seconds after --timeout.
+	cmd.WaitDelay = sshWaitDelay
 	return cmd
 }
+
+// sshWaitDelay bounds how long Wait holds on after ssh is gone: the pipes are closed then, and a
+// ProxyCommand child cannot keep the command waiting.
+const sshWaitDelay = 2 * time.Second

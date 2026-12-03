@@ -80,7 +80,9 @@ func (w *waiter) prepareAdd(ctx context.Context, target string, helmIDs []string
 	}
 	ctx = w.interruptible(ctx)
 	if _, err := w.shell(ctx); err != nil {
-		if errors.Is(err, context.Canceled) {
+		if botShellErr(err) || errors.Is(err, context.Canceled) {
+			// The device check's own answer (bot mode) keeps its code and text; a stopped wait ends
+			// as it is.
 			return "", err
 		}
 		return "", newErr(codeError, "cannot check the robot before the change (%v); --wait=%s needs WireGuard SSH to %s. Use --wait=published, or see: tnctl wg status %s", err, w.level, orDash(w.device), orDash(w.device))

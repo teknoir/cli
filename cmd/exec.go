@@ -107,11 +107,15 @@ command itself exited N".`,
 			if view.Target.Device != "" {
 				dev = view.Target.Device
 			}
-			streamTo := func(sctx context.Context, stdout, stderr io.Writer) error {
-				runCtx := sctx
+			// streamTo runs the command under base. base is not sctx: a signal reaches ssh through
+			// runForwarding (which forwards it to the child); cancelling the command's context would
+			// kill ssh outright instead. sctx stays for the check, the target lookup and the
+			// approval wait.
+			streamTo := func(base context.Context, stdout, stderr io.Writer) error {
+				runCtx := base
 				if timeout > 0 {
 					var cancel context.CancelFunc
-					runCtx, cancel = context.WithTimeout(sctx, timeout)
+					runCtx, cancel = context.WithTimeout(base, timeout)
 					defer cancel()
 				}
 				ex, err := e.newExec(runCtx, domain, ns, dev)
@@ -127,6 +131,13 @@ command itself exited N".`,
 				if deadlineExceeded(runCtx, sctx) {
 					// A killed ssh says nothing: the run was ended by --timeout, whatever its status.
 					return timedOut(timeout)
+				}
+				if runCtx.Err() != nil || (err != nil && sctx.Err() != nil) {
+					// The command's own context was cancelled (the daemon ended the turn), or a signal
+					// reached tnctl and ssh died without an answer: exit 130 "interrupted", never the
+					// killed ssh's -1 or its side channel (contract 1.6). A signalled ssh that still
+					// answered keeps its own status.
+					return interrupted()
 				}
 				if err != nil {
 					return classify(fmt.Errorf("cannot run the command on %s: %w", dev, err))
@@ -150,10 +161,10 @@ command itself exited N".`,
 				errOut := io.MultiWriter(cmd.ErrOrStderr(), tail)
 				return runDeviceChecked(sctx, fl, req, func(grant string) error {
 					// The grant is in the context only: newDeviceExec reads it there, never argv.
-					return streamTo(withDeviceGrant(sctx, grant), out, errOut)
+					return streamTo(withDeviceGrant(ctx, grant), out, errOut)
 				}, tail)
 			}
-			return streamTo(sctx, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return streamTo(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	c.Flags().DurationVar(&timeout, "timeout", 0, "stop the command after this long (exit code 4); 0 means no limit")

@@ -206,7 +206,18 @@ func (c *botWGCredential) credential(ctx context.Context, wgPublicKey string) (s
 		}
 		return "", fmt.Errorf("device tunnels are not available right now; try again: %w", err)
 	}
+	// A ticket at last: an earlier refusal is not this session's answer anymore, and a tunnel that
+	// dies later must not be reported as it.
+	c.forget()
 	return ticket, nil
+}
+
+// forget drops the last Backstage answer: a refusal that a later ticket route call no longer
+// repeats must not outlive it.
+func (c *botWGCredential) forget() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastStatus, c.lastCode, c.lastMessage = 0, "", ""
 }
 
 // botRouteRefused is a grant route's answer that retrying will not change (a 400, 401 or 413).

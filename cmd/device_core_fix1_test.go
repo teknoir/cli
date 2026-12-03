@@ -267,19 +267,22 @@ func TestSSHForgets(t *testing.T) {
 
 // ---------- 4. a context kill is not an exit status ----------
 
-// logs -f --for that ends at --for is a successful follow, not exit -1.
+// logs -f --for that ends at --for after a line came is a successful follow, not exit -1. (A
+// follow that ends at --for with nothing printed is exit 1: see TestBotLogsForNoOutput.)
 func TestLogsForEnds(t *testing.T) {
 	p := newBotAPI(t)
 	allowCheck(p)
 	p.on("GET", "/fleet/teknoir-demo/config/vision-station-01", 200, jsonOf(t, standardView()))
 	e := botDeviceEnv(t, p, nil)
-	fakeSSHScript(t, "sleep 5\n")
+	fakeSSHScript(t, "echo 'a line from the pod'\nsleep 5\n")
 	capturePterm(t)
 	out, _, err := runCLI(t, e, "logs", "vision-station-01", "Deployment/default/whoami", "-f", "--for", "100ms")
 	if err != nil {
 		t.Errorf("a follow stopped by --for failed: %v", err)
 	}
-	_ = out
+	if !strings.Contains(out, "a line from the pod") {
+		t.Errorf("stdout %q", out)
+	}
 }
 
 // exec whose command runs past --timeout is exit 4 with its own text, never -1.

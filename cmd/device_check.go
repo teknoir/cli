@@ -147,7 +147,7 @@ func postApprovalResult(fl *api.Fleet, id string, runErr error, tail *tailWriter
 }
 
 // resultExit is the exit status an approval's card shows. A command killed by --timeout posts 124
-// (as timeout(1) does), never the killed process's -1.
+// (as timeout(1) does), never the killed process's -1; a command a signal interrupted posts 130.
 func resultExit(err error) int {
 	var to *commandTimedOut
 	if errors.As(err, &to) {
@@ -155,6 +155,14 @@ func resultExit(err error) int {
 	}
 	return exitCodeOf(err)
 }
+
+// codeInterrupted is the exit status of a command that a signal to tnctl ended (the council turn
+// ended, or the run's time was up): the shell's convention, never a command's own answer.
+const codeInterrupted = 130
+
+// interrupted is a device command that a signal ended. Its killed ssh says nothing, so it is never
+// the -1 or the 255 the side channel could make of it.
+func interrupted() error { return newErr(codeInterrupted, "interrupted") }
 
 // commandTimedOut is a device command that ran past --timeout and was killed. As a *cliError it is
 // exit 4; an approval's result posts 124 for it.

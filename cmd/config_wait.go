@@ -361,9 +361,10 @@ func (w *waiter) prepare(ctx context.Context, ids []string) error {
 			}
 		}
 		if err != nil {
-			var ce *cliError
-			if errors.As(err, &ce) || errors.Is(err, context.Canceled) {
-				// A mapped refusal (the ssh side channel said why) keeps its own code and text.
+			if botShellErr(err) || errors.Is(err, context.Canceled) {
+				// A bot's check answered (a refusal, a pending approval) with its own code and text;
+				// a stopped wait ends as it is. A person keeps the hint: their ssh errors are not
+				// the check's answer.
 				return err
 			}
 			if isRootError(err) {
@@ -614,9 +615,8 @@ type devCheck struct {
 func (w *waiter) waitDevice(ctx context.Context, info writeInfo) error {
 	ex, err := w.shell(ctx)
 	if err != nil {
-		// A refusal keeps its own exit code and text; the generic hint would hide it.
-		var ce *cliError
-		if errors.As(err, &ce) {
+		// A bot's check answer keeps its own exit code and text; the generic hint would hide it.
+		if botShellErr(err) {
 			return err
 		}
 		return newErr(codeError, "cannot check the robot: %v (see: tnctl wg status %s)", err, orDash(w.device))
@@ -647,8 +647,7 @@ func (w *waiter) waitDevice(ctx context.Context, info writeInfo) error {
 			res, err := w.checkOnce(ctx, ex, c)
 			if err != nil {
 				if ferr := tr.fail(err); ferr != nil {
-					var ce *cliError
-					if errors.As(ferr, &ce) {
+					if botShellErr(ferr) {
 						// A refusal (the ssh side channel's answer) is the wait's answer as it is.
 						return ferr
 					}

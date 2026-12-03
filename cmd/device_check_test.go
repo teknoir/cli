@@ -498,6 +498,10 @@ func TestOpenBotWGSSH(t *testing.T) {
 
 	args := sess.baseArgs
 	joined := strings.Join(args, " ")
+	// No ssh configuration file is read at all: nothing in ~/.ssh/config may reach the device.
+	if len(args) < 2 || args[0] != "-F" || args[1] != "none" {
+		t.Errorf("-F none is not the first option: %v", args)
+	}
 	for _, frag := range []string{"-o IdentityAgent=" + bot.socket, "-o IdentitiesOnly=yes", "-i " + filepath.Join(sess.tmpDir, "scout.pub")} {
 		if !strings.Contains(joined, frag) {
 			t.Errorf("ssh args do not carry %q: %v", frag, args)

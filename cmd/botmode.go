@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"strings"
 
@@ -111,6 +112,18 @@ func deviceOutsideTurn() error {
 func deviceInTurn() bool {
 	_, _, ok := deviceTurn()
 	return ok
+}
+
+// botShellErr reports whether err is a *cliError from a bot's device shell. In bot mode that shell
+// is a device check, and its answer (a refusal, a pending approval, a wait) is a *cliError with its
+// own exit code and text: that answer is the command's, and wrapping it as "cannot check the robot"
+// would hide it. A person's ssh failures keep the WireGuard hint.
+func botShellErr(err error) bool {
+	if on, _, _, _ := botEnabled(); !on {
+		return false
+	}
+	var ce *cliError
+	return errors.As(err, &ce)
 }
 
 // botRefused are the commands a TeknoirBot may not run, matched on the command path's first word.

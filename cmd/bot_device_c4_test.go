@@ -612,6 +612,8 @@ exit 0
 		t.Errorf("the cleanup did not run ssh: %v", err)
 	} else if !strings.Contains(string(sshB), "-O") || !strings.Contains(string(sshB), "tn@scout") {
 		t.Errorf("the cleanup's ssh args %q", sshB)
+	} else if !strings.HasPrefix(strings.TrimSpace(string(sshB)), "-F\nnone") {
+		t.Errorf("the cleanup reads the user's ssh config: %q", sshB)
 	}
 }
 
@@ -1071,6 +1073,10 @@ func TestBotAnsibleInventoryFile(t *testing.T) {
 			t.Fatalf("unbalanced quotes in ansible_ssh_args: %s", args)
 		}
 		joined := " " + strings.Join(words, " ") + " "
+		// No ssh configuration file is read at all, before every other option.
+		if len(words) < 2 || words[0] != "-F" || words[1] != "none" {
+			t.Errorf("ansible_ssh_args do not start with -F none: %s", args)
+		}
 		for _, want := range []string{
 			" IdentityAgent=" + filepath.Join(dir, "agent.sock") + " ",
 			" IdentitiesOnly=yes ",

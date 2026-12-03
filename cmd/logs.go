@@ -138,10 +138,19 @@ func (e *cliEnv) runLogs(cmd *cobra.Command, target, arg string, f *logsFlags) e
 			runCtx, cancel = context.WithTimeout(ctx, f.forDur)
 			defer cancel()
 		}
+		var streamed *byteCounter
+		if f.follow && f.forDur > 0 {
+			streamed = &byteCounter{w: stdout}
+			stdout = streamed
+		}
 		code, err := ex.StreamRoot(runCtx, line, nil, stdout, stderr)
 		if f.follow && deadlineExceeded(runCtx, ctx) {
-			// --for ended the follow: a stopped follow is a successful one, and a killed ssh's -1
-			// is not an answer about the device.
+			// --for ended the follow. Lines that came are a successful follow (the killed ssh's -1 is
+			// not an answer about the device); not one line is a follow that showed nothing, and a
+			// device that never answered must not look like one that had nothing to say.
+			if streamed != nil && streamed.n == 0 {
+				return newErr(codeError, "no log line arrived within --for %s (the device may be unreachable; see: tnctl wg status %s)", f.forDur, device)
+			}
 			return nil
 		}
 		if err != nil {
@@ -177,6 +186,18 @@ func (e *cliEnv) runLogs(cmd *cobra.Command, target, arg string, f *logsFlags) e
 		}, tail)
 	}
 	return stream(sctx, cmd.OutOrStdout(), cmd.ErrOrStderr())
+}
+
+// byteCounter counts the bytes written through it.
+type byteCounter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // logsDescriptor is the canonical command a logs check carries (contract 1.3): the target and the

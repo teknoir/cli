@@ -461,7 +461,7 @@ func botAnsibleRun(ctx context.Context, in botAnsibleRunInput) error {
 	}
 	if ctx.Err() != nil {
 		// tnctl itself was stopped: a signal reached the tool, and its own status is not the answer.
-		return nil
+		return interrupted()
 	}
 	if runErr == nil {
 		return nil
@@ -606,7 +606,11 @@ func writeBotAnsibleInventory(in botAnsibleRunInput, logins []botAnsibleLogin) (
 // public key, connection sharing for the run, the host-key pin, and the ProxyCommand that carries
 // the grant to the device.
 func botAnsibleSSHArgs(dir, ns, host, sock, proxy string) string {
+	// -F none comes first: no ssh configuration file is read, so nothing listed in the user's own
+	// config (SendEnv, IdentityFile, Match exec) can reach the device. Every option tnctl needs is
+	// on this line.
 	return strings.Join([]string{
+		"-F none",
 		"-o IdentityAgent=" + shlexWord(sock),
 		"-o IdentitiesOnly=yes",
 		"-o IdentityFile=" + shlexWord(filepath.Join(dir, host+".pub")),
@@ -645,7 +649,7 @@ func closeBotAnsibleMasters(dir string, logins []botAnsibleLogin) {
 	control := filepath.Join(dir, "cm-%C")
 	for _, l := range logins {
 		ctx, cancel := context.WithTimeout(context.Background(), ansibleControlTimeout)
-		c := exec.CommandContext(ctx, "ssh", "-O", "exit", "-o", "ControlPath="+control, l.Username+"@"+l.Name)
+		c := exec.CommandContext(ctx, "ssh", "-F", "none", "-O", "exit", "-o", "ControlPath="+control, l.Username+"@"+l.Name)
 		c.Stdout, c.Stderr = io.Discard, io.Discard
 		_ = c.Run()
 		cancel()

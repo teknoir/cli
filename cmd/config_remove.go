@@ -315,7 +315,9 @@ func (w *waiter) prepareRemove(ctx context.Context, target, id string, g *goneIt
 	}
 	ctx = w.interruptible(ctx)
 	if _, err := w.shell(ctx); err != nil {
-		if errors.Is(err, context.Canceled) {
+		if botShellErr(err) || errors.Is(err, context.Canceled) {
+			// The device check's own answer (bot mode) keeps its code and text; a stopped wait ends
+			// as it is.
 			return err
 		}
 		return newErr(codeError, "cannot check the robot before the change (%v); --wait=%s needs WireGuard SSH to %s. Use --wait=published, or see: tnctl wg status %s", err, w.level, orDash(w.device), orDash(w.device))
@@ -470,6 +472,9 @@ func helmDeleteJobLogScript(ns, release string) string {
 func (w *waiter) waitGoneDevice(ctx context.Context, g *goneItem) error {
 	ex, err := w.shell(ctx)
 	if err != nil {
+		if botShellErr(err) {
+			return err
+		}
 		return newErr(codeError, "cannot check the robot: %v (see: tnctl wg status %s)", err, orDash(w.device))
 	}
 	var tr transient
@@ -496,6 +501,10 @@ func (w *waiter) waitGoneDevice(ctx context.Context, g *goneItem) error {
 			if ferr := tr.fail(err); ferr != nil {
 				if errors.Is(ferr, context.DeadlineExceeded) {
 					return w.stillThere(g)
+				}
+				if botShellErr(ferr) {
+					// A refusal (the ssh side channel's answer) is the wait's answer as it is.
+					return ferr
 				}
 				return newErr(codeError, "cannot check the robot: %v%s", ferr, rootWaitHint(ferr))
 			}

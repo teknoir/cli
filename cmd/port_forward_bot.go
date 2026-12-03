@@ -122,6 +122,8 @@ func runBotForward(ctx context.Context, o botForwardOptions) error {
 		case ferr := <-done:
 			return botForwardEnded(ferr, o)
 		}
+		// --for running out, and a signal that cancels ctx, both end the forward at exit 0: nothing
+		// ran whose own status the answer would be, and the tunnel is closed either way.
 		cancel()
 		<-done
 		return nil

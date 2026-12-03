@@ -170,7 +170,11 @@ func (w *wgExec) command(ctx context.Context, cmdline string, multiplex bool) *e
 	if w.bot != nil {
 		return botSSHCommand(ctx, args, w.bot.grant)
 	}
-	return exec.CommandContext(ctx, "ssh", args...)
+	cmd := exec.CommandContext(ctx, "ssh", args...)
+	// A person's ssh runs tnctl wg-proxy as its ProxyCommand too, and the child holds ssh's stderr
+	// pipe: Wait must not wait for the proxy after ssh is gone (see sshWaitDelay).
+	cmd.WaitDelay = sshWaitDelay
+	return cmd
 }
 
 func (w *wgExec) Run(ctx context.Context, cmdline string) (execResult, error) {
@@ -225,7 +229,8 @@ func (w *wgExec) Close() {
 			dest := w.sess.baseArgs[len(w.sess.baseArgs)-1]
 			args := append([]string{}, w.sess.baseArgs[:len(w.sess.baseArgs)-1]...)
 			args = append(args, "-o", "ControlPath="+w.controlPath, "-O", "exit", dest)
-			_ = exec.Command("ssh", args...).Run()
+			// -F none: the cleanup is tnctl's own, and no config file may add to it.
+			_ = exec.Command("ssh", append([]string{"-F", "none"}, args...)...).Run()
 		}
 	}
 	if w.bot != nil {
