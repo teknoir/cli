@@ -238,7 +238,7 @@ func TestSkillsDigest(t *testing.T) {
 }
 
 func TestReadSkill(t *testing.T) {
-	text, digest, err := testBook().read("teknoir-platform", 0)
+	text, digest, err := testBook().read("teknoir-platform", 0, testReadView())
 	if err != nil {
 		t.Fatalf("read(teknoir-platform, 0): %v", err)
 	}
@@ -259,7 +259,7 @@ func TestReadSkill(t *testing.T) {
 		t.Error("the digest is not the head of the text")
 	}
 	for _, name := range []string{"../x", "", "teknoir-robots/../x", "nope"} {
-		if _, _, err := testBook().read(name, 0); err == nil {
+		if _, _, err := testBook().read(name, 0, testReadView()); err == nil {
 			t.Errorf("read(%q) was allowed", name)
 		}
 	}
@@ -268,30 +268,30 @@ func TestReadSkill(t *testing.T) {
 		t.Errorf("skillNames = %v, want the seven guides", skillNames)
 	}
 	for _, name := range skillNames {
-		if _, _, err := testBook().read(name, 0); err != nil {
+		if _, _, err := testBook().read(name, 0, testReadView()); err != nil {
 			t.Errorf("read(%q): %v", name, err)
 		}
 	}
 	// An offset before the guide, past it, at its very end and inside a character are errors, and
 	// none of them panics: the end of a guide is not a byte to look at.
-	_, _, err = testBook().read("teknoir-platform", -1)
+	_, _, err = testBook().read("teknoir-platform", -1, testReadView())
 	if err == nil || !strings.Contains(err.Error(), "outside") {
 		t.Errorf("offset -1: %v", err)
 	}
 	book := testBook()
 	body := book.skills["teknoir-platform"].text
-	_, _, err = testBook().read("teknoir-platform", 1<<20)
+	_, _, err = testBook().read("teknoir-platform", 1<<20, testReadView())
 	if err == nil || !strings.Contains(err.Error(), "offset must be below") || !strings.Contains(err.Error(), strconv.Itoa(len(body))) {
 		t.Errorf("a far offset: %v", err)
 	}
-	if page, digest, err := testBook().read("teknoir-platform", len(body)); err == nil || page != "" || digest != "" ||
+	if page, digest, err := testBook().read("teknoir-platform", len(body), testReadView()); err == nil || page != "" || digest != "" ||
 		!strings.Contains(err.Error(), "is the end of the guide") || !strings.Contains(err.Error(), "there is no more") {
 		t.Errorf("offset len(body): %q, %q, %v", page, digest, err)
 	}
 	// An offset inside a character is an error: the page would start with a continuation byte.
 	for i := 0; i < len(body); i++ {
 		if !utf8.RuneStart(body[i]) {
-			if _, _, err := testBook().read("teknoir-platform", i); err == nil || !strings.Contains(err.Error(), "inside a character") {
+			if _, _, err := testBook().read("teknoir-platform", i, testReadView()); err == nil || !strings.Contains(err.Error(), "inside a character") {
 				t.Errorf("offset %d is inside a character: %v", i, err)
 			}
 			break
@@ -299,14 +299,14 @@ func TestReadSkill(t *testing.T) {
 	}
 	// The last character's offset still reads: the page is that character.
 	if last := len(body) - 1; utf8.RuneStart(body[last]) {
-		if page, _, err := testBook().read("teknoir-platform", last); err != nil || page != body[last:] {
+		if page, _, err := testBook().read("teknoir-platform", last, testReadView()); err != nil || page != body[last:] {
 			t.Errorf("the last character's offset: %q, %v", page, err)
 		}
 	}
 	// An empty guide has one page, at offset 0: reading it is not a panic either.
 	saved := book.skills["teknoir-platform"]
 	book.skills["teknoir-platform"] = skill{description: saved.description}
-	if page, _, err := book.read("teknoir-platform", 0); err != nil || page != "" {
+	if page, _, err := book.read("teknoir-platform", 0, testReadView()); err != nil || page != "" {
 		t.Errorf("offset 0 of an empty guide: %q, %v", page, err)
 	}
 }
@@ -350,11 +350,11 @@ func TestReadSkillPages(t *testing.T) {
 		if pages > 10 {
 			t.Fatal("the pages do not end")
 		}
-		page, digest, err := testBook().read("teknoir-platform", offset)
+		page, digest, err := testBook().read("teknoir-platform", offset, testReadView())
 		if err != nil {
 			t.Fatalf("offset %d: %v", offset, err)
 		}
-		if digest != testBook().skills["teknoir-platform"].digest {
+		if digest != cutUTF8(testBook().skills["teknoir-platform"].text, maxSkillDigest, "…") {
 			t.Error("a later page carries another digest")
 		}
 		if len(page) > maxSkillText+maxNextPageLine {

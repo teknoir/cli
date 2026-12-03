@@ -429,11 +429,12 @@ const (
 	maxSkillDescription = 1024
 )
 
-// skill is one guide, split into its description and its body.
+// skill is one guide: the description of its frontmatter, and the body below it as the kit holds it,
+// tags and all. read renders the body for its reader, and every page, digest included, comes from
+// the rendered text.
 type skill struct {
 	description string
 	text        string
-	digest      string
 }
 
 // splitSkill splits a SKILL.md into the description of its YAML frontmatter and the body below it.

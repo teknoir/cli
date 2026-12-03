@@ -37,6 +37,10 @@ func (p *op) agentsMDBlock() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	b, err = p.renderForAudience("AGENTS.snippet.md", b)
+	if err != nil {
+		return "", err
+	}
 	return agentsMDBegin + "\n" + strings.TrimRight(string(b), "\n") + "\n" + agentsMDEnd + "\n", nil
 }
 

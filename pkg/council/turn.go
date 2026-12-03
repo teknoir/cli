@@ -1373,7 +1373,8 @@ func runReadSkill(t *turn, r *runRole, input json.RawMessage) tools.Result {
 		msg := "there is no guide named " + cutUTF8(in.Name, 64, "…") + "; use one of the guides your instructions list"
 		return tools.Result{Text: msg, Digest: msg, IsError: true}
 	}
-	text, digest, err := t.d.book.read(in.Name, in.Offset)
+	hostAccess := t.council != nil && t.council.snap != nil && t.council.snap.HostAccess
+	text, digest, err := t.d.book.read(in.Name, in.Offset, kitViewFor(r.runLevel, hostAccess))
 	if err != nil {
 		msg := err.Error()
 		return tools.Result{Text: msg, Digest: msg, IsError: true}

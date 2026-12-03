@@ -5,6 +5,7 @@ package agentkit
 // heading outside a fenced code block.
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -19,6 +20,8 @@ import (
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
+
+	render "github.com/teknoir/cli/pkg/agentkit"
 )
 
 // kitVersion is the version every skill's metadata.teknoir-kit-version must carry: the package's Version.
@@ -586,4 +589,83 @@ func relTo(base, target string) (string, error) {
 		return "", fmt.Errorf("%s is not below %s", target, base)
 	}
 	return strings.TrimPrefix(target, base+"/"), nil
+}
+
+// kitAudienceViews are the readers every kit markdown file must render as itself for: a person's
+// agent and a TeknoirBot at each access level. Today's kit carries no tags, so each view renders the
+// file byte for byte; a later task that tags passages replaces this list with per-file expectations.
+var kitAudienceViews = []struct {
+	name string
+	view render.View
+}{
+	{"person", render.View{Person: true}},
+	{"bot none", render.View{Level: "none"}},
+	{"bot read", render.View{Level: "read"}},
+	{"bot creator", render.View{Level: "creator"}},
+	{"bot creator with device access", render.View{Level: "creator", Device: true}},
+	{"bot creator with root on its own computer", render.View{Level: "creator", Host: true}},
+}
+
+// kitMarkdown is every markdown file whose passages may carry audience tags: the skills, and the
+// AGENTS.md snippet.
+func kitMarkdown(t *testing.T) []string {
+	t.Helper()
+	var files []string
+	err := fs.WalkDir(FS, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		switch {
+		case strings.HasSuffix(p, "/AGENTS.snippet.md") || p == "AGENTS.snippet.md":
+			files = append(files, p)
+		case strings.HasPrefix(p, "skills/") && strings.HasSuffix(p, ".md"):
+			files = append(files, p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		t.Fatal("the embedded kit has no markdown file to check")
+	}
+	sort.Strings(files)
+	return files
+}
+
+// TestKitTagsLint: every markdown file of the embedded kit carries well-formed audience tags.
+func TestKitTagsLint(t *testing.T) {
+	for _, name := range kitMarkdown(t) {
+		data, err := fs.ReadFile(FS, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := render.LintTags(data); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// TestKitRendersAsItself: the kit as embedded carries no tags, so it renders byte for byte as it is
+// for every reader: a person's agent, and a TeknoirBot at every level.
+func TestKitRendersAsItself(t *testing.T) {
+	for _, name := range kitMarkdown(t) {
+		data, err := fs.ReadFile(FS, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, tc := range kitAudienceViews {
+			got, err := render.Render(data, tc.view)
+			if err != nil {
+				t.Errorf("%s for the %s view: %v", name, tc.name, err)
+				continue
+			}
+			if !bytes.Equal(got, data) {
+				t.Errorf("%s for the %s view: the rendering differs from the source", name, tc.name)
+			}
+		}
+	}
 }

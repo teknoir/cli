@@ -909,3 +909,32 @@ func TestAgentManagedWithoutClaude(t *testing.T) {
 		t.Errorf("the skills root survived the uninstall: %v", err)
 	}
 }
+
+// TestAgentAudienceFlag: --audience is wired to the install and the list, its default is person, and
+// an unknown value is refused before anything is written.
+func TestAgentAudienceFlag(t *testing.T) {
+	home, _ := agentHome(t)
+	out, _, err := runCLI(t, nil, "agent", "install", "--agent", "claude", "--audience", "bot-read")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "teknoir-platform", "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+	// The list visits both scopes by default; the project scope has no install, so --user is used.
+	if out, _, err := runCLI(t, nil, "agent", "list", "--agent", "claude", "--user", "--audience", "bot-read", "--check"); err != nil {
+		t.Fatalf("list --audience bot-read --check: %v\n%s", err, out)
+	}
+	// The default audience is person, and the kit carries no tags, so the person's check is in sync too.
+	if out, _, err := runCLI(t, nil, "agent", "list", "--agent", "claude", "--user", "--check"); err != nil {
+		t.Fatalf("list --check with the default audience: %v\n%s", err, out)
+	}
+	// An unknown audience is a usage error, and nothing is written.
+	_, _, err = runCLI(t, nil, "agent", "install", "--agent", "claude", "--audience", "bot")
+	if err == nil || !strings.Contains(err.Error(), "unknown audience") {
+		t.Fatalf("install --audience bot: %v", err)
+	}
+	if _, _, err := runCLI(t, nil, "agent", "list", "--user", "--audience", "bot"); err == nil {
+		t.Error("list --audience bot was allowed")
+	}
+}

@@ -13,7 +13,8 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/teknoir/cli/agentkit"
+	embedkit "github.com/teknoir/cli/agentkit"
+	"github.com/teknoir/cli/pkg/agentkit"
 	"github.com/teknoir/cli/pkg/council/hub"
 )
 
@@ -31,7 +32,7 @@ func mapKit(bodies map[string]string) fstest.MapFS {
 // embeddedGuide is the embedded kit's SKILL.md of name.
 func embeddedGuide(t *testing.T, name string) string {
 	t.Helper()
-	data, err := agentkit.FS.ReadFile("skills/" + name + "/SKILL.md")
+	data, err := embedkit.FS.ReadFile("skills/" + name + "/SKILL.md")
 	if err != nil {
 		t.Fatalf("the embedded kit has no %s: %v", name, err)
 	}
@@ -83,7 +84,7 @@ func TestSkillBookEmpty(t *testing.T) {
 		if digest := book.digest(nil); digest != "" {
 			t.Errorf("digest = %q, want empty", digest)
 		}
-		if _, _, err := book.read("teknoir-platform", 0); err == nil {
+		if _, _, err := book.read("teknoir-platform", 0, testReadView()); err == nil {
 			t.Error("read found a guide in an empty kit")
 		}
 	}
@@ -92,7 +93,7 @@ func TestSkillBookEmpty(t *testing.T) {
 // TestSkillBookMatchesTheEmbeddedKit: the book of the embedded kit is today's behaviour, guide for
 // guide: the kit order, one "<name>: <description>" line per guide, and the same pages.
 func TestSkillBookMatchesTheEmbeddedKit(t *testing.T) {
-	book := newSkillBook(agentkit.FS)
+	book := newSkillBook(embedkit.FS)
 	if got := book.names(); !equal(got, skillNames) {
 		t.Errorf("names() = %v, want the kit order %v", got, skillNames)
 	}
@@ -104,7 +105,7 @@ func TestSkillBookMatchesTheEmbeddedKit(t *testing.T) {
 		}
 		lines = append(lines, name+": "+description)
 
-		text, digest, err := book.read(name, 0)
+		text, digest, err := book.read(name, 0, testReadView())
 		if err != nil {
 			t.Fatalf("read(%s): %v", name, err)
 		}
@@ -304,7 +305,7 @@ func TestKitFSUnlistableDirFallsBackEntirely(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	want := newSkillBook(agentkit.FS).digest([]string{"teknoir-platform"})
+	want := newSkillBook(embedkit.FS).digest([]string{"teknoir-platform"})
 	if got := newSkillBook(KitFS(dir)).digest([]string{"teknoir-platform"}); got != want {
 		t.Errorf("the digest = %q, want the embedded guide's %q", got, want)
 	}
@@ -429,7 +430,7 @@ func TestSkillBookKeepsToTheCaps(t *testing.T) {
 			t.Fatalf("names() = %v, want %v", got, want)
 		}
 		for _, n := range []string{"x.bak", "Bad_Name"} {
-			_, _, err := book.read(n, 0)
+			_, _, err := book.read(n, 0, testReadView())
 			want := "there is no guide named " + n + "; use one of the guides your instructions list"
 			if err == nil || err.Error() != want {
 				t.Errorf("read(%q) = %v, want %q: the caps never announce it", n, err, want)
@@ -455,11 +456,11 @@ func TestSkillBookKeepsToTheCaps(t *testing.T) {
 		if len(joined) > maxSkillsHeaderLen {
 			t.Errorf("the joined header is %d bytes", len(joined))
 		}
-		if err := new(hub.Client).SetCaps(hub.Caps{Proto: 2, Kit: agentkit.Version, Tools: []string{"whoami"}, Skills: got}); err != nil {
+		if err := new(hub.Client).SetCaps(hub.Caps{Proto: 2, Kit: embedkit.Version, Tools: []string{"whoami"}, Skills: got}); err != nil {
 			t.Errorf("the caps refuse the book's names: %v", err)
 		}
 		// A guide past the cap is not readable either.
-		if _, _, err := book.read("x-69", 0); err == nil {
+		if _, _, err := book.read("x-69", 0, testReadView()); err == nil {
 			t.Error("the book reads an extra it did not announce")
 		}
 	})
@@ -481,10 +482,10 @@ func TestSkillBookKeepsToTheCaps(t *testing.T) {
 		if last, want := got[len(got)-1], "x29"+strings.Repeat("y", 60); last != want {
 			t.Errorf("the last name is %q, want %q", last, want)
 		}
-		if _, _, err := book.read("x59"+strings.Repeat("y", 60), 0); err == nil {
+		if _, _, err := book.read("x59"+strings.Repeat("y", 60), 0, testReadView()); err == nil {
 			t.Error("the book reads an extra past the header's bytes")
 		}
-		if err := new(hub.Client).SetCaps(hub.Caps{Proto: 2, Kit: agentkit.Version, Tools: []string{"whoami"}, Skills: got}); err != nil {
+		if err := new(hub.Client).SetCaps(hub.Caps{Proto: 2, Kit: embedkit.Version, Tools: []string{"whoami"}, Skills: got}); err != nil {
 			t.Errorf("the caps refuse the book's names: %v", err)
 		}
 	})
@@ -505,7 +506,7 @@ func TestSkillBookKeepsToTheCaps(t *testing.T) {
 		if last, want := got[len(got)-1], "a29"+strings.Repeat("b", 60); last != want {
 			t.Errorf("the last name is %q, want %q", last, want)
 		}
-		if _, _, err := book.read("zz", 0); err == nil {
+		if _, _, err := book.read("zz", 0, testReadView()); err == nil {
 			t.Error("the book kept a short extra after one that did not fit")
 		}
 	})
@@ -616,7 +617,7 @@ func TestDaemonSkillNames(t *testing.T) {
 		t.Errorf("SkillNames() = %v, want %v", got, want)
 	}
 	// The embedded kit is the seven, in the order the prompts and read_skill keep.
-	h.cfg.Skills = agentkit.FS
+	h.cfg.Skills = embedkit.FS
 	d, err = New(h.cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -632,5 +633,120 @@ func TestDaemonSkillNames(t *testing.T) {
 	}
 	if got := d.SkillNames(); len(got) != 0 {
 		t.Errorf("SkillNames() = %v, want none", got)
+	}
+}
+
+// TestSkillBookRendersForTheView: a guide with audience tags is read as the reader's view renders
+// it, and the digest is the rendered text's head.
+func TestSkillBookRendersForTheView(t *testing.T) {
+	body := "head\n<!-- for: person -->\nperson only\n<!-- /for -->\n" +
+		"<!-- for: bot -->\nbot only\n<!-- /for -->\n" +
+		"<!-- for: read -->\nread only\n<!-- /for -->\n" +
+		"<!-- for: device -->\ndevice only\n<!-- /for -->\ntail\n"
+	book := newSkillBook(mapKit(map[string]string{"teknoir-platform": body}))
+	cases := []struct {
+		name string
+		v    agentkit.View
+		want string
+	}{
+		{"bot read", agentkit.View{Level: "read"}, "head\nbot only\nread only\ntail\n"},
+		{"bot creator with device", agentkit.View{Level: "creator", Device: true}, "head\nbot only\ndevice only\ntail\n"},
+		{"person", agentkit.View{Person: true}, "head\nperson only\ntail\n"},
+	}
+	for _, tc := range cases {
+		text, digest, err := book.read("teknoir-platform", 0, tc.v)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if text != tc.want {
+			t.Errorf("%s: read = %q, want %q", tc.name, text, tc.want)
+		}
+		if want := cutUTF8(tc.want, maxSkillDigest, "…"); digest != want {
+			t.Errorf("%s: digest = %q, want %q", tc.name, digest, want)
+		}
+		if strings.Contains(text, "<!--") {
+			t.Errorf("%s: a tag line reached the reader", tc.name)
+		}
+	}
+}
+
+// TestSkillBookPagesTheRenderedText: the paging offsets count the rendered bytes, so the pages join
+// back into what the reader's view renders.
+func TestSkillBookPagesTheRenderedText(t *testing.T) {
+	// Long enough to page: an untagged filler, and a block dropped for a read reader that would
+	// otherwise be counted.
+	body := strings.Repeat("filler line\n", 2000) + "<!-- for: person -->\n" + strings.Repeat("person line\n", 400) + "<!-- /for -->\nend\n"
+	book := newSkillBook(mapKit(map[string]string{"teknoir-platform": body}))
+	v := agentkit.View{Level: "read"}
+	want, err := agentkit.Render([]byte(body), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want) <= maxSkillText {
+		t.Fatalf("the rendered guide is %d bytes: the test needs one over %d", len(want), maxSkillText)
+	}
+	var joined strings.Builder
+	offset := 0
+	for pages := 0; ; pages++ {
+		if pages > 10 {
+			t.Fatal("the pages do not end")
+		}
+		page, digest, err := book.read("teknoir-platform", offset, v)
+		if err != nil {
+			t.Fatalf("offset %d: %v", offset, err)
+		}
+		if digest != cutUTF8(string(want), maxSkillDigest, "…") {
+			t.Errorf("offset %d carries the digest %q", offset, digest)
+		}
+		if i := strings.Index(page, "\n\n[more: read_skill with offset "); i >= 0 {
+			var n int
+			if _, err := fmt.Sscanf(page[i:], "\n\n[more: read_skill with offset %d]", &n); err != nil {
+				t.Fatalf("the [more] line: %v", err)
+			}
+			joined.WriteString(page[:i])
+			offset = n
+			continue
+		}
+		joined.WriteString(page)
+		break
+	}
+	if joined.String() != string(want) {
+		t.Errorf("the pages join into %d bytes, want the %d rendered", joined.Len(), len(want))
+	}
+	// An offset past the rendered guide is an error: the dropped block does not extend it.
+	if _, _, err := book.read("teknoir-platform", len(want), v); err == nil || !strings.Contains(err.Error(), "is the end of the guide") {
+		t.Errorf("the offset of the rendered end: %v", err)
+	}
+}
+
+// TestSkillBookBrokenTags: a guide whose audience tags are broken gives an error, and nothing panics.
+func TestSkillBookBrokenTags(t *testing.T) {
+	book := newSkillBook(mapKit(map[string]string{
+		"teknoir-platform": "text\n<!-- for: bot -->\nnever closed\n",
+		"teknoir-robots":   "fine\n",
+	}))
+	_, _, err := book.read("teknoir-platform", 0, agentkit.View{Level: "read"})
+	if err == nil || !strings.Contains(err.Error(), "the guide teknoir-platform has broken audience tags") ||
+		!strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("read over broken tags: %v", err)
+	}
+	// Another guide of the same book reads as it should.
+	if text, _, err := book.read("teknoir-robots", 0, agentkit.View{Level: "read"}); err != nil || text != "fine\n" {
+		t.Errorf("a good guide beside a broken one: %q, %v", text, err)
+	}
+}
+
+// TestKitViewFor: the daemon's view is a bot's at the role's level, with the snapshot's host access,
+// and device access is off until the later task that reads it.
+func TestKitViewFor(t *testing.T) {
+	for level, want := range map[string]string{
+		"none": "none", "read": "read", "creator": "creator", "": "none", "other": "none",
+	} {
+		if got := kitViewFor(level, false); got.Level != want || got.Person || got.Device || got.Host {
+			t.Errorf("kitViewFor(%q, false) = %+v", level, got)
+		}
+	}
+	if got := kitViewFor("creator", true); !got.Host {
+		t.Errorf("kitViewFor(creator, true) = %+v, want Host", got)
 	}
 }
