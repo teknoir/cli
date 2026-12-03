@@ -177,7 +177,8 @@ app is reachable this way only once it is declared as one of them.
 <!-- for: device -->
 At Act as me with device access you run these yourself: `--wait=applied` and `tnctl config wait --for
 applied|ready` read the robot over a device shell, and `tnctl port-forward <device> <service-id> --
-<command>` runs the command with the tunnel open on `127.0.0.1` (closed after, or with `--for <dur>`).
+<command>` runs the command with the tunnel open on `127.0.0.1` (closed after, or with `--for <dur>`
+of at most `10m`).
 <!-- /for -->
 
 ## Hazards and the errors you will see
@@ -219,17 +220,16 @@ anything on the bot's own computer.
 <!-- for: device -->
 At Act as me with device access the bot also has a device shell: `tnctl exec`, `tnctl logs` and
 `tnctl port-forward` reach another device, with risky commands waiting for the person's OK (skill
-`teknoir-platform`). Everything above applies to the bot's own computer, and only there, for what
-runs inside it.
+`teknoir-platform`). Everything else in this skill applies to the bot's own computer only.
 <!-- /for -->
 <!-- for: none, read, nodevice -->
 The bot has no shell on a device and no `ssh`, `exec` or `port-forward` over Tunneling. Everything
-above applies to the bot's own computer, and only there.
+else in this skill applies to the bot's own computer only.
 <!-- /for -->
 <!-- for: person -->
 Without device access the bot has no shell on a device and no `ssh`, `exec` or `port-forward` over
 Tunneling; at Act as me with device access it runs `exec`, `logs` and `port-forward` itself. Everything
-above applies to the bot's own computer, and only there, for what runs inside it.
+else in this skill applies to the bot's own computer only.
 <!-- /for -->
 
 - `kubectl` and `buildctl` are the bot's tools on its own VM; they do not reach another device.

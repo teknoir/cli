@@ -10,7 +10,10 @@ Physical onboarding (`tnctl bootstrap`), `ssh`, `exec`, and pushing an image to 
 <!-- for: device -->
 Physical onboarding (`tnctl bootstrap`), an interactive `ssh`, and pushing an image to a registry or to git are a person's steps: give them the exact command. You run device commands with `tnctl exec`, and a risky one waits for the person's OK.
 <!-- /for -->
-<!-- for: none, read, nodevice -->
+<!-- for: none, read -->
 Physical onboarding (`tnctl bootstrap`), `ssh`, `exec`, and pushing an image to a registry or to git are a person's steps: give them the exact command. Act as me with device access lets you run device commands with `tnctl exec`.
+<!-- /for -->
+<!-- for: nodevice -->
+Physical onboarding (`tnctl bootstrap`), `ssh`, `exec`, and pushing an image to a registry or to git are a person's steps: give them the exact command. Device access is not enabled on this platform yet: give the person the exact `tnctl exec ...` command.
 <!-- /for -->
 tnctl exits 6 when not allowed and 5 when the platform rejects a change; report them, do not work around them.

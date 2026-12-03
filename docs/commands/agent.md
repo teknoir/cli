@@ -172,8 +172,9 @@ Claude Code can also take the kit as a plugin, from the repository:
 /plugin install teknoir@teknoir-agent-kit
 ```
 
-The plugin has no hook: a hook that sees every command is installed only with `tnctl agent install
---hooks`.
+The plugin is `plugin/teknoir/`, the kit rendered for the person view and generated from `agentkit/`
+(`go run ./agentkit/internal/genplugin`). The plugin has no hook: a hook that sees every command is
+installed only with `tnctl agent install --hooks`.
 
 ## Output and exit codes
 

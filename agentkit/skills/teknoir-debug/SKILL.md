@@ -237,7 +237,7 @@ exit code. The Code column gives the platform's name for reference.
 
 | Code | HTTP | tnctl | Meaning | What you do |
 |---|---|---|---|---|
-| `terminal_off` | 409 | **5** | the robot's Shell is off (or paused, `disabled`, `tunneling-off`, `outdated`) | read `.terminal.state` from `tnctl api GET <teamspace>/robots/<robot>/access -o json`. If it is `off`, a person turns the Shell on in the portal, then you ask again. Any other state is an admin's job (see Tunneling), or a person runs `tnctl logs`. |
+| `terminal_off` | 409 | **5** | the robot's Shell is off (or paused, `disabled`, `tunneling-off`, `outdated`) | read `.terminal.state` from `tnctl api GET <teamspace>/robots/<robot>/access -o json`. If it is `off`, a person turns the Shell on in the portal, then you ask again. Any other state is an admin's job (see Tunneling), or `tnctl logs` reads the logs. |
 | `not_ready` | 409 | 8 | the message says the Shell is starting | ask again after 5 s, at most a few times |
 | `not_started` | 409 | 8 | "The container has not started yet.": an image pull or volume wait, so there is no log | do not retry; read the events with `inspect pod` |
 | `invalid` | 400 | 5 | the platform refused a parameter | fix the command; do not retry |
@@ -247,13 +247,19 @@ exit code. The Code column gives the platform's name for reference.
 | `no_write` | 403 | 6 | the person needs the developer role in the teamspace | a teamspace admin |
 | `no_exec` | 403 | 6 | the person may not open a terminal on devices here (`pods/exec`) | a teamspace admin |
 | `offline` | 503 | 1 | the robot is offline | step 3 |
-| `unavailable` | 503 | 1 | inspection is off on this platform, or this robot cannot answer it (an older robot agent or web terminal) | a person runs `tnctl logs` from their computer; an admin updates the robot |
+| `unavailable` | 503 | 1 | inspection is off on this platform, or this robot cannot answer it (an older robot agent or web terminal) | `tnctl logs` reads the logs; an admin updates the robot |
 | `rate_limited`, `session_limit` | 429 | 9 | too many reads, or 5 sessions already open | wait, close a Shell tab, or ask again |
 | `busy` | 429 | 9 | the robot or the portal is busy with other reads | wait `error.retryAfter` s and retry once |
 | `too_large` | 413 | 1 | the answer is bigger than the platform allows | narrow it with `--tail` or `--since` |
 | `device_error` | 502 | 1 | the read failed on the robot | retry once; then a person |
 | `timeout` | 504 | 4 | the read took too long | retry once with a smaller tail |
 
+<!-- for: person, none, read, nodevice -->
+When a row sends you to `tnctl logs`, a person runs `tnctl logs` from their computer.
+<!-- /for -->
+<!-- for: device -->
+When a row sends you to `tnctl logs`, run it yourself: `tnctl logs <robot> <resource|pod> --tail N`.
+<!-- /for -->
 `ImagePullBackOff`, `CrashLoopBackOff` and the virtual device's `NotAdmitted` reasons are in
 [references/failures.md](references/failures.md).
 
@@ -268,14 +274,26 @@ terminal.
   an inspect route with a raw `tnctl api`: a bare GET without `enable=false` turns the Shell on for a
   person - a state change through a read.
 - **A person turns it on** on the robot's page in the portal (the Shell button), or by opening a
-  terminal there once. A bot never can, and a bot can never read the robot's logs without it.
+  terminal there once.
+<!-- for: person, none, read, nodevice -->
+  A bot never can, and a bot can never read the robot's logs without it.
+<!-- /for -->
+<!-- for: device -->
+  A bot never needs the Shell for this: read logs with `tnctl logs <robot> <resource|pod> --tail N`.
+<!-- /for -->
 - When it is off, `inspect` exits 5 and says so. Give the person the robot and the pod
   (`<namespace>/<pod>`) and ask them to turn the Shell on in the portal; then retry.
 
 ## Hand-over to a person
 
+<!-- for: person, none, read, nodevice -->
 Hand over when the answer needs something only a person has: a shell on the robot, the portal, an
 admin right, or a physical check.
+<!-- /for -->
+<!-- for: device -->
+Hand over when the answer needs something only a person has: the portal, an admin right, or a
+physical check.
+<!-- /for -->
 
 | When | Why | What to give them |
 |---|---|---|
@@ -284,15 +302,19 @@ admin right, or a physical check.
 | the robot is `Offline` for more than 5 minutes | power or network on site | the last-seen age and the tunnel state |
 | the robot is `Registered` | it was never bootstrapped | `tnctl bootstrap <device> ...` (teknoir-robots); it needs the device login |
 | `WaitingForDevice` for more than a minute | no device, no keys, or a conflict with another robot or a TeknoirBot | the `phaseMessage`; a teamspace admin |
-<!-- for: person, none, read, nodevice -->
-| `disk`, `node-pressure`, or anything needing `df`, `journalctl` or `kube-system` | needs a shell on the device | `tnctl exec <robot> -- df -h /`, `tnctl logs <robot> <resource>` |
-<!-- /for -->
-<!-- for: device -->
-| `disk`, `node-pressure`, or anything needing `df`, `journalctl` or `kube-system` | needs a shell on the device | run it yourself: `tnctl exec --root <device> -- df -h /`, `tnctl logs <device> <resource>` |
-<!-- /for -->
 | exit 6 and the message names the developer role or pods/exec, or a bot at Read only | rights, not a fault | ask a teamspace admin, or switch the bot to Act as me |
 | the fix is a configuration change and the bot is at `read` | writes need `creator` | the exact `tnctl config` command, from teknoir-config |
 | a virtual device's `NotAdmitted` or `Failed` | the fleet API does not return it | the device or bot page in the portal; an admin changes the allowance |
+<!-- for: person, none, read, nodevice -->
+| When | Why | What to give them |
+|---|---|---|
+| `disk`, `node-pressure`, or anything needing `df`, `journalctl` or `kube-system` | needs a shell on the device | `tnctl exec <robot> -- df -h /`, `tnctl logs <robot> <resource>` |
+<!-- /for -->
+<!-- for: device -->
+| When | Why | What you do |
+|---|---|---|
+| `disk`, `node-pressure`, or anything needing `df`, `journalctl` or `kube-system` | needs a shell on the device | run it yourself: `tnctl exec --root <device> -- df -h /`, `tnctl logs <device> <resource>` |
+<!-- /for -->
 
 <!-- for: person, none, read, nodevice -->
 Person-only tools, with the exact command. They run over WireGuard, and a bot at Off, Read only or
@@ -309,7 +331,6 @@ tnctl wg status <device>                             # is the tunnel up, and whe
 These tools, with the exact command. They all run over WireGuard, and you run them yourself:
 
 ```bash
-tnctl ssh <device>                                   # a shell on the robot (a person only: you have no terminal)
 tnctl exec --root <robot> -- k3s kubectl get pods -A  # one command, as root (tnctl answers sudo's password prompt)
 tnctl logs <robot> <resource|pod> --tail 100         # live logs over the tunnel
 tnctl wg status <device>                             # is the tunnel up, and where it goes
@@ -318,7 +339,6 @@ tnctl wg status <device>                             # is the tunnel up, and whe
 Root reads run at once; root changes wait for the person's OK (exit 10: run the same command again to
 keep waiting).
 <!-- /for -->
-
 <!-- for: none, read, nodevice -->
 A bot has `tnctl inspect logs` instead of `tnctl logs`, and nothing instead of `ssh` and `exec`.
 <!-- /for -->
@@ -370,14 +390,21 @@ own bash is fine) and needs jq 1.6 or newer.
 | `tnctl inspect pod`, `logs`, `release` | no | **no**: exit 6 | yes |
 | `tnctl mqtt stream .../state/events` | no | yes | yes |
 <!-- for: none, read, nodevice -->
-| `tnctl ssh`, `exec`, `logs`, `wg`, `port-forward` | refused, whatever the access | refused | refused |
+| Action | `none` | `read` | `creator` |
+|---|---|---|---|
+| `tnctl ssh`, `exec`, `logs`, `wg`, `port-forward`, `socks-proxy` | refused | refused | refused |
 <!-- /for -->
 <!-- for: person -->
-| `tnctl ssh` | refused, whatever the access | refused | refused |
-| `tnctl exec`, `logs`, `wg status` | refused, whatever the access | refused | yes at Act as me with device access |
+| Action | `none` | `read` | `creator` |
+|---|---|---|---|
+| `tnctl ssh`, `socks-proxy` | refused | refused | refused |
+| `tnctl exec`, `logs`, `wg status`, `port-forward` | refused | refused | yes at Act as me with device access |
 <!-- /for -->
 <!-- for: device -->
-| `tnctl exec`, `logs`, `wg status` | refused, whatever the access | refused | yes: with the creator's rights |
+| Action | `none` | `read` | `creator` |
+|---|---|---|---|
+| `tnctl ssh`, `socks-proxy` | refused | refused | refused (no terminal) |
+| `tnctl exec`, `logs`, `wg status`, `port-forward` | refused | refused | yes: with the creator's rights |
 <!-- /for -->
 
 - Branch on `.bot.access`, never on the text of an error message (the one exception: the inspect

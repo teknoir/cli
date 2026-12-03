@@ -256,14 +256,20 @@ has no dry run, so read `config diff` first.
 |---|---|---|
 | `published` | device-controller evaluated the write and published the configuration; the override is `active` or `redundant` | yes |
 <!-- for: device -->
+| Level | Means | Bot |
+|---|---|---|
 | `applied` | the robot has it: a HelmChart with the published values and version and its helm Job succeeded, a workload with the published image | needs a device shell: **yes** |
 | `ready` | applied, and the rollout is complete: pods Ready, no restart for 20 s | needs a device shell: **yes** |
 <!-- /for -->
 <!-- for: person -->
+| Level | Means | Bot |
+|---|---|---|
 | `applied` | the robot has it: a HelmChart with the published values and version and its helm Job succeeded, a workload with the published image | needs a device shell: yes for a person, and for a bot at Act as me with device access |
 | `ready` | applied, and the rollout is complete: pods Ready, no restart for 20 s | needs a device shell: yes for a person, and for a bot at Act as me with device access |
 <!-- /for -->
 <!-- for: none, read, nodevice -->
+| Level | Means | Bot |
+|---|---|---|
 | `applied` | the robot has it: a HelmChart with the published values and version and its helm Job succeeded, a workload with the published image | needs a device shell: **refused** |
 | `ready` | applied, and the rollout is complete: pods Ready, no restart for 20 s | needs a device shell: **refused** |
 <!-- /for -->
@@ -331,10 +337,19 @@ In bot mode everything here works the same, with these differences. Read `.bot.a
 | `set`, `unset`, `delete`, `on`, `off`, `reset <resource>`, `add`, `edit`, `remove`, `try`, `untry` | no: exit 6 | yes |
 | `reset --all` | never | never: `A TeknoirBot may not use this endpoint.` Reset one resource at a time |
 | `promote` | no | yes, and it returns secrets: ask the person first |
+<!-- for: person -->
+| Action | `read` | `creator` |
+|---|---|---|
+| `--wait=applied`, `--wait=ready`, a bare `--wait` | refused | yes with device access; refused without |
+<!-- /for -->
 <!-- for: device -->
+| Action | `read` | `creator` |
+|---|---|---|
 | `--wait=applied`, `--wait=ready`, a bare `--wait` | refused | yes: they read the robot over a device shell |
 <!-- /for -->
 <!-- for: none, read, nodevice -->
+| Action | `read` | `creator` |
+|---|---|---|
 | `--wait=applied`, `--wait=ready`, a bare `--wait` | refused | refused |
 <!-- /for -->
 
@@ -351,6 +366,9 @@ In bot mode everything here works the same, with these differences. Read `.bot.a
   too, with exit 6 **before anything is written** (`a TeknoirBot cannot run commands on devices:
   --wait=<level> needs a device shell; use --wait=published`). `config wait` defaults to `--for ready`:
   always pass `--for published`.
+<!-- /for -->
+<!-- for: person -->
+- `config wait` defaults to `--for ready`: without device access a bot passes `--for published`.
 <!-- /for -->
 - A 401 means the bot's key was not accepted: a person must re-create the bot. Never run `tnctl login`
   from a bot and never type a Teknoir password into its computer.

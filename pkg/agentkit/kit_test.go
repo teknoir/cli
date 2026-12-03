@@ -136,7 +136,7 @@ func TestAgentsSnippetHasNoMarkers(t *testing.T) {
 	}
 }
 
-// The repository's marketplace file offers the kit as ./agentkit.
+// The repository's marketplace file offers the kit as the generated plugin tree, ./plugin/teknoir.
 func TestMarketplace(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", ".claude-plugin", "marketplace.json"))
 	if err != nil {
@@ -159,8 +159,11 @@ func TestMarketplace(t *testing.T) {
 	if m.Name != "teknoir-agent-kit" || m.Owner.Name != "Teknoir" {
 		t.Errorf("marketplace.json: %+v", m)
 	}
-	if len(m.Plugins) != 1 || m.Plugins[0].Name != "teknoir" || m.Plugins[0].Source != "./agentkit" {
+	if len(m.Plugins) != 1 || m.Plugins[0].Name != "teknoir" || m.Plugins[0].Source != "./plugin/teknoir" {
 		t.Errorf("plugins: %+v", m.Plugins)
+	}
+	if _, err := os.Stat(filepath.Join("..", "..", "plugin", "teknoir", ".claude-plugin", "plugin.json")); err != nil {
+		t.Errorf("the plugin source has no .claude-plugin/plugin.json: %v", err)
 	}
 	var plugin map[string]any
 	if err := json.Unmarshal(kitFile(t, ".claude-plugin/plugin.json"), &plugin); err != nil {

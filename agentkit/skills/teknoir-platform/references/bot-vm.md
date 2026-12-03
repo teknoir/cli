@@ -139,20 +139,27 @@ unavailable, say so; a person chooses how to continue.
 | The bot cannot | Who can |
 |---|---|
 | Remove, disable or enable a robot or a device | A teamspace admin |
-<!-- for: none, read, nodevice -->
-| Read a device's login, open a tunnel, run `ssh`, `exec` or `ansible`, or `tnctl bootstrap` | A person with the developer role on a trusted workstation |
-<!-- /for -->
-<!-- for: device -->
-| Read a device's login, run an interactive `ssh`, or `tnctl bootstrap` | A person with the developer role on a trusted workstation |
-<!-- /for -->
-<!-- for: person -->
-| Read a device's login, run an interactive `ssh` or `tnctl bootstrap`, and run `exec`, `logs`, `port-forward` or `ansible` unless its creator turned device access on | A person with the developer role on a trusted workstation |
-<!-- /for -->
 | Delete a robot type or a fleet | A person with write access to the whole teamspace |
 | Manage bots, or change its own access level | The bot's creator (anyone who may edit the bot may lower it) |
 | Reset every override of a robot at once | A person, in the portal |
 | Change its teamspace | Nobody: a bot has one |
 | Re-create itself when its key is gone | Its creator |
+
+<!-- for: none, read, nodevice -->
+| The bot cannot | Who can |
+|---|---|
+| Read a device's login, open a tunnel, run `ssh`, `exec` or `ansible`, or `tnctl bootstrap` | A person with the developer role on a trusted workstation |
+<!-- /for -->
+<!-- for: device -->
+| The bot cannot | Who can |
+|---|---|
+| Read a device's login, run an interactive `ssh`, or `tnctl bootstrap` | A person with the developer role on a trusted workstation |
+<!-- /for -->
+<!-- for: person -->
+| The bot cannot | Who can |
+|---|---|
+| Read a device's login, run an interactive `ssh` or `tnctl bootstrap`, and run `exec`, `logs`, `port-forward` or `ansible` unless its creator turned device access on | A person with the developer role on a trusted workstation |
+<!-- /for -->
 
 When one of these is in the way, print the exact command for the person to run and stop. Do not look
 for a route, a flag or an environment variable that makes the bot do it.

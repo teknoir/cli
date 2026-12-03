@@ -5,6 +5,7 @@ package agentkit
 // heading outside a fenced code block.
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -20,6 +21,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	agentkitplugin "github.com/teknoir/cli/agentkit/internal/plugin"
 	render "github.com/teknoir/cli/pkg/agentkit"
 )
 
@@ -601,7 +603,7 @@ var kitAudienceViews = []struct {
 	{"bot read", render.View{Level: "read"}},
 	{"bot creator", render.View{Level: "creator"}},
 	{"bot creator with device access", render.View{Level: "creator", Device: true}},
-	{"bot creator with root on its own computer", render.View{Level: "creator", Host: true}},
+	{"bot creator with device access and root on its own computer", render.View{Level: "creator", Device: true, Host: true}},
 }
 
 // kitMarkdown is every markdown file whose passages may carry audience tags: the skills, and the
@@ -751,6 +753,15 @@ func TestKitAudienceText(t *testing.T) {
 				t.Errorf("the device view of %s does not contain %q", platformSkill, want)
 			}
 		}
+		i := strings.Index(got, "## Device commands (Act as me)")
+		if i < 0 {
+			t.Fatalf("the device view of %s has no device-command section", platformSkill)
+		}
+		for _, want := range []string{"tnctl exec", "--timeout", "10m", "--for", "tnctl approval wait", "tb-*", "&"} {
+			if !strings.Contains(got[i:], want) {
+				t.Errorf("the device-command section of %s does not contain %q", platformSkill, want)
+			}
+		}
 		for _, banned := range []string{"Device shells are not available to a bot", "which an agent never runs"} {
 			if strings.Contains(got, banned) {
 				t.Errorf("the device view of %s still says %q", platformSkill, banned)
@@ -760,7 +771,7 @@ func TestKitAudienceText(t *testing.T) {
 
 	t.Run("platform: the person still runs the device commands", func(t *testing.T) {
 		got := rendered(t, platformSkill, person)
-		for _, want := range []string{"tnctl ssh", "tnctl exec"} {
+		for _, want := range []string{"tnctl ssh", "tnctl exec", "An agent never runs it: give the person the command."} {
 			if !strings.Contains(got, want) {
 				t.Errorf("the person view of %s does not contain %q", platformSkill, want)
 			}
@@ -772,7 +783,7 @@ func TestKitAudienceText(t *testing.T) {
 
 	t.Run("platform: read points at Act as me", func(t *testing.T) {
 		got := rendered(t, platformSkill, read)
-		for _, want := range []string{"Act as me", "tnctl exec"} {
+		for _, want := range []string{"Act as me", "tnctl exec", "lets you run it"} {
 			if !strings.Contains(got, want) {
 				t.Errorf("the read view of %s does not contain %q", platformSkill, want)
 			}
@@ -784,15 +795,25 @@ func TestKitAudienceText(t *testing.T) {
 
 	t.Run("platform: nodevice says device access is not enabled", func(t *testing.T) {
 		got := rendered(t, platformSkill, nodevice)
-		if !strings.Contains(got, "Device access is not enabled") {
-			t.Errorf("the creator-without-device view of %s does not say device access is not enabled", platformSkill)
+		if !strings.Contains(got, "not enabled on this platform yet") {
+			t.Errorf("the creator-without-device view of %s does not say device access is not enabled yet", platformSkill)
 		}
 	})
 
-	t.Run("platform: off gives the command", func(t *testing.T) {
+	t.Run("nodevice wording in council and the AGENTS.md snippet", func(t *testing.T) {
+		for _, name := range []string{kitSkills + "teknoir-council/SKILL.md", "AGENTS.snippet.md"} {
+			if got := rendered(t, name, nodevice); !strings.Contains(got, "not enabled on this platform yet") {
+				t.Errorf("the creator-without-device view of %s does not say device access is not enabled yet", name)
+			}
+		}
+	})
+
+	t.Run("platform: off reads only what the person could run", func(t *testing.T) {
 		got := rendered(t, platformSkill, none)
-		if !strings.Contains(got, "give the person the exact command") {
-			t.Errorf("the off view of %s does not point at the person's command", platformSkill)
+		for _, want := range []string{"you run no device command", "read only what the person could run"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the off view of %s does not contain %q", platformSkill, want)
+			}
 		}
 	})
 
@@ -812,4 +833,63 @@ func TestKitAudienceText(t *testing.T) {
 			t.Errorf("the read view of %s does not call a wait level refused", configSkill)
 		}
 	})
+}
+
+// TestPluginTreeInSync: plugin/teknoir must be the kit as the person sees it, byte for byte, with the
+// same modes. The marketplace serves that tree, so a plugin install reads the rendered kit; an edit
+// to the kit without regenerating the tree would show every audience's blocks at once.
+func TestPluginTreeInSync(t *testing.T) {
+	const (
+		rel = "../plugin/teknoir"
+		fix = "run go run ./agentkit/internal/genplugin"
+	)
+	want, err := agentkitplugin.Build(FS)
+	if err != nil {
+		t.Fatalf("build the plugin tree: %v", err)
+	}
+	got := map[string]fs.FileInfo{}
+	err = filepath.WalkDir(rel, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		name, err := filepath.Rel(rel, p)
+		if err != nil {
+			return err
+		}
+		got[filepath.ToSlash(name)] = info
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("%s: %v: %s", rel, err, fix)
+	}
+	for name, f := range want {
+		info, ok := got[name]
+		if !ok {
+			t.Errorf("%s: missing from %s: %s", name, rel, fix)
+			continue
+		}
+		if info.Mode().Perm() != f.Mode {
+			t.Errorf("%s: mode %v, the kit installs it %v: %s", name, info.Mode().Perm(), f.Mode, fix)
+		}
+		data, err := os.ReadFile(filepath.Join(rel, filepath.FromSlash(name)))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if !bytes.Equal(data, f.Data) {
+			t.Errorf("%s: differs from the kit rendered for the person: %s", name, fix)
+		}
+	}
+	for name := range got {
+		if _, ok := want[name]; !ok {
+			t.Errorf("%s: not in the kit: %s", name, fix)
+		}
+	}
 }

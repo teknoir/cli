@@ -176,11 +176,16 @@ The Coder always works freely inside its own computer. Pushing an image or code 
 step: give the person the exact command.
 <!-- for: device -->
 Device commands work too: with device access on, `tnctl exec`, `tnctl logs` and `tnctl port-forward`
-run with the creator's rights, and a risky one waits for the person's OK.
+run with the creator's rights, and a risky one waits for the person's OK. A risky device command exits
+10 too, but you run the same command again to keep waiting; never `tnctl approval wait` for it. Exit
+11: stop; do not retry within 10 minutes.
 <!-- /for -->
-<!-- for: none, read, nodevice -->
+<!-- for: none, read -->
 Device shells are not available to a bot at this level: give the person the exact `tnctl exec ...`
 command. Act as me with device access lets the bot run it.
+<!-- /for -->
+<!-- for: nodevice -->
+Device access is not enabled on this platform yet: give the person the exact `tnctl exec ...` command.
 <!-- /for -->
 <!-- for: person -->
 Device commands work for a bot at Act as me with device access, with a risky one waiting for the
