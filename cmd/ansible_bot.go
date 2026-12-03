@@ -657,7 +657,7 @@ func checkBotExtraVars(value string) error {
 // file is opened once, without following a symlink, so the bytes checked are the bytes returned.
 func botExtraVarsFile(value string) ([]byte, error) {
 	path := strings.TrimPrefix(value, "@")
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|openNoFollow|openNonBlock, 0)
 	if err != nil {
 		return nil, usageErr("--extra-vars %s: cannot read the file", value)
 	}
@@ -1593,7 +1593,7 @@ func runBotAnsibleInventory(cmd *cobra.Command) error {
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), "{}")
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|openNoFollow|openNonBlock, 0)
 	if err != nil {
 		return newErr(codeAuth, "cannot read %s: %s", envAnsibleInventoryFile, oneLine(err.Error()))
 	}
