@@ -27,6 +27,10 @@ func routineError(err error) error {
 	switch ce.Code {
 	case "routines_off":
 		return newErr(codeNotFound, "routines are off on this hub")
+	case "problem_triggers_off":
+		return newErr(codeNotFound, "problem triggers are off on this hub")
+	case "problem_closed":
+		return newErr(codeRejected, "That problem is not open, or this routine does not watch it.")
 	case "run_open":
 		mapped := councilError(err)
 		if ce.Run != nil && ce.Run.ID != "" {
@@ -99,20 +103,79 @@ func routineEstimateText(e api.RoutineEstimate) string {
 	return "≈ " + routineTokenText(e.TokensPerRun) + " a run · ≈ " + shown + " of the routine tokens a day"
 }
 
-// routineScheduleText is a schedule in the hub's words, or its cron and zone when the hub sent no
-// words (a draft's spec).
+// routineScheduleText is a schedule in the hub's words, or its own fields when the hub sent no words
+// (a draft's spec).
 func routineScheduleText(s api.RoutineSchedule) string {
 	if s.Text != "" {
 		return escapeLine(s.Text)
 	}
-	if s.Kind == "manual" {
+	switch s.Kind {
+	case "manual":
 		return "only when I run it"
+	case "problem":
+		return routineProblemScheduleText(s)
 	}
 	text := escapeLine(s.Cron)
 	if s.TimeZone != "" {
 		text += " (" + escapeLine(s.TimeZone) + ")"
 	}
 	return text
+}
+
+// routineProblemScheduleText is a problem schedule in words: what starts a run, on which robots, and
+// after how long, and how often at most.
+func routineProblemScheduleText(s api.RoutineSchedule) string {
+	kinds := "any problem"
+	if len(s.Kinds) > 0 {
+		kinds = escapeLine(strings.Join(s.Kinds, ", "))
+	}
+	severity := s.MinSeverity
+	if severity == "" {
+		severity = "warning"
+	}
+	robots := "all robots"
+	if len(s.Robots) > 0 {
+		robots = escapeLine(strings.Join(s.Robots, ", "))
+	}
+	openFor := s.OpenForMinutes
+	if openFor == 0 {
+		openFor = 10
+	}
+	quiet := s.QuietMinutes
+	if quiet == 0 {
+		quiet = 30
+	}
+	return fmt.Sprintf("%s, at least %s, %s, open for %d min, quiet %d min", kinds, escapeLine(severity), robots, openFor, quiet)
+}
+
+// routineAgo is a hub time as how long ago it was, in the web UI's words: "just now", "20 s ago",
+// "5 min ago", "2 h ago", "3 d ago".
+func routineAgo(now time.Time, ms int64) string {
+	d := now.Sub(time.UnixMilli(ms))
+	switch {
+	case d < time.Minute:
+		if d < 10*time.Second {
+			return "just now"
+		}
+		return fmt.Sprintf("%d s ago", int(d/time.Second))
+	case d < time.Hour:
+		return fmt.Sprintf("%d min ago", int(d/time.Minute))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d h ago", int(d/time.Hour))
+	}
+	return fmt.Sprintf("%d d ago", int(d/(24*time.Hour)))
+}
+
+// routineWatchText is a problem routine's watch for routine get: its status and when it last checked.
+func routineWatchText(w api.RoutineWatch, now time.Time) string {
+	status := escapeLine(w.Status)
+	if status == "" {
+		status = "watching"
+	}
+	if w.CheckedAt == nil {
+		return status + ", not checked yet"
+	}
+	return status + ", checked " + routineAgo(now, *w.CheckedAt)
 }
 
 // routineNextRun is a time the hub may leave out: "-" for none.
@@ -402,7 +465,7 @@ the version, and the prompt when you may drive the bot.
 			if format != "table" {
 				return writeStructured(out, format, raw)
 			}
-			printRoutineGet(out, d)
+			printRoutineGet(out, d, e.clock())
 			return nil
 		},
 	}
@@ -410,8 +473,9 @@ the version, and the prompt when you may drive the bot.
 	return c
 }
 
-// printRoutineGet prints a routine as key: value lines, with the next runs below their own line.
-func printRoutineGet(out io.Writer, d *api.RoutineDetail) {
+// printRoutineGet prints a routine as key: value lines, with the next runs below their own line. now
+// is the time the relative age of the last check is counted from.
+func printRoutineGet(out io.Writer, d *api.RoutineDetail, now time.Time) {
 	line := func(key, value string) { _, _ = fmt.Fprintf(out, "%-12s%s\n", key+":", value) }
 	shown := councilName(d.DisplayName)
 	if shown == "" {
@@ -429,6 +493,12 @@ func printRoutineGet(out io.Writer, d *api.RoutineDetail) {
 		schedule += " (" + councilCell(d.Schedule.Cron) + ", " + councilCell(d.Schedule.TimeZone) + ")"
 	}
 	line("schedule", schedule)
+	if d.Schedule.Kind == "problem" {
+		line("Watches", routineProblemScheduleText(d.Schedule))
+	}
+	if d.Watch != nil {
+		line("Watching", routineWatchText(*d.Watch, now))
+	}
 	line("council", routineCouncilText(d.Council))
 	line("may change", routineMayChangeText(d.RoutineView))
 	line("next run", routineNextRun(d.NextRunAt))
@@ -510,8 +580,90 @@ without it. Edit it and write it back with tnctl routine apply -f (the same as t
 // routineCreateFlags are routine create's flags.
 type routineCreateFlags struct {
 	bot, template, prompt, promptFile, cron, tz, roster, members string
-	manual, noNotify, dryRun, mayChange                          bool
+	minSeverity                                                  string
+	kinds, robots                                                []string
+	openFor, quiet                                               time.Duration
+	manual, noNotify, dryRun, mayChange, onProblem               bool
 	maxTokens, expiresIn                                         int
+}
+
+// routineProblemKinds are the problem kinds a problem routine may watch, as the hub names them.
+var routineProblemKinds = []string{
+	"crash-loop", "image-pull", "not-running", "not-ready", "node-not-ready", "device-lost",
+	"robot-offline", "high-memory", "high-cpu", "disk", "node-pressure", "other",
+}
+
+// routineProblemKind checks one --kinds value.
+func routineProblemKind(kind string) error {
+	for _, known := range routineProblemKinds {
+		if kind == known {
+			return nil
+		}
+	}
+	return usageErr("%q is not a problem kind: use %s",
+		kind, strings.Join(routineProblemKinds[:len(routineProblemKinds)-1], ", ")+" or "+routineProblemKinds[len(routineProblemKinds)-1])
+}
+
+// routineProblemFlagsCheck validates the problem flags routine create was given and trims their
+// values. It runs whether or not --on-problem was given: a problem template may carry them too.
+func routineProblemFlagsCheck(cmd *cobra.Command, f *routineCreateFlags) error {
+	if cmd.Flags().Changed("kinds") {
+		if len(f.kinds) == 0 {
+			return usageErr("--kinds is a comma separated list of problem kinds")
+		}
+		for i, k := range f.kinds {
+			f.kinds[i] = strings.TrimSpace(k)
+			if err := routineProblemKind(f.kinds[i]); err != nil {
+				return err
+			}
+		}
+	}
+	if cmd.Flags().Changed("min-severity") && f.minSeverity != "warning" && f.minSeverity != "critical" {
+		return usageErr("--min-severity is warning or critical")
+	}
+	if cmd.Flags().Changed("robot") {
+		if len(f.robots) == 0 {
+			return usageErr("--robot is a robot's name")
+		}
+		if len(f.robots) > 20 {
+			return usageErr("--robot takes at most 20 robots")
+		}
+		for _, r := range f.robots {
+			if !isDNSLabel(r) {
+				return usageErr("%q is not a robot name: use the robot's name, such as vision-station-01", r)
+			}
+		}
+	}
+	if cmd.Flags().Changed("open-for") && (f.openFor < 2*time.Minute || f.openFor > 240*time.Minute || f.openFor%time.Minute != 0) {
+		return usageErr("--open-for is a whole number of minutes from 2 to 240")
+	}
+	if cmd.Flags().Changed("quiet") && (f.quiet < 15*time.Minute || f.quiet > 24*time.Hour || f.quiet%time.Minute != 0) {
+		return usageErr("--quiet is a whole number of minutes from 15 to 1440")
+	}
+	return nil
+}
+
+// routineProblemDraft is the draft's problem schedule: only the kind and the fields the flags give, so
+// the template's own stand where the routine has none of its own; the hub refuses a cron, zone or
+// catch-up key on it.
+func routineProblemDraft(cmd *cobra.Command, f routineCreateFlags) *api.RoutineDraftSchedule {
+	s := &api.RoutineDraftSchedule{Kind: "problem"}
+	if cmd.Flags().Changed("kinds") {
+		s.Kinds = f.kinds
+	}
+	if cmd.Flags().Changed("min-severity") {
+		s.MinSeverity = f.minSeverity
+	}
+	if cmd.Flags().Changed("robot") {
+		s.Robots = f.robots
+	}
+	if cmd.Flags().Changed("open-for") {
+		s.OpenForMinutes = int(f.openFor / time.Minute)
+	}
+	if cmd.Flags().Changed("quiet") {
+		s.QuietMinutes = int(f.quiet / time.Minute)
+	}
+	return s
 }
 
 func newRoutineCreateCmd(e *cliEnv) *cobra.Command {
@@ -520,13 +672,21 @@ func newRoutineCreateCmd(e *cliEnv) *cobra.Command {
 		Use:   "create <name> --bot <bot>",
 		Short: "Create a routine from a prompt, a schedule and an optional template",
 		Long: `Create a routine for a TeknoirBot: what it asks the bot's council, when it runs (a cron in a
-time zone, or only when you run it), and which council it asks. tnctl asks the platform to draft it,
-prints the draft (its name, schedule, next runs, daylight-saving note, cost estimate and warnings),
-and saves it unless --dry-run.
+time zone, when a problem opens on a robot the bot can see, or only when you run it), and which
+council it asks. tnctl asks the platform to draft it, prints the draft (its name, schedule, next
+runs, daylight-saving note, cost estimate and warnings), and saves it unless --dry-run.
 
 A routine needs a prompt of at most 4000 characters, or a premade template that brings one; exactly
-one of --cron and --manual. A routine's council needs a reviewer (routines never run the Coder).
-Routines stop at their expiry (--expires-in days, 30 by default); renew one with tnctl routine renew.
+one of --cron, --manual and --on-problem, or a --template that brings a schedule. A routine's council
+needs a reviewer (routines never run the Coder). Routines stop at their expiry (--expires-in days,
+30 by default, 90 for --on-problem); renew one with tnctl routine renew.
+
+--on-problem makes the routine run when a problem (an alert in the fleet's bell) opens on a robot the
+bot can see, and stay open: --kinds picks which kinds start a run (the availability ones by default),
+--min-severity warning (the default) or critical, --robot limits it to robots the routine watches,
+--open-for how long a problem must be open first (2m to 240m, 10m by default), and --quiet the least
+time between two of its problem runs (15m to 24h, 30m by default). A problem routine only reads: the
+platform refuses --may-change.
 
 --may-change is the routine's Can make changes: it runs at the bot's level and makes the changes its
 prompt asks for, and a risky one waits for your OK in Notices. Only a bot at Act as me may run one,
@@ -534,7 +694,9 @@ so the platform refuses it otherwise.
 
 The platform may refuse a field: tnctl prints each one as path: message and exits 5.`,
 		Example: "  tnctl routine create fleet-digest --bot scout --prompt \"Summarize yesterday's fleet faults\" --cron \"0 6 * * 1-5\" --tz Europe/Stockholm\n" +
-			"  tnctl routine create sweep --bot scout --template fleet-digest --cron \"0 */6 * * *\" --dry-run",
+			"  tnctl routine create sweep --bot scout --template fleet-digest --cron \"0 */6 * * *\" --dry-run\n" +
+			"  tnctl routine create triage --bot scout --template triage-problem\n" +
+			"  tnctl routine create crash-watch --bot scout --prompt \"…\" --on-problem --kinds crash-loop,image-pull --open-for 5m",
 		SilenceUsage: true,
 		Args:         argsRange(1, 1, "routine create needs one routine's name, for example: tnctl routine create fleet-digest --bot scout --prompt \"…\" --cron \"0 6 * * 1-5\""),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -547,6 +709,12 @@ The platform may refuse a field: tnctl prints each one as path: message and exit
 	c.Flags().StringVar(&f.promptFile, "prompt-file", "", "read the prompt from a file (- for stdin)")
 	c.Flags().StringVar(&f.cron, "cron", "", "when it runs, as a cron such as \"0 6 * * 1-5\"")
 	c.Flags().BoolVar(&f.manual, "manual", false, "run only when asked: no schedule")
+	c.Flags().BoolVar(&f.onProblem, "on-problem", false, "run when a problem opens on a robot the bot can see")
+	c.Flags().StringSliceVar(&f.kinds, "kinds", nil, "the problem kinds that start a run, comma separated (default: the availability ones)")
+	c.Flags().StringVar(&f.minSeverity, "min-severity", "", "the least severity that starts a run: warning or critical (default: warning)")
+	c.Flags().StringArrayVar(&f.robots, "robot", nil, "limit the routine to this robot (repeatable; default: every robot the bot can see)")
+	c.Flags().DurationVar(&f.openFor, "open-for", 0, "how long a problem must stay open before it starts a run, 2m to 240m (default: 10m)")
+	c.Flags().DurationVar(&f.quiet, "quiet", 0, "the least time between two problem runs, 15m to 24h (default: 30m)")
 	c.Flags().StringVar(&f.tz, "tz", "", "the schedule's time zone (default: this computer's)")
 	c.Flags().StringVar(&f.roster, "roster", "", "the council it asks")
 	c.Flags().StringVar(&f.members, "members", "", "pin these council members, comma separated")
@@ -554,7 +722,7 @@ The platform may refuse a field: tnctl prints each one as path: message and exit
 	c.Flags().BoolVar(&f.noNotify, "no-notify", false, "never send notices about its runs")
 	c.Flags().BoolVar(&f.mayChange, "may-change", false,
 		"let the routine make changes with the bot's access (Act as me only); risky changes wait for your OK in Notices")
-	c.Flags().IntVar(&f.expiresIn, "expires-in", 0, "days until it stops (default: 30; 1 to 90)")
+	c.Flags().IntVar(&f.expiresIn, "expires-in", 0, "days until it stops (default: 30, 90 for --on-problem; 1 to 90)")
 	c.Flags().BoolVar(&f.dryRun, "dry-run", false, "print the draft and write nothing")
 	return c
 }
@@ -567,11 +735,29 @@ func runRoutineCreate(cmd *cobra.Command, e *cliEnv, name string, f routineCreat
 	if err := routineCheckName(name); err != nil {
 		return err
 	}
-	if f.cron == "" && !f.manual && f.template == "" {
-		return usageErr("routine create needs a schedule: --cron \"0 6 * * 1-5\", --manual, or a --template that brings one")
+	problemFlags := cmd.Flags().Changed("kinds") || cmd.Flags().Changed("min-severity") ||
+		cmd.Flags().Changed("robot") || cmd.Flags().Changed("open-for") || cmd.Flags().Changed("quiet")
+	if problemFlags {
+		if err := routineProblemFlagsCheck(cmd, &f); err != nil {
+			return err
+		}
 	}
-	if f.cron != "" && f.manual {
-		return usageErr("routine create takes --cron or --manual, not both")
+	// Problem flags narrow a problem schedule only: without --on-problem they need a template that watches
+	// problems and brings no --cron or --manual of its own, which would drop them.
+	if problemFlags && !f.onProblem && (f.template == "" || f.cron != "" || f.manual) {
+		return usageErr("--kinds, --min-severity, --robot, --open-for and --quiet are for a problem schedule: add --on-problem, or start from a template that watches problems")
+	}
+	schedules := 0
+	for _, given := range []bool{f.cron != "", f.manual, f.onProblem} {
+		if given {
+			schedules++
+		}
+	}
+	if schedules == 0 && f.template == "" {
+		return usageErr("routine create needs a schedule: --cron \"0 6 * * 1-5\", --manual, --on-problem, or a --template that brings one")
+	}
+	if schedules > 1 {
+		return usageErr("routine create takes one of --cron, --manual and --on-problem, not more than one")
 	}
 	promptChanged, fileChanged := cmd.Flags().Changed("prompt"), cmd.Flags().Changed("prompt-file")
 	if promptChanged && fileChanged {
@@ -588,11 +774,17 @@ func runRoutineCreate(cmd *cobra.Command, e *cliEnv, name string, f routineCreat
 	if prompt == "" && f.template == "" {
 		return usageErr("routine create needs a prompt (--prompt, or --prompt-file for a file or - for stdin), or a --template that brings one")
 	}
+	if f.onProblem && cmd.Flags().Changed("tz") {
+		return usageErr("--tz is for a cron schedule: --on-problem runs when a problem opens")
+	}
+	if f.onProblem && f.mayChange {
+		return usageErr("--may-change is for routines that make changes: routines started by a problem only read")
+	}
 	tz := f.tz
 	if f.manual && cmd.Flags().Changed("tz") {
 		return usageErr("--tz is for a cron schedule: --manual runs only when asked")
 	}
-	if f.manual {
+	if f.manual || f.onProblem {
 		tz = ""
 	} else {
 		if tz == "" {
@@ -638,16 +830,30 @@ func runRoutineCreate(cmd *cobra.Command, e *cliEnv, name string, f routineCreat
 		req.Schedule = &api.RoutineDraftSchedule{Kind: "manual"}
 	case f.cron != "":
 		req.Schedule = &api.RoutineDraftSchedule{Kind: "cron", Cron: f.cron, TimeZone: tz}
+	case f.onProblem:
+		req.Schedule = routineProblemDraft(cmd, f)
 	default:
-		// The template's own schedule: a cron one runs in this zone, a manual one stays manual.
+		// The template's own schedule: a cron one runs in this zone, a manual one stays manual, and a
+		// problem one keeps its fields but those the problem flags give.
 		list, _, err := fl.Routines(cmd.Context(), f.bot)
 		if err != nil {
 			return routineError(err)
 		}
 		for _, t := range list.Templates {
-			if t.Name == f.template && t.Schedule.Kind == "cron" {
-				req.Schedule = &api.RoutineDraftSchedule{Kind: "cron", TimeZone: tz}
+			if t.Name != f.template {
+				continue
 			}
+			switch t.Schedule.Kind {
+			case "cron":
+				req.Schedule = &api.RoutineDraftSchedule{Kind: "cron", TimeZone: tz}
+			case "problem":
+				if problemFlags {
+					req.Schedule = routineProblemDraft(cmd, f)
+				}
+			}
+		}
+		if problemFlags && (req.Schedule == nil || req.Schedule.Kind != "problem") {
+			return usageErr("--kinds, --min-severity, --robot, --open-for and --quiet are for a problem schedule: add --on-problem, or start from a template that watches problems")
 		}
 	}
 	d, _, err := fl.DraftRoutine(cmd.Context(), f.bot, req)

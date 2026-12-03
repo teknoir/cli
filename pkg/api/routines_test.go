@@ -449,3 +449,126 @@ func TestRoutineErrorsKeepNoRunWhenAbsent(t *testing.T) {
 		t.Errorf("%+v", ce)
 	}
 }
+
+// TestRoutineProblemScheduleRoundTrip reads a problem schedule as the hub sends it and writes it as
+// the hub reads it: every field keeps its JSON name.
+func TestRoutineProblemScheduleRoundTrip(t *testing.T) {
+	const body = `{"kind":"problem","kinds":["crash-loop","image-pull"],"minSeverity":"critical",
+"robots":["vision-station-01"],"openForMinutes":5,"quietMinutes":45,"text":"When a problem opens (2 kinds, after 5 min)"}`
+	var s RoutineSchedule
+	if err := json.Unmarshal([]byte(body), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Kind != "problem" || len(s.Kinds) != 2 || s.Kinds[1] != "image-pull" || s.MinSeverity != "critical" {
+		t.Errorf("%+v", s)
+	}
+	if len(s.Robots) != 1 || s.Robots[0] != "vision-station-01" || s.OpenForMinutes != 5 || s.QuietMinutes != 45 {
+		t.Errorf("%+v", s)
+	}
+	if s.Text == "" {
+		t.Errorf("text %q", s.Text)
+	}
+	out, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"openForMinutes":5`) || !strings.Contains(string(out), `"quietMinutes":45`) ||
+		!strings.Contains(string(out), `"minSeverity":"critical"`) || !strings.Contains(string(out), `"text":"When a problem opens (2 kinds, after 5 min)"`) {
+		t.Errorf("json %s", out)
+	}
+}
+
+// TestRoutineDraftProblemScheduleLeavesCronOut checks a problem draft sends its kind and the problem
+// fields it was given, and no cron, zone or catch-up key at all: the hub refuses every key a problem
+// schedule does not have, nulls included.
+func TestRoutineDraftProblemScheduleLeavesCronOut(t *testing.T) {
+	var calls []routineCall
+	f := routineServer(t, 200, `{"name":"crash-watch","spec":null,"nextRuns":[],"dstNote":null,
+"estimate":{"tokensPerRun":1,"perDay":1,"poolShare":0,"source":"budget"},"warnings":[],"fields":[]}`, &calls)
+	_, _, err := f.DraftRoutine(context.Background(), "scout", RoutineDraftRequest{
+		Template: "triage-problem", Name: "crash-watch", Prompt: "p",
+		Schedule: &RoutineDraftSchedule{Kind: "problem", Kinds: []string{"crash-loop", "image-pull"}, OpenForMinutes: 5},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"schedule":{"kind":"problem","kinds":["crash-loop","image-pull"],"openForMinutes":5}`
+	if !strings.Contains(calls[0].Body, want) {
+		t.Errorf("body %s, want it to hold %s", calls[0].Body, want)
+	}
+	for _, key := range []string{"cron", "timeZone", "catchUp", "minSeverity", "robots", "quietMinutes"} {
+		if strings.Contains(calls[0].Body, key) {
+			t.Errorf("body sends %s: %s", key, calls[0].Body)
+		}
+	}
+}
+
+// TestRoutineRunViewProblems reads a problem run's problems, and a routine view's watch.
+func TestRoutineRunViewProblems(t *testing.T) {
+	var calls []routineCall
+	f := routineServer(t, 200, `{"run":{"id":"run_9","trigger":"problem","state":"succeeded",
+"problems":[{"ref":"3fa9c2d1","kind":"crash-loop","severity":"critical","robot":"vision-station-01",
+"app":"local-llm","since":"2026-12-03T10:29:41Z"},{"ref":"aa11bb22","kind":"image-pull","severity":"warning",
+"robot":"vision-station-02"}]}}`, &calls)
+	r, _, err := f.RunRoutine(context.Background(), "scout", "crash-watch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Trigger != "problem" || len(r.Problems) != 2 {
+		t.Fatalf("%+v", r)
+	}
+	if p := r.Problems[0]; p.Ref != "3fa9c2d1" || p.Kind != "crash-loop" || p.Severity != "critical" ||
+		p.Robot != "vision-station-01" || p.App != "local-llm" || p.Since != "2026-12-03T10:29:41Z" {
+		t.Errorf("%+v", p)
+	}
+	if p := r.Problems[1]; p.App != "" || p.Since != "" {
+		t.Errorf("a problem without app or since read %+v", p)
+	}
+
+	// A run of another trigger carries no problems, and writing one out leaves the key out.
+	r = &RunView{ID: "run_1", Trigger: "cron"}
+	out, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), `"problems"`) {
+		t.Errorf("json %s carries an empty problems", out)
+	}
+
+	f = routineServer(t, 200, `{"routine":{"id":"rout_2","name":"crash-watch","state":"active","schedule":{"kind":"problem",
+"kinds":["crash-loop"],"minSeverity":"warning","robots":[],"openForMinutes":10,"quietMinutes":30,"text":"When a problem opens (1 kind, after 10 min)"},
+"watch":{"status":"watching","checkedAt":1794391881385,"open":2,"beforeArmed":1,"droppedToday":3}}}`, &calls)
+	d, _, err := f.Routine(context.Background(), "scout", "crash-watch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Schedule.Kind != "problem" || d.Schedule.OpenForMinutes != 10 || d.Schedule.QuietMinutes != 30 {
+		t.Errorf("schedule %+v", d.Schedule)
+	}
+	if d.Watch == nil || d.Watch.Status != "watching" || d.Watch.CheckedAt == nil || *d.Watch.CheckedAt != 1794391881385 ||
+		d.Watch.Open != 2 || d.Watch.BeforeArmed != 1 || d.Watch.DroppedToday != 3 {
+		t.Errorf("watch %+v", d.Watch)
+	}
+}
+
+// TestRunRoutineWithProblemBody checks the optional body of a problem routine's run.
+func TestRunRoutineWithProblemBody(t *testing.T) {
+	var calls []routineCall
+	f := routineServer(t, 202, `{"run":`+routineRunJSON+`}`, &calls)
+	if _, _, err := f.RunRoutineWithProblem(context.Background(), "scout", "crash-watch", "3fa9c2d1"); err != nil {
+		t.Fatal(err)
+	}
+	if calls[0].Method != "POST" || calls[0].Path != "/api/device/fleet/teknoir-demo/bots/scout/routines/crash-watch/run" {
+		t.Fatalf("request %+v", calls[0])
+	}
+	if calls[0].Body != `{"problem":"3fa9c2d1"}` {
+		t.Errorf("body %s", calls[0].Body)
+	}
+	// RunRoutine sends no body at all.
+	if _, _, err := f.RunRoutine(context.Background(), "scout", "crash-watch"); err != nil {
+		t.Fatal(err)
+	}
+	if calls[1].Body != "" {
+		t.Errorf("body %s, want none", calls[1].Body)
+	}
+}

@@ -12,15 +12,22 @@ import (
 	"strings"
 )
 
-// RoutineSchedule is how a routine runs: a cron in a zone, or on demand only.
+// RoutineSchedule is how a routine runs: a cron in a zone, on demand only, or when a problem opens
+// on a robot the bot can see.
 type RoutineSchedule struct {
-	Kind     string `json:"kind"` // cron or manual
+	Kind     string `json:"kind"` // cron, manual or problem
 	Cron     string `json:"cron,omitempty"`
 	TimeZone string `json:"timeZone,omitempty"`
 	// CatchUp is latest or skip; it is not part of a view.
 	CatchUp string `json:"catchUp,omitempty"`
 	// Text is the schedule in words ("Weekdays 06:00"); empty on a draft's spec.
 	Text string `json:"text,omitempty"`
+	// A problem schedule's fields; empty on a cron or manual one.
+	Kinds          []string `json:"kinds,omitempty"`       // the problem kinds that start a run
+	MinSeverity    string   `json:"minSeverity,omitempty"` // warning or critical
+	Robots         []string `json:"robots,omitempty"`      // empty: every robot the bot can see
+	OpenForMinutes int      `json:"openForMinutes,omitempty"`
+	QuietMinutes   int      `json:"quietMinutes,omitempty"`
 }
 
 // RoutineOwner is who owns a routine.
@@ -65,6 +72,15 @@ type RoutineMayChangeActive struct {
 	Reason *string `json:"reason"`
 }
 
+// RoutineWatch is a problem routine's watch: how its poll went, and what it sees.
+type RoutineWatch struct {
+	Status       string `json:"status"`       // watching, or waiting on the platform
+	CheckedAt    *int64 `json:"checkedAt"`    // the last check, in milliseconds; nil when none
+	Open         int    `json:"open"`         // matching problems open now
+	BeforeArmed  int    `json:"beforeArmed"`  // problems already open when the routine was armed
+	DroppedToday int    `json:"droppedToday"` // problems that got no run today
+}
+
 // RoutineView is one routine as the list shows it, never its prompt.
 type RoutineView struct {
 	ID                  string          `json:"id"`
@@ -89,9 +105,11 @@ type RoutineView struct {
 	MayChange bool `json:"mayChange"`
 	// MayChangeActive is whether that setting acts now, and why not; nil on an older hub.
 	MayChangeActive *RoutineMayChangeActive `json:"mayChangeActive"`
-	Unread          int                     `json:"unread"`
-	Version         int                     `json:"version"`
-	CanEdit         CouncilCanEdit          `json:"canEdit"`
+	// Watch is a problem routine's watch; nil for a cron or manual routine and on an older hub.
+	Watch   *RoutineWatch  `json:"watch,omitempty"`
+	Unread  int            `json:"unread"`
+	Version int            `json:"version"`
+	CanEdit CouncilCanEdit `json:"canEdit"`
 }
 
 // RoutineVersion is one saved version of a routine.
@@ -135,10 +153,21 @@ type RoutineRunRole struct {
 	Tokens int64  `json:"tokens"`
 }
 
+// RoutineRunProblem is one problem that started a problem run, as the run's view lists it: never its
+// title or its Prometheus labels, only the values the hub lets through.
+type RoutineRunProblem struct {
+	Ref      string `json:"ref"`
+	Kind     string `json:"kind"`
+	Severity string `json:"severity"`
+	Robot    string `json:"robot"`
+	App      string `json:"app,omitempty"`
+	Since    string `json:"since,omitempty"` // RFC 3339, as the hub wrote it
+}
+
 // RunView is one run of a routine.
 type RunView struct {
 	ID           string           `json:"id"`
-	Trigger      string           `json:"trigger"` // cron, catchup, manual or retry
+	Trigger      string           `json:"trigger"` // cron, catchup, manual, retry or problem
 	SlotAt       *int64           `json:"slotAt"`
 	MissedBefore int              `json:"missedBefore"`
 	Attempt      int              `json:"attempt"`
@@ -161,6 +190,8 @@ type RunView struct {
 	WaitGate     *string          `json:"waitGate"`
 	// Roles is filled only for the bot's creator or a teamspace admin.
 	Roles []RoutineRunRole `json:"roles"`
+	// Problems are the problems that started a trigger=problem run; empty for any other run.
+	Problems []RoutineRunProblem `json:"problems,omitempty"`
 }
 
 // RoutinePool is the bot's routine token pool for the day.
@@ -224,21 +255,43 @@ type RoutineDraftSchedule struct {
 	Kind     string `json:"kind"`
 	Cron     string `json:"cron,omitempty"`
 	TimeZone string `json:"timeZone,omitempty"`
+	// A problem schedule's fields: each is left out unless given, so the template's own stands.
+	Kinds          []string `json:"kinds,omitempty"`
+	MinSeverity    string   `json:"minSeverity,omitempty"`
+	Robots         []string `json:"robots,omitempty"`
+	OpenForMinutes int      `json:"openForMinutes,omitempty"`
+	QuietMinutes   int      `json:"quietMinutes,omitempty"`
 }
 
 // MarshalJSON writes a manual schedule with its cron, zone and catch-up explicitly null: the draft
 // overlays what it is sent on the template's schedule, and a null clears the template's, where a
-// missing key would keep it (and the hub refuses a manual schedule that has one).
+// missing key would keep it (and the hub refuses a manual schedule that has one). A problem schedule
+// carries only its kind and the problem fields that are set: the hub refuses every key a problem
+// schedule does not have, nulls included, and a kind change there replaces the template's schedule.
 func (s RoutineDraftSchedule) MarshalJSON() ([]byte, error) {
-	if s.Kind == "manual" {
+	switch s.Kind {
+	case "manual":
 		return []byte(`{"kind":"manual","cron":null,"timeZone":null,"catchUp":null}`), nil
+	case "problem":
+		type problem struct {
+			Kind           string   `json:"kind"`
+			Kinds          []string `json:"kinds,omitempty"`
+			MinSeverity    string   `json:"minSeverity,omitempty"`
+			Robots         []string `json:"robots,omitempty"`
+			OpenForMinutes int      `json:"openForMinutes,omitempty"`
+			QuietMinutes   int      `json:"quietMinutes,omitempty"`
+		}
+		return json.Marshal(problem{
+			Kind: s.Kind, Kinds: s.Kinds, MinSeverity: s.MinSeverity, Robots: s.Robots,
+			OpenForMinutes: s.OpenForMinutes, QuietMinutes: s.QuietMinutes,
+		})
 	}
 	type plain struct {
 		Kind     string `json:"kind"`
 		Cron     string `json:"cron,omitempty"`
 		TimeZone string `json:"timeZone,omitempty"`
 	}
-	return json.Marshal(plain(s))
+	return json.Marshal(plain{Kind: s.Kind, Cron: s.Cron, TimeZone: s.TimeZone})
 }
 
 // RoutineDraftBudget is the budget a draft is made with.
@@ -401,7 +454,20 @@ func (f *Fleet) TakeOverRoutine(ctx context.Context, bot, name string, expectVer
 
 // RunRoutine starts a run of one of the bot's routines now and returns it.
 func (f *Fleet) RunRoutine(ctx context.Context, bot, name string) (*RunView, json.RawMessage, error) {
-	a, raw, err := decode[routineRunAnswer](f.Do(ctx, "POST", BotRoutinePath(bot, url.PathEscape(name), "run"), nil, nil))
+	return f.RunRoutineWithProblem(ctx, bot, name, "")
+}
+
+// RunRoutineWithProblem is RunRoutine for a problem routine: problem names the problem the run is to
+// try, and the hub refuses one that is not open or that the routine does not watch. An empty problem
+// sends no body, as RunRoutine does.
+func (f *Fleet) RunRoutineWithProblem(ctx context.Context, bot, name, problem string) (*RunView, json.RawMessage, error) {
+	var body any
+	if problem != "" {
+		body = struct {
+			Problem string `json:"problem"`
+		}{Problem: problem}
+	}
+	a, raw, err := decode[routineRunAnswer](f.Do(ctx, "POST", BotRoutinePath(bot, url.PathEscape(name), "run"), nil, body))
 	return &a.Run, raw, err
 }
 
