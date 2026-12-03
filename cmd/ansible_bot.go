@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -47,6 +48,10 @@ var (
 	// ansibleControlTimeout bounds the ssh -O exit of one host at the end of a run.
 	ansibleControlTimeout = 5 * time.Second
 )
+
+// botToolWaitDelay is how long the tool's Wait may hold on after the tool itself is gone: a child
+// that still holds the tool's stdout is no reason to wait for it.
+var botToolWaitDelay = 2 * time.Second
 
 // runBotAnsible runs ansible or ansible-playbook for a TeknoirBot: the argv rules first, then the
 // listing phase over the namespace's devices, one device check, then the run with a grant.
@@ -105,8 +110,14 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 	if err := writeBotAnsibleConfig(dir); err != nil {
 		return err
 	}
+	// Every -e @file is copied into the run's directory and the argv names the copy: the file that
+	// was checked is the file both the listing and the run read, whatever happens to the original.
+	runArgs, err := snapshotBotExtraVarFiles(args, dir)
+	if err != nil {
+		return err
+	}
 
-	hosts, err := botAnsibleListHosts(ctx, fl, bin, dir, args, cmd.ErrOrStderr())
+	hosts, err := botAnsibleListHosts(ctx, fl, bin, dir, runArgs, cmd.ErrOrStderr())
 	if err != nil {
 		return err
 	}
@@ -130,7 +141,7 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 	return runDeviceChecked(ctx, fl, req, func(grant string) error {
 		return botAnsibleRun(ctx, botAnsibleRunInput{
 			fleet: fl, grant: grant, tool: tool, bin: bin, dir: dir,
-			domain: domain, ns: ns, hosts: hosts, root: root, args: args,
+			domain: domain, ns: ns, hosts: hosts, root: root, args: runArgs,
 			stdin: cmd.InOrStdin(), stdout: out, stderr: errOut,
 		})
 	}, tail)
@@ -171,7 +182,12 @@ func botAnsibleListHosts(ctx context.Context, fl *api.Fleet, bin, dir string, ar
 	}
 	lctx, cancel := context.WithTimeout(ctx, ansibleListTimeout)
 	defer cancel()
-	c := exec.CommandContext(lctx, bin, append([]string{"-i", hostsPath, "--list-hosts"}, args...)...)
+	if err := writeBotAnsibleListPin(dir); err != nil {
+		return nil, err
+	}
+	listArgv := append([]string{"-i", hostsPath, "--list-hosts"}, args...)
+	listArgv = append(listArgv, "-e", "@"+botAnsibleListPinPath(dir))
+	c := exec.CommandContext(lctx, bin, listArgv...)
 	c.Env = botAnsibleEnv("", botAnsibleConfigPath(dir))
 	var buf bytes.Buffer
 	c.Stdout, c.Stderr = &buf, &buf
@@ -359,7 +375,8 @@ func walkAnsibleArgs(args []string, visit func(name, value string, short bool) e
 		a := args[i]
 		switch {
 		case a == "--":
-			return append(pos, args[i+1:]...), nil
+			// Everything after -- is positional: tnctl's own -e, appended last, would be one too.
+			return nil, usageErr("-- is not allowed for a TeknoirBot: tnctl adds its own --extra-vars after the argv")
 		case strings.HasPrefix(a, "--"):
 			name, val, hasVal := strings.Cut(a[2:], "=")
 			canonical, ok := ansibleLongOpts[name]
@@ -445,57 +462,91 @@ func checkBotAnsibleArgv(args []string) error {
 // ansibleExtraVarFileMax caps an @file extra-vars file.
 const ansibleExtraVarFileMax = 1 << 20
 
-// botAnsibleVarAssignment matches an ansible_* variable being assigned anywhere in an extra-vars
-// value, in any spelling ("ansible_user=root", "ansible_user: root", "ansible_user =root"). It is
-// defence in depth behind the structural checks: a spelling they do not read is still refused.
-var botAnsibleVarAssignment = regexp.MustCompile(`ansible_[A-Za-z0-9_]*\s*[=:]`)
+// botExtraVarsUsage is what every refusal of a -e value in bot mode tells the person to use.
+const botExtraVarsUsage = "use -e key=value, -e '{...}' or -e @file"
+
+// botExtraVarsUsageErr is a refusal of a -e value with the accepted forms appended.
+func botExtraVarsUsageErr(format string, args ...any) error {
+	return usageErr("%s: %s", fmt.Sprintf(format, args...), botExtraVarsUsage)
+}
+
+// botExtraVarName is the name of a k=v extra var in bot mode: a plain variable name.
+var botExtraVarName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 
 // botExtraVarRefusal is the refusal of an extra var that sets an ansible_* variable.
 func botExtraVarRefusal(name string) error {
 	return usageErr("--extra-vars may not set %s for a TeknoirBot: the platform gives each device's login, connection and inventory", name)
 }
 
-// checkBotExtraVars refuses an extra var that sets an ansible_* variable, which would replace the
-// device login or the transport the platform gives it. ansible's own reading of -e is mirrored: a
-// value starting with @ is a file, one starting with [ or { is JSON or YAML, and anything else is
-// shell-like k=v words; every form is refused when a top-level name starts ansible_.
+// isBotAnsibleVar reports a variable name that would set an ansible_* variable, in any case.
+func isBotAnsibleVar(name string) bool {
+	const prefix = "ansible_"
+	return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+}
+
+// checkBotExtraVars is the strict bot-mode reading of one -e/--extra-vars value. Mirroring
+// ansible's reading has failed twice, so a bot accepts only forms ansible cannot read differently:
+// @file, a value whose raw first byte is { and no other, and plain k=v words with no escape and no
+// leading whitespace. Escapes, line breaks, leading whitespace and a top-level list are refused
+// rather than mirrored, so nothing that reaches ansible can hide an ansible_* name in them.
 func checkBotExtraVars(value string) error {
-	if botAnsibleVarAssignment.MatchString(value) {
-		return usageErr("--extra-vars may not set an ansible_* variable for a TeknoirBot: the platform gives each device's login, connection and inventory")
+	if value == "" {
+		return nil
 	}
-	switch t := strings.TrimSpace(value); {
-	case strings.HasPrefix(value, "@"):
-		return checkBotExtraVarsFile(value)
-	case strings.HasPrefix(t, "["), strings.HasPrefix(t, "{"):
-		m, ok := botExtraVarsMap([]byte(t))
+	if strings.ContainsAny(value, "\\\n\t\r") {
+		return botExtraVarsUsageErr("--extra-vars %q: an escape or a line break is not accepted in bot mode", value)
+	}
+	if value[0] == ' ' {
+		return botExtraVarsUsageErr("--extra-vars %q: leading whitespace is not accepted in bot mode", value)
+	}
+	switch value[0] {
+	case '@':
+		_, err := botExtraVarsFile(value)
+		return err
+	case '[':
+		return botExtraVarsUsageErr("--extra-vars %s: a top-level list is not a map of variables", value)
+	case '{':
+		m, ok := botExtraVarsMap([]byte(value))
 		if !ok {
-			return usageErr("--extra-vars %s: inline variables must be a map", value)
+			return botExtraVarsUsageErr("--extra-vars %s: inline variables must be a map", value)
 		}
 		return refusedAnsibleVars(m, botExtraVarRefusal)
 	}
 	return checkBotExtraVarsWords(value)
 }
 
-// checkBotExtraVarsFile is the @file form: the file must be a regular file a person can read, and
-// parse as a map.
-func checkBotExtraVarsFile(value string) error {
+// botExtraVarsFile reads an @file extra-var value and returns its bytes when the file is a regular
+// file a person can read that parses as a map of variables with no top-level ansible_* name. The
+// file is opened once, without following a symlink, so the bytes checked are the bytes returned.
+func botExtraVarsFile(value string) ([]byte, error) {
 	path := strings.TrimPrefix(value, "@")
-	fi, err := os.Lstat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, usageErr("--extra-vars %s: cannot read the file", value)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
-		return usageErr("--extra-vars %s: cannot read the file", value)
+		return nil, usageErr("--extra-vars %s: cannot read the file", value)
 	}
 	if fi.Size() > ansibleExtraVarFileMax {
-		return usageErr("--extra-vars %s: the file is too large", value)
+		return nil, usageErr("--extra-vars %s: the file is too large", value)
 	}
-	b, err := os.ReadFile(path)
+	b, err := io.ReadAll(io.LimitReader(f, ansibleExtraVarFileMax+1))
 	if err != nil {
-		return usageErr("--extra-vars %s: cannot read the file", value)
+		return nil, usageErr("--extra-vars %s: cannot read the file", value)
+	}
+	if len(b) > ansibleExtraVarFileMax {
+		return nil, usageErr("--extra-vars %s: the file is too large", value)
 	}
 	m, ok := botExtraVarsMap(b)
 	if !ok {
-		return usageErr("--extra-vars %s: the file is not a map of variables", value)
+		return nil, usageErr("--extra-vars %s: the file is not a map of variables", value)
 	}
-	return refusedAnsibleVars(m, botExtraVarRefusal)
+	if err := refusedAnsibleVars(m, botExtraVarRefusal); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 // botExtraVarsMap parses JSON or YAML into a map, as ansible's loader does: JSON first (a duplicate
@@ -517,15 +568,15 @@ func botExtraVarsMap(b []byte) (map[string]any, bool) {
 	return m, true
 }
 
-// checkBotExtraVarsWords is the k=v form: ansible's parse_kv splits the value like a shell does
-// (whitespace separates words; quotes and backslashes group), and every word's name is checked.
+// checkBotExtraVarsWords is the k=v form: space-separated words (quotes group one value, as
+// ansible's parse_kv reads them), each one a plain variable name assigned a value.
 func checkBotExtraVarsWords(value string) error {
 	for _, word := range ansibleSplitArgs(value) {
 		name, _, ok := strings.Cut(word, "=")
-		if !ok {
-			continue
+		if !ok || !botExtraVarName.MatchString(name) {
+			return botExtraVarsUsageErr("--extra-vars %q: %q is not key=value", value, word)
 		}
-		if name = strings.TrimSpace(name); strings.HasPrefix(name, "ansible_") {
+		if isBotAnsibleVar(name) {
 			return botExtraVarRefusal(name)
 		}
 	}
@@ -583,14 +634,107 @@ func ansibleSplitArgs(value string) []string {
 	return words
 }
 
-// refusedAnsibleVars refuses an extra-vars map with a top-level ansible_* key.
+// refusedAnsibleVars refuses an extra-vars map with a top-level ansible_* key, in any case.
 func refusedAnsibleVars(m map[string]any, refuse func(string) error) error {
 	for k := range m {
-		if strings.HasPrefix(k, "ansible_") {
+		if isBotAnsibleVar(k) {
 			return refuse(k)
 		}
 	}
 	return nil
+}
+
+// snapshotBotExtraVarFiles copies every -e @file into the run's directory and rewrites the argv to
+// name the copy: the file is read once, checked, and the tool reads only that copy, so a change to
+// the original after the check cannot reach the run. A value that is not a file is left alone.
+func snapshotBotExtraVarFiles(args []string, dir string) ([]string, error) {
+	n := 0
+	snapshot := func(value string) (string, error) {
+		if !strings.HasPrefix(value, "@") {
+			return value, nil
+		}
+		b, err := botExtraVarsFile(value)
+		if err != nil {
+			return "", err
+		}
+		n++
+		path := filepath.Join(dir, fmt.Sprintf("ev-%d.yml", n))
+		if err := writeFileIfDifferent(path, b, 0o600); err != nil {
+			return "", newErr(codeError, "cannot copy the extra vars file: %s", oneLine(err.Error()))
+		}
+		return "@" + path, nil
+	}
+	out := make([]string, 0, len(args)+2)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			// Refused by checkBotAnsibleArgv already; never rewrite past it.
+			out = append(out, args[i:]...)
+			return out, nil
+		}
+		if strings.HasPrefix(a, "--") {
+			name, val, hasVal := strings.Cut(a[2:], "=")
+			if ansibleLongOpts[name] != "extra-vars" {
+				out = append(out, a)
+				continue
+			}
+			if !hasVal {
+				out = append(out, a)
+				if i+1 < len(args) {
+					i++
+					nv, err := snapshot(args[i])
+					if err != nil {
+						return nil, err
+					}
+					out = append(out, nv)
+				}
+				continue
+			}
+			nv, err := snapshot(val)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, "--extra-vars="+nv)
+			continue
+		}
+		if len(a) > 1 && a[0] == '-' {
+			rewritten := false
+			cluster := a[1:]
+			for j := 0; j < len(cluster); j++ {
+				canonical, ok := ansibleShortOpts[cluster[j]]
+				if !ok || !ansibleLongValue[canonical] {
+					continue
+				}
+				if canonical != "extra-vars" {
+					break
+				}
+				rewritten = true
+				if j+1 < len(cluster) {
+					nv, err := snapshot(strings.TrimPrefix(cluster[j+1:], "="))
+					if err != nil {
+						return nil, err
+					}
+					out = append(out, "-"+cluster[:j+1]+nv)
+				} else if i+1 < len(args) {
+					nv, err := snapshot(args[i+1])
+					if err != nil {
+						return nil, err
+					}
+					out = append(out, a, nv)
+					i++
+				} else {
+					out = append(out, a)
+				}
+				break
+			}
+			if !rewritten {
+				out = append(out, a)
+			}
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
 }
 
 // botAnsibleInherited are the only ANSIBLE_* variables a bot's ansible run inherits: where to run
@@ -639,6 +783,90 @@ func writeBotAnsibleConfig(dir string) error {
 	return nil
 }
 
+// The run's extra-vars pin: a 0600 file in the run's directory that tnctl appends as the last -e of
+// the tool's argv, so its values win at extra-vars precedence over every inventory variable, every
+// host_vars/group_vars file next to the playbook or the inventory, and every play var (contract
+// 1.3). ansible merges -e left to right, so the last one is the last word.
+const (
+	botAnsiblePinHostTemplate       = "{{ tnctl_hosts[inventory_hostname].host }}"
+	botAnsiblePinUserTemplate       = "{{ tnctl_hosts[inventory_hostname].user }}"
+	botAnsiblePinSSHArgsTemplate    = "{{ tnctl_hosts[inventory_hostname].ssh_args }}"
+	botAnsiblePinBecomePassTemplate = "{{ tnctl_hosts[inventory_hostname].become_pass }}"
+)
+
+// botAnsiblePinPath is the run's extra-vars pin; botAnsibleListPinPath is the listing's, which holds
+// only the connection keys (the logins are not known yet).
+func botAnsiblePinPath(dir string) string     { return filepath.Join(dir, "pin.json") }
+func botAnsibleListPinPath(dir string) string { return filepath.Join(dir, "pin-list.json") }
+
+// botAnsiblePinStatic are the connection keys every bot ansible run pins: the transport, the ssh
+// binary, empty ssh extra arguments, sudo as the become method and no private key file.
+func botAnsiblePinStatic() map[string]any {
+	return map[string]any{
+		"ansible_connection":       "ssh",
+		"ansible_ssh_executable":   "ssh",
+		"ansible_ssh_common_args":  "",
+		"ansible_ssh_extra_args":   "",
+		"ansible_scp_extra_args":   "",
+		"ansible_sftp_extra_args":  "",
+		"ansible_become_method":    "sudo",
+		"ansible_private_key_file": "",
+	}
+}
+
+// writeBotAnsibleListPin writes the listing run's pin: the connection keys only.
+func writeBotAnsibleListPin(dir string) error {
+	body, err := json.MarshalIndent(botAnsiblePinStatic(), "", "  ")
+	if err != nil {
+		return newErr(codeError, "cannot build the listing's extra vars pin: %s", oneLine(err.Error()))
+	}
+	if err := writeFileIfDifferent(botAnsibleListPinPath(dir), append(body, '\n'), 0o600); err != nil {
+		return newErr(codeError, "cannot write the listing's extra vars pin: %s", oneLine(err.Error()))
+	}
+	return nil
+}
+
+// writeBotAnsiblePin writes the run's pin: the connection keys, the per-host login and ssh args
+// (templates over tnctl_hosts, so one file serves every host) and, for a root grant, the become
+// password. The run rewrites it without the passwords once the tool is gone.
+func writeBotAnsiblePin(in botAnsibleRunInput, logins []botAnsibleLogin) error {
+	exe, err := tnctlExe()
+	if err != nil {
+		return err
+	}
+	hub, _ := hubSettings("", "", in.domain)
+	hosts := make(map[string]any, len(logins))
+	becomePass := false
+	for _, l := range logins {
+		h := map[string]any{
+			"host":     l.Name,
+			"user":     l.Username,
+			"ssh_args": botAnsibleHostSSHArgs(in, exe, hub, l.Name),
+		}
+		if in.root && l.Password != "" {
+			h["become_pass"] = l.Password
+			becomePass = true
+		}
+		hosts[l.Name] = h
+	}
+	pin := botAnsiblePinStatic()
+	pin["tnctl_hosts"] = hosts
+	pin["ansible_host"] = botAnsiblePinHostTemplate
+	pin["ansible_user"] = botAnsiblePinUserTemplate
+	pin["ansible_ssh_args"] = botAnsiblePinSSHArgsTemplate
+	if becomePass {
+		pin["ansible_become_pass"] = botAnsiblePinBecomePassTemplate
+	}
+	body, err := json.MarshalIndent(pin, "", "  ")
+	if err != nil {
+		return newErr(codeError, "cannot build the run's extra vars pin: %s", oneLine(err.Error()))
+	}
+	if err := writeFileIfDifferent(botAnsiblePinPath(in.dir), append(body, '\n'), 0o600); err != nil {
+		return newErr(codeError, "cannot write the run's extra vars pin: %s", oneLine(err.Error()))
+	}
+	return nil
+}
+
 // botAnsibleRunInput is one run with a grant.
 type botAnsibleRunInput struct {
 	fleet  *api.Fleet
@@ -680,28 +908,71 @@ func botAnsibleRun(ctx context.Context, in botAnsibleRunInput) error {
 	if err != nil {
 		return err
 	}
+	if err := writeBotAnsiblePin(in, logins); err != nil {
+		return err
+	}
 	shim, err := writeBotAnsibleShim(in.dir)
 	if err != nil {
 		return err
 	}
 	runCtx, cancel := context.WithTimeout(ctx, ansibleRunCap)
 	defer cancel()
-	c := exec.CommandContext(runCtx, in.bin, append([]string{"-i", shim}, in.args...)...)
+	// The pin is the last -e of the tool's argv: whatever the argv, the inventory or a variable
+	// file says, the connection and the login are tnctl's.
+	argv := append([]string{"-i", shim}, in.args...)
+	argv = append(argv, "-e", "@"+botAnsiblePinPath(in.dir))
+	c := exec.Command(in.bin, argv...)
 	c.Env = append(botAnsibleEnv(in.grant, botAnsibleConfigPath(in.dir)), envAnsibleInventoryFile+"="+invPath)
 	c.Stdin, c.Stdout, c.Stderr = in.stdin, in.stdout, in.stderr
-	runErr := runForwarding(c, nil)
+	// The tool gets a process group of its own, so a signal, the cap and the cleanup end everything
+	// it started; WaitDelay bounds Wait when a grandchild still holds one of its pipes.
+	setProcessGroup(c)
+	c.WaitDelay = botToolWaitDelay
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+	if err := c.Start(); err != nil {
+		return newErr(codeError, "cannot run %s: %s", in.tool, oneLine(err.Error()))
+	}
+	pid := c.Process.Pid
+	defer killProcessGroup(pid)
+	waited := make(chan error, 1)
+	go func() { waited <- c.Wait() }()
+
+	signalled := false
+	var runErr error
+	select {
+	case runErr = <-waited:
+	case sig := <-sigs:
+		// A signal to tnctl goes to the tool's whole group, which gets botForwardGrace to end;
+		// then the group is killed. The answer is 130, never the tool's own status.
+		signalled = true
+		signalProcessGroup(pid, sig)
+		runErr = waitForwardGrace(waited, pid)
+	case <-runCtx.Done():
+		if ctx.Err() != nil {
+			// tnctl itself was stopped: the same grace for the tool's group.
+			signalled = true
+			signalProcessGroup(pid, syscall.SIGTERM)
+			runErr = waitForwardGrace(waited, pid)
+			break
+		}
+		// The 10m cap: SIGTERM to the group and botForwardGrace to end, then SIGKILL.
+		signalProcessGroup(pid, syscall.SIGTERM)
+		runErr = waitForwardGrace(waited, pid)
+	}
 	// The devices' become passwords are not needed once the tool is gone: drop them before the
 	// masters are closed, so nothing that runs after the tool can read them.
 	clearBotAnsiblePasswords(in, logins)
 	closeBotAnsibleMasters(in.dir, logins)
+	if signalled {
+		return interrupted()
+	}
 	if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		return timedOut(ansibleRunCap)
 	}
-	if ctx.Err() != nil {
-		// tnctl itself was stopped: a signal reached the tool, and its own status is not the answer.
-		return interrupted()
-	}
-	if runErr == nil {
+	// A child that held one of the tool's pipes past WaitDelay is no failure of the tool's.
+	if runErr == nil || errors.Is(runErr, exec.ErrWaitDelay) {
 		return nil
 	}
 	var ee *exec.ExitError
@@ -799,7 +1070,6 @@ func writeBotAnsibleInventory(in botAnsibleRunInput, logins []botAnsibleLogin) (
 	if err != nil {
 		return "", err
 	}
-	sock := filepath.Join(in.dir, "agent.sock")
 	hub, _ := hubSettings("", "", in.domain)
 	hostvars := map[string]any{}
 	names := make([]string, 0, len(logins))
@@ -807,16 +1077,10 @@ func writeBotAnsibleInventory(in botAnsibleRunInput, logins []botAnsibleLogin) (
 		if err := os.WriteFile(filepath.Join(in.dir, l.Name+".pub"), []byte(strings.TrimSpace(l.PublicKey)+"\n"), 0o600); err != nil {
 			return "", newErr(codeError, "cannot write the public key of device %s: %s", l.Name, oneLine(err.Error()))
 		}
-		proxy := buildProxyCommand(proxyArgs{
-			Exe: exe, Namespace: in.ns, Device: l.Name, Port: 22,
-			KnownHostsFile: filepath.Join(in.dir, "known_hosts-"+l.Name),
-			StatusFile:     filepath.Join(in.dir, "wg-status-"+l.Name+".json"),
-			HubURL:         hub,
-		}, runtime.GOOS)
 		vars := map[string]any{
 			"ansible_host":     l.Name,
 			"ansible_user":     l.Username,
-			"ansible_ssh_args": botAnsibleSSHArgs(in.dir, in.ns, l.Name, sock, proxy),
+			"ansible_ssh_args": botAnsibleHostSSHArgs(in, exe, hub, l.Name),
 			// The connection is pinned here as well as in the run's ansible.cfg: no inventory or
 			// variable file a playbook reads can turn the device into a local or paramiko host, or
 			// give ssh extra options of its own (contract 1.3).
@@ -845,6 +1109,18 @@ func writeBotAnsibleInventory(in botAnsibleRunInput, logins []botAnsibleLogin) (
 		return "", newErr(codeError, "cannot write the run's inventory: %s", oneLine(err.Error()))
 	}
 	return path, nil
+}
+
+// botAnsibleHostSSHArgs is one host's ansible_ssh_args and the ProxyCommand behind it, for the
+// inventory (as a host variable) and for the pin (at extra-vars precedence) alike.
+func botAnsibleHostSSHArgs(in botAnsibleRunInput, exe, hub, host string) string {
+	proxy := buildProxyCommand(proxyArgs{
+		Exe: exe, Namespace: in.ns, Device: host, Port: 22,
+		KnownHostsFile: filepath.Join(in.dir, "known_hosts-"+host),
+		StatusFile:     filepath.Join(in.dir, "wg-status-"+host+".json"),
+		HubURL:         hub,
+	}, runtime.GOOS)
+	return botAnsibleSSHArgs(in.dir, in.ns, host, filepath.Join(in.dir, "agent.sock"), proxy)
 }
 
 // botAnsibleSSHArgs is one host's ansible_ssh_args: the run's agent (the platform signs), the
@@ -905,9 +1181,9 @@ func closeBotAnsibleMasters(dir string, logins []botAnsibleLogin) {
 	}
 }
 
-// clearBotAnsiblePasswords rewrites the run's inventory without the devices' become passwords, as
-// soon as the tool has exited: a copy of the logins with no password keeps every other host
-// variable exactly as it was.
+// clearBotAnsiblePasswords rewrites the run's inventory and pin without the devices' become
+// passwords, as soon as the tool has exited: a copy of the logins with no password keeps every other
+// host variable exactly as it was.
 func clearBotAnsiblePasswords(in botAnsibleRunInput, logins []botAnsibleLogin) {
 	redacted := make([]botAnsibleLogin, len(logins))
 	for i, l := range logins {
@@ -915,6 +1191,7 @@ func clearBotAnsiblePasswords(in botAnsibleRunInput, logins []botAnsibleLogin) {
 		redacted[i] = l
 	}
 	_, _ = writeBotAnsibleInventory(in, redacted)
+	_ = writeBotAnsiblePin(in, redacted)
 }
 
 // botToolExit is a tool's own exit status that tnctl answers with a different code: Error is

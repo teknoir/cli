@@ -100,12 +100,17 @@ the platform to sign each SSH login (`tnctl wg status` shows whether the tunnel 
   `-c/--connection`, `-u/--user`, `--private-key/--key-file`, `--ssh-common-args`, `--ssh-extra-args`,
   `--scp-extra-args`, `--sftp-extra-args`, `--become-method`, `-M/--module-path`, `--playbook-dir`,
   `--connection-password-file/--conn-pass-file` and `-k/--ask-pass` are refused with exit 2, and so is any
-  `-e/--extra-vars` that sets a top-level `ansible_*` variable (the `k=v` form, inline JSON/YAML, and `@file`,
-  which is read). In bot mode every long option is spelled in full: a prefix (`--priv`, `--extra`) or an unknown
-  option (`--foo`) is refused with exit 2, and `-e=VALUE` is read as argparse reads it. ansible's configuration is
-  pinned too: every inherited `ANSIBLE_*` variable is dropped except a few benign ones, `ANSIBLE_CONFIG` is the
-  run's own `[defaults]`-only file, and each host pins `ansible_connection: ssh`. An argv that selects no device
-  exits 3
+  `-e/--extra-vars` that sets a top-level `ansible_*` variable. A bot's `-e` is read strictly: only `key=value`
+  words (plain names, no backslash or line break, no leading whitespace), inline JSON/YAML whose first byte is `{`
+  and which is a map, and `@file` (copied into the run's directory and run from there) are accepted; anything else
+  is exit 2 with `use -e key=value, -e '{...}' or -e @file`. In bot mode every long option is spelled in full: a
+  prefix (`--priv`, `--extra`) or an unknown option (`--foo`) is refused with exit 2, `-e=VALUE` is read as argparse
+  reads it, and `--` is refused. tnctl's pins win over files and vars: it appends its own `-e @<run dir>/pin.json`
+  as the last arguments, so `ansible_connection`, the ssh executable and extra arguments, the become method and the
+  private key file, and each host's login and ssh args, are tnctl's whatever the inventory, a
+  `host_vars/`/`group_vars/` file or the argv says. ansible's configuration is pinned too: every inherited
+  `ANSIBLE_*` variable is dropped except a few benign ones, and `ANSIBLE_CONFIG` is the run's own `[defaults]`-only
+  file. An argv that selects no device exits 3
   (`no device matches`), and so does a device with no usable login. `ansible` exiting 8 (a host was unreachable
   or failed) is exit 1 with `ansible exited 8 (a host was unreachable or failed)`; its 6, 9, 10 and 11 are exit 1
   too (`the command itself exited N`), since those codes are tnctl's own. A risky play (one that runs as root, or

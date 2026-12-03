@@ -115,18 +115,35 @@ options tnctl knows: `--priv=/k`, `--extra=ansible_user=root`, `--e x` and an un
 exit 2 (`use the full option name: --foo is not one tnctl knows`). Short flags likewise: only ansible's own are
 accepted, and `-e=VALUE` (and `-ve=VALUE`) is read as argparse reads it, with one leading `=` dropped.
 
-Any `-e`/`--extra-vars` that sets a top-level `ansible_*` variable is refused, read the way ansible reads it: the
-`k=v` form (shell-split on whitespace, quotes honoured), inline JSON/YAML (`{…}` or `[…]`, where a top-level list is
-refused), and `@file` (read here; a file that cannot be parsed, or whose top-level keys are not a map, is refused).
-A name further down (`{"settings":{"ansible_user":"root"}}`) is fine; as defence in depth, an `ansible_…` name
-immediately followed by optional spaces and `=` or `:` is refused wherever it appears in the value.
+A bot's `-e`/`--extra-vars` is read strictly, because ansible's own reading has escapes and quoting that are easy to
+spell differently. Only these forms are accepted (`use -e key=value, -e '{...}' or -e @file` names them in every
+refusal):
+
+- `key=value` words separated by spaces, each key a plain name (`^[A-Za-z][A-Za-z0-9_]*$`), quotes allowed around a
+  value (`msg='hello world'`). A value may not contain a backslash, a line break or a tab, and may not start with
+  whitespace (`ansible\x5fconnection=local` and ` {c: x}` are refused, since ansible would decode or strip them).
+- Inline JSON/YAML: the value's **first byte** must be `{` (no leading whitespace; ansible decides on it), and it
+  must be a map. A value starting `[` is refused: a top-level list is never a var map. A value with a backslash
+  anywhere is refused, and so is a top-level key starting `ansible_` in any case.
+- `@file`: the file must be a map with no top-level `ansible_` key (any case). tnctl copies the file's bytes into
+  the run's directory (`ev-<n>.yml`, `0600`) and runs that copy, so a change to the original after the check cannot
+  reach the run.
+
+**tnctl's pins win over files and vars.** After the argv tnctl appends its own `-e @<run dir>/pin.json` as the last
+arguments of both the listing and the run, so it beats every inventory variable, every `host_vars/`/`group_vars/`
+file next to the playbook or the inventory, and every play var. The pin sets `ansible_connection: ssh`,
+`ansible_ssh_executable: ssh`, empty `ansible_ssh_common_args`, `ansible_ssh_extra_args`, `ansible_scp_extra_args`
+and `ansible_sftp_extra_args`, `ansible_become_method: sudo` and an empty `ansible_private_key_file`; `ansible_host`,
+`ansible_user` and `ansible_ssh_args` come from a tnctl-owned `tnctl_hosts` map in the same file, and a root grant's
+`ansible_become_pass` too. The become password is removed from both the inventory and the pin as soon as the tool
+exits. A `--` is refused: everything after it is positional, and tnctl's `-e` would be too.
 
 ansible's configuration is pinned for the run: tnctl drops every inherited `ANSIBLE_*` variable except
 `ANSIBLE_HOME`, `ANSIBLE_LOCAL_TEMP`, `ANSIBLE_HOST_KEY_CHECKING`, `ANSIBLE_RETRY_FILES_ENABLED`,
 `ANSIBLE_FORCE_COLOR` and `ANSIBLE_NOCOLOR`, and points `ANSIBLE_CONFIG` at a `0600` file in the run's temporary
-directory whose only section is `[defaults]`. Neither `./ansible.cfg` nor `~/.ansible.cfg` is read. Every host also
-pins `ansible_connection: ssh`, empty `ansible_ssh_common_args`/`ansible_ssh_extra_args`, and
-`ansible_ssh_executable: ssh`. The bot's own computer (`tb-*`) is never in the listing inventory.
+directory whose only section is `[defaults]`. Neither `./ansible.cfg` nor `~/.ansible.cfg` is read. The bot's own
+computer (`tb-*`) is never in the listing inventory. The tool runs in a process group of its own: a signal to tnctl,
+and the 10m cap, reach the whole group, which gets 5s to end before it is killed (`SIGKILL` for the cap).
 
 Exit codes: 3 when no device matches (`no device matches`) or a selected device has no usable login; a wg-proxy
 refusal of any host is printed and answers with its own code; `ansible` exiting 8 is exit 1 with

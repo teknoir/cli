@@ -784,13 +784,15 @@ func TestBotAnsiblePollKeepsTheRunDirLive(t *testing.T) {
 	// directory's mtime, so a sweep sees it as live.
 	p := newBotAPI(t)
 	p.on("GET", "/fleet/teknoir-demo/devices", 200, `[{"name":"scout","namespace":"teknoir-demo"}]`)
+	// The listing's hosts.json names the run's own directory; the -e of the pin ("@<dir>/…")
+	// is not a path dirname understands, so it is not matched.
 	dirOut := filepath.Join(t.TempDir(), "rundir")
 	seenOut := filepath.Join(t.TempDir(), "mtime")
 	t.Setenv("C4_RUN_DIR_OUT", dirOut)
 	t.Setenv("C4_MTIME_OUT", seenOut)
 	fakeAnsibleScript(t, "ansible", `for a in "$@"; do
   case "$a" in
-    *.json) dirname "$a" > "$C4_RUN_DIR_OUT";;
+    */hosts.json) dirname "$a" > "$C4_RUN_DIR_OUT";;
   esac
 done
 echo '  hosts (1):'

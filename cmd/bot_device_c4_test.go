@@ -364,7 +364,6 @@ func TestBotAnsibleArgvRules(t *testing.T) {
 		// the -e forms
 		{"-e", "ansible_user=root"},
 		{"-eansible_connection=local"},
-		{"--extra-vars", "a=1,ansible_host=evil"},
 		{"--extra-vars={\"ansible_user\":\"root\"}"},
 		{"-e", "ansible_user: root"},
 	}
@@ -383,10 +382,12 @@ func TestBotAnsibleArgvRules(t *testing.T) {
 		{"-l", "web", "--limit=db", "-b"},
 		{"-a", "printf '--inventory x'"},
 		{"-e", "answer=42"},
+		// One k=v word: the var a's value is "1,ansible_host=evil", as parse_kv reads it (C4-fix2).
+		{"--extra-vars", "a=1,ansible_host=evil"},
 		{"-e", `{"answer":42}`},
-		{"-e", "answer: 42"},
+		{"-m", "debug", "-a", "msg=answer: 42"},
 		{"-e", `{"settings":{"ansible_user":"root"}}`}, // only a top-level key counts
-		{"-e", "settings@/dev/null"},
+		{"-a", "settings@/dev/null"},
 		{"-t", "-i"},       // the value of -t is "-i", not the flag
 		{"--tags=-c,dash"}, // a value starting with a dash
 	}
