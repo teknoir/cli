@@ -373,7 +373,7 @@ func TestCredentialsNeverAppearInDebugOutput(t *testing.T) {
 	if strings.Contains(out, secret) {
 		t.Error("the debug output shows the device login")
 	}
-	if !strings.Contains(out, "not shown: device logins") {
+	if !strings.Contains(out, "not shown: it may hold a secret") {
 		t.Errorf("debug output should say the body is withheld:\n%s", out)
 	}
 	if !strings.Contains(out, `"name":"vision-01"`) {

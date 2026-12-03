@@ -160,6 +160,18 @@ about the platform.
 Only the WireGuard tunnel is supported; a device that only has the legacy SSH tunnel is refused with the
 reason. See [`wg status`](wg.md) to check a device's tunnel.
 
+## In a TeknoirBot
+
+At **Act as me**, `tnctl exec` works inside a council turn only: outside one it is exit **2** with "device
+commands run only inside a council turn". Inside a turn it asks the platform first (`POST /council/device/check`);
+a read runs at once, a risky command exits **10** until the bot's creator approves it in the chat — run the same
+command again to keep waiting — and a no is exit **11**. A refusal is exit **6**, one whose sentence the
+platform wrote is printed as it came. `--timeout` there defaults to 2m and is 1s to 10m (`--timeout must be 1s to 10m
+in bot mode`); it bounds the command only, never the wait for the person's approval. The device's key stays on
+the platform: `tnctl` lists the public key and the platform signs each SSH login. Because 2, 6, 8, 9, 10 and 11
+are `tnctl`'s own there, a command that exits with one of them is exit **1**, "the command itself exited N".
+See [bot mode](../bot-mode.md#device-commands).
+
 ## See also
 
 - [`ssh`](ssh.md) - an interactive shell.

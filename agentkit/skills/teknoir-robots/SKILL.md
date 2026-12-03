@@ -3,7 +3,7 @@ name: teknoir-robots
 description: Read, create and change Teknoir robots, their types and fleets, and hand a person the exact steps to put a real computer online. Use it when a task mentions a robot, a robot type, a fleet, a device that backs a robot, node roles, a robot that is waiting or offline, adding a robot, adopting a device, or bootstrapping a computer. Not for changing what runs on a robot (teknoir-config) or for a robot that is broken (teknoir-debug).
 license: Apache-2.0
 metadata:
-  teknoir-kit-version: "0.4.0"
+  teknoir-kit-version: "0.5.0"
 ---
 
 # Robots, types and fleets
@@ -344,8 +344,18 @@ In bot mode the reads above work unchanged: `tnctl robots`, `tnctl robot <name>`
 A bot never removes, disables or enables a robot or a device, and never resets anything. When the task
 needs it, give the person the command (see Disable, enable, remove).
 
-`inspect` needs Act as me; at Read only it is refused. A write that waits on the robot must use
-`--wait=published`.
+`inspect` needs Act as me; at Read only it is refused.
+<!-- for: device -->
+A write that waits on the robot may use `--wait=published`, `applied` or `ready`; `applied` and `ready`
+read the robot over a device shell.
+<!-- /for -->
+<!-- for: none, read, nodevice -->
+A write that waits on the robot must use `--wait=published`.
+<!-- /for -->
+<!-- for: person -->
+A bot's write that waits on the robot must use `--wait=published`, or `applied` and `ready` at Act as me
+with device access.
+<!-- /for -->
 
 The bot's own computer, its registry and its builder are in
 [../teknoir-platform/references/bot-vm.md](../teknoir-platform/references/bot-vm.md).

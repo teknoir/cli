@@ -3,7 +3,8 @@
   "coderTasks": [
     {
       "prompt": "write a script that prints hello",
-      "effort": "high"
+      "effort": "high",
+      "variant": "read"
     }
   ],
   "toolCalls": [],

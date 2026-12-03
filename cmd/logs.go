@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/teknoir/cli/pkg/api"
@@ -19,6 +21,9 @@ type logsFlags struct {
 	since         string
 	previous      bool
 	allContainers bool
+	// forDur stops a follow after this long. In bot mode a follow needs it (at most 2m): a bot
+	// does not sit in an endless stream.
+	forDur time.Duration
 }
 
 func newLogsCmd(e *cliEnv) *cobra.Command {
@@ -50,6 +55,7 @@ for the login user's password, tnctl answers with the one the platform holds (se
 	c.Flags().StringVar(&f.since, "since", "", "only logs newer than this, for example 10m")
 	c.Flags().BoolVar(&f.previous, "previous", false, "logs of the previous container instance")
 	c.Flags().BoolVar(&f.allContainers, "all-containers", false, "logs of all containers")
+	c.Flags().DurationVar(&f.forDur, "for", 0, "stop following after this long (a TeknoirBot's -f needs it; at most 2m)")
 	return c
 }
 
@@ -62,6 +68,19 @@ func (e *cliEnv) runLogs(cmd *cobra.Command, target, arg string, f *logsFlags) e
 	}
 	if f.container != "" && !k8sName.MatchString(f.container) {
 		return usageErr("--container %q is not a container name", f.container)
+	}
+	botOn, _, _, _ := botEnabled()
+	if botOn {
+		if err := deviceOutsideTurn(); err != nil {
+			return err
+		}
+		sweepBotTmpDirs()
+		if f.follow && f.forDur <= 0 {
+			return usageErr("following logs with a TeknoirBot needs --for (at most 2m): follow with --for 1m, or read --tail N")
+		}
+		if f.forDur < 0 || f.forDur > 2*time.Minute {
+			return usageErr("--for is at most 2m")
+		}
 	}
 	fl, domain, ns, err := e.targetClient()
 	if err != nil {
@@ -76,47 +95,134 @@ func (e *cliEnv) runLogs(cmd *cobra.Command, target, arg string, f *logsFlags) e
 	if err != nil {
 		return classify(err)
 	}
-	ex, err := e.newExec(sctx, domain, ns, view.Target.Device)
-	if err != nil {
-		return classify(err)
-	}
-	defer ex.Close()
-
-	lt, err := resolveLogTarget(sctx, ex, view, arg)
-	if err != nil {
-		if isRootError(err) {
-			return classify(fmt.Errorf("cannot read the logs on %s: %w", view.Target.Device, err))
+	device := view.Target.Device
+	stream := func(sctx context.Context, stdout, stderr io.Writer) error {
+		ex, err := e.newExec(sctx, domain, ns, device)
+		if err != nil {
+			return classify(err)
 		}
-		return err
+		defer ex.Close()
+
+		lt, err := resolveLogTarget(sctx, ex, view, arg)
+		if err != nil {
+			var ce *cliError
+			if errors.As(err, &ce) {
+				// A mapped refusal (the ssh side channel said why) or a usage answer: its own exit.
+				return err
+			}
+			if isRootError(err) {
+				return classify(fmt.Errorf("cannot read the logs on %s: %w", device, err))
+			}
+			return err
+		}
+		line := kubectlOnDevice + " -n " + shq(lt.ns) + " logs " + shq(lt.ref)
+		if f.container != "" {
+			line += " -c " + shq(f.container)
+		}
+		if f.allContainers {
+			line += " --all-containers"
+		}
+		if f.follow {
+			line += " -f"
+		}
+		if f.previous {
+			line += " --previous"
+		}
+		if f.since != "" {
+			line += " --since=" + shq(f.since)
+		}
+		line += " --tail=" + strconv.Itoa(f.tail)
+		runCtx := ctx
+		if f.follow && f.forDur > 0 {
+			var cancel context.CancelFunc
+			runCtx, cancel = context.WithTimeout(ctx, f.forDur)
+			defer cancel()
+		}
+		var streamed *byteCounter
+		if f.follow && f.forDur > 0 {
+			streamed = &byteCounter{w: stdout}
+			stdout = streamed
+		}
+		code, err := ex.StreamRoot(runCtx, line, nil, stdout, stderr)
+		if f.follow && deadlineExceeded(runCtx, ctx) {
+			// --for ended the follow. Lines that came are a successful follow (the killed ssh's -1 is
+			// not an answer about the device); not one line is a follow that showed nothing, and a
+			// device that never answered must not look like one that had nothing to say.
+			if streamed != nil && streamed.n == 0 {
+				return newErr(codeError, "no log line arrived within --for %s (the device may be unreachable; see: tnctl wg status %s)", f.forDur, device)
+			}
+			return nil
+		}
+		if err != nil {
+			var ce *cliError
+			if errors.As(err, &ce) {
+				// The ssh side channel's mapped refusal is the answer, not a transport error.
+				return err
+			}
+			return classify(fmt.Errorf("cannot read the logs on %s: %w", device, err))
+		}
+		if code == sshConnectFailed {
+			if berr := sshFailedBot(ex); berr != nil {
+				return berr
+			}
+			return newErr(codeError, "ssh could not reach %s over WireGuard (see: tnctl wg status %s)", device, device)
+		}
+		if code != 0 {
+			return &exitError{code: code}
+		}
+		return nil
 	}
-	line := kubectlOnDevice + " -n " + shq(lt.ns) + " logs " + shq(lt.ref)
+	if botOn {
+		seconds := 120
+		if f.forDur > 0 {
+			seconds = deviceSeconds(f.forDur)
+		}
+		req := newDeviceCheckRequest("logs", []string{device}, true, logsDescriptor(target, arg, f, cmd.Flags().Changed("tail")), seconds)
+		tail := &tailWriter{}
+		out := io.MultiWriter(cmd.OutOrStdout(), tail)
+		errOut := io.MultiWriter(cmd.ErrOrStderr(), tail)
+		return runDeviceChecked(sctx, fl, req, func(grant string) error {
+			return stream(withDeviceGrant(sctx, grant), out, errOut)
+		}, tail)
+	}
+	return stream(sctx, cmd.OutOrStdout(), cmd.ErrOrStderr())
+}
+
+// byteCounter counts the bytes written through it.
+type byteCounter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// logsDescriptor is the canonical command a logs check carries (contract 1.3): the target and the
+// resource as typed, then only the flags that were set, in the documented order.
+func logsDescriptor(target, arg string, f *logsFlags, tailSet bool) string {
+	d := "tnctl logs " + shq(target) + " " + shq(arg)
 	if f.container != "" {
-		line += " -c " + shq(f.container)
+		d += " -c " + shq(f.container)
 	}
 	if f.allContainers {
-		line += " --all-containers"
-	}
-	if f.follow {
-		line += " -f"
+		d += " --all-containers"
 	}
 	if f.previous {
-		line += " --previous"
+		d += " --previous"
 	}
 	if f.since != "" {
-		line += " --since=" + shq(f.since)
+		d += " --since " + shq(f.since)
 	}
-	line += " --tail=" + strconv.Itoa(f.tail)
-	code, err := ex.StreamRoot(ctx, line, nil, cmd.OutOrStdout(), cmd.ErrOrStderr())
-	if err != nil {
-		return classify(fmt.Errorf("cannot read the logs on %s: %w", view.Target.Device, err))
+	if tailSet {
+		d += " --tail " + strconv.Itoa(f.tail)
 	}
-	if code == sshConnectFailed {
-		return newErr(codeError, "ssh could not reach %s over WireGuard (see: tnctl wg status %s)", view.Target.Device, view.Target.Device)
+	if f.follow {
+		d += " -f"
 	}
-	if code != 0 {
-		return &exitError{code: code}
-	}
-	return nil
+	return d
 }
 
 // resolveLogTarget turns the argument into a kubectl logs reference.

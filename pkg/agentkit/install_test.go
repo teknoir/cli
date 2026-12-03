@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -92,14 +93,18 @@ func actionsOf(res *Result) []string {
 
 const skillRel = "teknoir-platform/SKILL.md"
 
-// kitSkill is the embedded SKILL.md.
+// kitSkill is the embedded SKILL.md as an install at the default audience (person) writes it.
 func kitSkill(t *testing.T) []byte {
 	t.Helper()
 	b, err := fs.ReadFile(kit.FS, "skills/"+skillRel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return b
+	out, err := Render(b, View{Person: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func TestInstallAgentsAndScopes(t *testing.T) {
@@ -603,5 +608,132 @@ func TestUninstall(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(home, ".claude", "settings.json")); strings.Contains(got, guardName) {
 		t.Errorf("settings.json still has the guard: %s", got)
+	}
+}
+
+// taggedKit is a kit of one skill whose SKILL.md carries an audience block, for the rendering tests.
+func taggedKit() fstest.MapFS {
+	return fstest.MapFS{
+		"skills/teknoir-platform/SKILL.md": &fstest.MapFile{Data: []byte(
+			"---\nname: teknoir-platform\ndescription: d\n---\nhead\n" +
+				"<!-- for: person -->\nfor a person\n<!-- /for -->\n" +
+				"<!-- for: bot -->\nfor a bot\n<!-- /for -->\n" +
+				"tail\n")},
+		"skills/teknoir-platform/scripts/run": &fstest.MapFile{Data: []byte("#!/bin/sh\n")},
+		"AGENTS.snippet.md":                   &fstest.MapFile{Data: []byte("snippet\n<!-- for: bot -->\nbot line\n<!-- /for -->\n")},
+	}
+}
+
+// TestInstallRendersAudience: an install renders every .md file for the audience, and the manifest
+// records the rendered bytes, so list with the same audience is in sync and with another is changed.
+func TestInstallRendersAudience(t *testing.T) {
+	o, home, _ := testOpts(t)
+	o.FS = taggedKit()
+	o.Agents = []Agent{AgentClaude}
+	o.Audience = "bot-read"
+	if _, err := Install(o); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(home, ".claude", "skills", skillRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "---\nname: teknoir-platform\ndescription: d\n---\nhead\nfor a bot\ntail\n"
+	if string(got) != want {
+		t.Errorf("the installed SKILL.md = %q, want %q", got, want)
+	}
+	// A non-.md file is copied as it is.
+	script, err := os.ReadFile(filepath.Join(home, ".claude", "skills", "teknoir-platform", "scripts", "run"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(script) != "#!/bin/sh\n" {
+		t.Errorf("the script = %q", script)
+	}
+	res, err := List(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.InSync() {
+		t.Errorf("a bot-read install is not in sync with bot-read: %+v", res.Roots)
+	}
+	o.Audience = "person"
+	res, err = List(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The installed file still matches its manifest, so it is not changed; what differs is the kit as
+	// the person's view renders it, so the file is outdated and the root is not in sync.
+	if res.InSync() || !slices.Contains(res.Roots[0].Outdated, skillRel) {
+		t.Errorf("the person's list does not report the install as outdated: %+v", res.Roots)
+	}
+}
+
+// TestInstallRawKeepsTags: the raw audience installs the kit's bytes as they are.
+func TestInstallRawKeepsTags(t *testing.T) {
+	o, home, _ := testOpts(t)
+	o.FS = taggedKit()
+	o.Agents = []Agent{AgentClaude}
+	o.Audience = "raw"
+	if _, err := Install(o); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(home, ".claude", "skills", skillRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, _ := fs.ReadFile(taggedKit(), "skills/teknoir-platform/SKILL.md")
+	if string(got) != string(src) {
+		t.Errorf("the raw install differs from the kit:\n%s", got)
+	}
+	res, err := List(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.InSync() {
+		t.Errorf("a raw install is not in sync with raw: %+v", res.Roots)
+	}
+}
+
+// TestInstallAgentsMDSnippetRendered: the AGENTS.md snippet is rendered for the audience too.
+func TestInstallAgentsMDSnippetRendered(t *testing.T) {
+	o, _, project := testOpts(t)
+	o.FS = taggedKit()
+	o.Agents = []Agent{AgentClaude}
+	o.Scope = ScopeProject
+	o.AgentsMD = true
+	o.Audience = "bot-creator"
+	if _, err := Install(o); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(project, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "bot line") || strings.Contains(string(data), "<!-- for:") {
+		t.Errorf("the snippet is not rendered for the audience:\n%s", data)
+	}
+}
+
+// TestInstallUnknownAudience: an audience that is not one of the six is refused before anything runs.
+func TestInstallUnknownAudience(t *testing.T) {
+	o, _, _ := testOpts(t)
+	o.Audience = "bot"
+	_, err := Install(o)
+	if err == nil || !strings.Contains(err.Error(), "unknown audience") || !strings.Contains(err.Error(), "bot-read") {
+		t.Fatalf("Install with an unknown audience: %v", err)
+	}
+}
+
+// TestInstallBrokenTags: a guide with broken audience tags fails the install, naming the file.
+func TestInstallBrokenTags(t *testing.T) {
+	o, _, _ := testOpts(t)
+	o.FS = fstest.MapFS{
+		"skills/teknoir-platform/SKILL.md": &fstest.MapFile{Data: []byte("---\ndescription: d\n---\n<!-- for: bot -->\n")},
+	}
+	o.Agents = []Agent{AgentClaude}
+	o.Audience = "bot-read"
+	if _, err := Install(o); err == nil || !strings.Contains(err.Error(), "SKILL.md") {
+		t.Fatalf("Install over broken tags: %v", err)
 	}
 }

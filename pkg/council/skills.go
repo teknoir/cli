@@ -13,9 +13,11 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
-	"github.com/teknoir/cli/agentkit"
+	kitembed "github.com/teknoir/cli/agentkit"
+	"github.com/teknoir/cli/pkg/agentkit"
 )
 
 // kitSkillsDir is where the kit keeps its guides, inside the kit's own root.
@@ -41,6 +43,10 @@ type skillBook struct {
 	known []string
 	// extra are the other guides the book carries, sorted.
 	extra []string
+	// mu guards rendered, which caches each guide's body as one reader's view renders it. A turn's
+	// roles read the book concurrently, so the cache must be safe for that.
+	mu       sync.Mutex
+	rendered map[string][]byte
 }
 
 // newSkillBook reads every entry under skills/ of fsys whose <name>/SKILL.md can be read: a
@@ -70,7 +76,6 @@ func newSkillBook(fsys fs.FS) *skillBook {
 		b.skills[name] = skill{
 			description: cutUTF8(description, maxSkillDescription, "…"),
 			text:        body,
-			digest:      cutUTF8(body, maxSkillDigest, "…"),
 		}
 		read[name] = true
 	}
@@ -116,39 +121,53 @@ func (b *skillBook) names() []string {
 	return append(out, b.extra...)
 }
 
-// digest is one line per named guide: "<name>: <description>" from its frontmatter. A name the book
-// does not carry, and a guide without a description, gives no line.
-func (b *skillBook) digest(names []string) string {
+// digest is one line per named guide: "<name>: <description>" from its frontmatter, rendered for the
+// reader's view. A name the book does not carry, and a guide without a description, gives no line;
+// neither does a description the view removes whole (one written for another audience only). A
+// description whose tags are broken gives that line as it is: read_skill reports the guide's error.
+func (b *skillBook) digest(names []string, v agentkit.View) string {
 	lines := make([]string, 0, len(names))
 	for _, name := range names {
 		s, ok := b.skills[name]
 		if !ok || s.description == "" {
 			continue
 		}
-		lines = append(lines, name+": "+s.description)
+		desc := s.description
+		if out, err := agentkit.RenderBody([]byte(desc), v); err == nil {
+			desc = string(out)
+		}
+		if strings.TrimSpace(desc) == "" {
+			continue
+		}
+		lines = append(lines, name+": "+desc)
 	}
 	return strings.Join(lines, "\n")
 }
 
-// read is one page of the SKILL.md of name without its frontmatter: at most 16 KiB from offset, cut
-// back to a rune start, with a line saying the offset of the next page while there is more. The
-// digest is the guide's first 200 bytes, the same on every page. A name the book does not carry, an
-// offset past the guide, the offset of a non-empty guide's very end and an offset inside a
-// character are errors.
-func (b *skillBook) read(name string, offset int) (text, digest string, err error) {
+// read is one page of the SKILL.md of name, rendered for the reader's view and without its
+// frontmatter: at most 16 KiB from offset, cut back to a rune start, with a line saying the offset of
+// the next page while there is more. The digest is the rendered guide's first 200 bytes, the same on
+// every page. A name the book does not carry, an offset past the guide, the offset of a non-empty
+// guide's very end, an offset inside a character and a guide whose audience tags are broken are
+// errors.
+func (b *skillBook) read(name string, offset int, v agentkit.View) (text, digest string, err error) {
 	s, ok := b.skills[name]
 	if !ok {
 		return "", "", errors.New("there is no guide named " + cutUTF8(name, 64, "…") + "; use one of the guides your instructions list")
 	}
-	body := s.text
+	body, err := b.body(name, s.text, v)
+	if err != nil {
+		return "", "", err
+	}
+	digest = cutUTF8(string(body), maxSkillDigest, "…")
 	if offset < 0 {
 		return "", "", fmt.Errorf("offset %d is outside the guide %q: its bytes are 0..%d", offset, name, len(body))
 	}
 	// The range is checked before anything is read at offset: offset == len(body) is the end of the
 	// guide, not a byte that can be inspected, and reading it would panic the daemon.
 	if offset == len(body) {
-		if body == "" {
-			return "", s.digest, nil // an empty guide has one page: the empty one
+		if len(body) == 0 {
+			return "", digest, nil // an empty guide has one page: the empty one
 		}
 		return "", "", fmt.Errorf("offset %d is the end of the guide %q; there is no more", offset, name)
 	}
@@ -165,11 +184,46 @@ func (b *skillBook) read(name string, offset int) (text, digest string, err erro
 	for end < len(body) && !utf8.RuneStart(body[end]) {
 		end--
 	}
-	page := body[offset:end]
+	page := string(body[offset:end])
 	if end < len(body) {
 		page += fmt.Sprintf("\n\n[more: read_skill with offset %d]", end)
 	}
-	return page, s.digest, nil
+	return page, digest, nil
+}
+
+// body is the raw body of guide name rendered for the reader's view, from the cache when the view
+// has read it before. raw is already the body splitSkill cut from the file, so its first "---" is a
+// divider and not frontmatter. A guide whose tags are broken is an error for every reader: the
+// daemon says so in the tool result, and nothing panics.
+func (b *skillBook) body(name, raw string, v agentkit.View) ([]byte, error) {
+	key := name + "\x00" + viewKey(v)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if got, ok := b.rendered[key]; ok {
+		return got, nil
+	}
+	out, err := agentkit.RenderBody([]byte(raw), v)
+	if err != nil {
+		return nil, fmt.Errorf("the guide %s has broken audience tags: %w", name, err)
+	}
+	if b.rendered == nil {
+		b.rendered = map[string][]byte{}
+	}
+	b.rendered[key] = out
+	return out, nil
+}
+
+// viewKey is one string per view, for the rendered-body cache: two equal views share a rendering.
+func viewKey(v agentkit.View) string {
+	return fmt.Sprintf("%t|%s|%t|%t|%t|%t", v.Person, v.Level, v.Device, v.Host, v.LeadDevice, v.NoDevice)
+}
+
+// kitViewFor is the view of the kit a role running at level reads, on a bot whose computer may or
+// may not be its own and whose tools may or may not run device commands: a bot view, never a
+// person's. Device access is meaningful at creator only.
+func kitViewFor(level string, hostAccess, deviceAccess bool) agentkit.View {
+	level = levelOrNone(level)
+	return agentkit.View{Level: level, Device: level == "creator" && deviceAccess, Host: hostAccess}
 }
 
 // KitFS is the guides of a bot's computer: the kit directory dir first, and the kit embedded in
@@ -200,7 +254,7 @@ func (o kitOverlay) Open(name string) (fs.File, error) {
 			return f, nil
 		}
 	}
-	return agentkit.FS.Open(name)
+	return kitembed.FS.Open(name)
 }
 
 // ReadFile reads name from the first FS that has it. Any error from the directory, and anything
@@ -212,7 +266,7 @@ func (o kitOverlay) ReadFile(name string) ([]byte, error) {
 			return data, nil
 		}
 	}
-	return fs.ReadFile(agentkit.FS, name)
+	return fs.ReadFile(kitembed.FS, name)
 }
 
 // maxKitFile is the most one file of the kit directory may hold.
@@ -255,7 +309,7 @@ func (o kitOverlay) ReadDir(name string) ([]fs.DirEntry, error) {
 			add(entries)
 		}
 	}
-	entries, err := fs.ReadDir(agentkit.FS, name)
+	entries, err := fs.ReadDir(kitembed.FS, name)
 	switch {
 	case err == nil:
 		add(entries)

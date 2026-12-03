@@ -190,9 +190,11 @@ export TNCTL_NAMESPACE=my-namespace
 
 Inside a TeknoirBot's computer the same `tnctl` runs as the bot: set `TEKNOIRBOT_API` (the bot API's base)
 and `TNCTL_BOT_KEY_FILE` (the key file the platform put there), plus `TEKNOIRBOT_NAMESPACE` (the bot's
-teamspace), and every fleet call uses the bot's key instead of the user's login. A bot cannot open tunnels or
-read device logins: `ssh`, `exec`, `logs`, `port-forward`, `socks-proxy`, `wg*`, `ansible*`, `bootstrap`,
-`add` and `login` are refused (exit 6); use `tnctl inspect` for logs and pods. See
+teamspace), and every fleet call uses the bot's key instead of the user's login. A bot cannot read device
+logins: an interactive `ssh`, `socks-proxy`, `bootstrap`, `add` and `login` are refused (exit 6). At **Act as
+me** with device access on, `exec`, `logs`, `port-forward`, `wg status`, `ansible`, `ansible-playbook` and
+`config … --wait=applied|ready` work with the creator's rights, and a risky command waits for the person's OK;
+otherwise they are refused. Use `tnctl inspect` for logs and pods. See
 [`docs/bot-mode.md`](docs/bot-mode.md).
 
 ## Using the templates from Go

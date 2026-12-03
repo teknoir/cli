@@ -3,7 +3,7 @@ name: teknoir-council
 description: "Lead a TeknoirBot's council from your own agent with the council_* MCP tools (tnctl mcp --council): give any of its members a task (council_roles lists them), or ask one of its councils (council_run, roster). Use it when the council_* tools are available and a task needs a bot's members, its computer or its view of the fleet. A TeknoirBot's own members do not have these tools."
 license: Apache-2.0
 metadata:
-  teknoir-kit-version: "0.4.0"
+  teknoir-kit-version: "0.5.0"
 ---
 
 # Leading a TeknoirBot's council
@@ -173,7 +173,29 @@ group (the Captain of the premade council) has the hands for a platform change; 
 facts and propose.
 
 The Coder always works freely inside its own computer. Pushing an image or code out of it is a person's
-step: give the person the exact command. Device shells are not available to a bot yet.
+step: give the person the exact command.
+<!-- for: device -->
+Device commands work too: with device access on, `tnctl exec`, `tnctl logs` and `tnctl port-forward`
+run with the creator's rights, and a risky one waits for the person's OK. A risky device command exits
+10 too, but you run the same command again to keep waiting; never `tnctl approval wait` for it. Exit
+11: stop; do not retry within 10 minutes.
+<!-- /for -->
+<!-- for: none, botread -->
+Device shells are not available to a bot at this level: give the person the exact `tnctl exec ...`
+command. Act as me with device access lets the bot run it.
+<!-- /for -->
+<!-- for: devicelead -->
+Device commands are not yours to run at this level or with your tools: the lead, another member that may
+act, or the person runs them. Give the exact `tnctl exec ...` command; never pretend to have run it, and do
+not tell the person to switch the bot to Act as me — this bot already has it with device access.
+<!-- /for -->
+<!-- for: nodevice -->
+Device access is not enabled on this platform yet: give the person the exact `tnctl exec ...` command.
+<!-- /for -->
+<!-- for: person -->
+Device commands work for a bot at Act as me with device access, with a risky one waiting for the
+person's OK; without device access they are the person's, and the bot gives them the exact command.
+<!-- /for -->
 
 ## Reading a bot's councils in a terminal
 

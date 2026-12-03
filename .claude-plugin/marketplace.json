@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "teknoir",
-      "source": "./agentkit",
+      "source": "./plugin/teknoir",
       "description": "Operate Teknoir devices, robots and fleets: skills plus the read-only tnctl MCP server."
     }
   ]

@@ -145,6 +145,16 @@ func classify(err error) error {
 	if errors.As(err, &ad) {
 		return &cliError{code: codeDeclined, err: err}
 	}
+	var dar *api.DeviceApprovalRan
+	if errors.As(err, &dar) {
+		// A device approval that already ran is never a successful wait: the same code as a no.
+		return &cliError{code: codeDeclined, err: err}
+	}
+	var drun *api.DeviceApprovalRunning
+	if errors.As(err, &drun) {
+		// The same approved command is already running: this one must not run it too.
+		return &cliError{code: codeConflict, err: err}
+	}
 	var up *api.UnsupportedPlatformError
 	if errors.As(err, &up) {
 		// not a mistake in the arguments, but the exit code scripts expect for "this cannot work as asked"

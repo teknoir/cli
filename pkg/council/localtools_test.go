@@ -408,7 +408,7 @@ func TestNoCutMarker(t *testing.T) {
 // readSkillPageInTest is the first page of a guide.
 func readSkillPageInTest(t *testing.T) string {
 	t.Helper()
-	text, _, err := testBook().read("teknoir-platform", 0)
+	text, _, err := testBook().read("teknoir-platform", 0, testReadView())
 	if err != nil {
 		t.Fatal(err)
 	}

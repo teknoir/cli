@@ -22,6 +22,10 @@ or as a plugin (Claude Code adds the kit from the repository):
 /plugin install teknoir@teknoir-agent-kit
 ```
 
+The plugin is `plugin/teknoir/`, the kit rendered for the person view (a plugin install cannot render
+the kit itself). After a kit change, regenerate it from the repository root with
+`go run ./agentkit/internal/genplugin`; `TestPluginTreeInSync` fails until you do.
+
 Codex:
 
 ```bash

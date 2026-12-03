@@ -13,7 +13,8 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 
-	"github.com/teknoir/cli/agentkit"
+	embedkit "github.com/teknoir/cli/agentkit"
+	"github.com/teknoir/cli/pkg/agentkit"
 	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/hub"
 	"github.com/teknoir/cli/pkg/council/model"
@@ -761,7 +762,7 @@ func newWork(kind, member, prompt string) *hub.WorkTurn {
 
 // testBook is the guides of the council's tests: the kit embedded in tnctl, so what a prompt says
 // about guides does not depend on the machine the test runs on.
-func testBook() *skillBook { return newSkillBook(agentkit.FS) }
+func testBook() *skillBook { return newSkillBook(embedkit.FS) }
 
 // newHarness is a harness with one turn queued and small durations.
 func newHarness(t *testing.T, work *hub.WorkTurn) *testHarness {
@@ -782,7 +783,7 @@ func newHarness(t *testing.T, work *hub.WorkTurn) *testHarness {
 		Logf:   h.logs.logf,
 		Sleep:  func(context.Context, time.Duration) error { return nil },
 		Now:    time.Now,
-		Skills: agentkit.FS,
+		Skills: embedkit.FS,
 
 		MergeEvery:  2 * time.Millisecond,
 		MergeBytes:  1 << 20,
@@ -876,3 +877,7 @@ func eventOrder(types []string, want ...string) []int {
 	}
 	return out
 }
+
+// testReadView is the view a test reads a guide with: a bot at read level, which differs from a
+// person's agent and from a creator only in a guide that carries audience tags.
+func testReadView() agentkit.View { return agentkit.View{Level: "read"} }

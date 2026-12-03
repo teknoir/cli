@@ -132,6 +132,15 @@ func statusDenial(err error, o wgStatusOptions) (online, problem string) {
 // runWGStatus opens one short-lived ssh session and reports. lookup may be nil.
 func runWGStatus(ctx context.Context, o wgStatusOptions, cred wgclient.Credential, hc *http.Client,
 	lookup func(context.Context) ([]api.ServiceSpec, error), stdout, stderr io.Writer) int {
+	return runWGStatusRecording(ctx, o, cred, hc, lookup, stdout, stderr, nil)
+}
+
+// wgFailure keeps the fatal error of a wg status session, so bot mode can map it to an exit code.
+type wgFailure struct{ err error }
+
+// runWGStatusRecording is runWGStatus with a sink for the session's error (may be nil).
+func runWGStatusRecording(ctx context.Context, o wgStatusOptions, cred wgclient.Credential, hc *http.Client,
+	lookup func(context.Context) ([]api.ServiceSpec, error), stdout, stderr io.Writer, fail *wgFailure) int {
 	if o.domain == "" {
 		wgLine(stderr, "no domain: set --domain or log in first")
 		return wgExitUsage
@@ -167,10 +176,16 @@ func runWGStatus(ctx context.Context, o wgStatusOptions, cred wgclient.Credentia
 		wgLine(stderr, "%s", oneLine(err.Error()))
 		return wgExitUsage
 	}
+	// Bot mode gets a second chance at a 401 ticket_invalid (contract 5.3); a person's session,
+	// whose token arrives the same way on every call, is not retried.
+	botOn, _, _, _ := botEnabled()
 	cctx, cancel := context.WithTimeout(ctx, wgCreateTimeout)
-	sess, err := wgclient.Create(cctx, opts)
+	sess, err := createWGClient(cctx, opts, botOn)
 	cancel()
 	if err != nil {
+		if fail != nil {
+			fail.err = err
+		}
 		var he *wgclient.Error
 		if errors.Is(err, auth.ErrSessionExpired) {
 			rep.HubNotContacted = true // a dead login never reached the hub
@@ -198,6 +213,9 @@ func runWGStatus(ctx context.Context, o wgStatusOptions, cred wgclient.Credentia
 		conn, derr := sess.DialService(dctx, api.ServiceSSHID)
 		dc()
 		if derr != nil {
+			if fail != nil {
+				fail.err = derr
+			}
 			rep.RTTErr = describeWGError(derr, &wgProxyOptions{domain: o.domain, namespace: o.namespace, device: o.device})
 			code = wgExitFail
 		} else {

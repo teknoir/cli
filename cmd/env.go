@@ -91,13 +91,16 @@ var defaultEnv = &cliEnv{
 // through a variable's initializer.
 func init() { defaultEnv.newExec = newDeviceExec }
 
-// newDeviceExec is the real device shell. A TeknoirBot may not open one: it holds no device login,
-// and the routes that hand one out are refused to it.
+// newDeviceExec is the real device shell. A TeknoirBot opens it only with a device grant, which the
+// command that passed the check puts in the context; it holds no device login of its own, and the
+// private key never reaches this computer.
 func newDeviceExec(ctx context.Context, domain, ns, device string) (deviceExec, error) {
-	if on, _, _, _ := botEnabled(); on {
-		// --wait is the only caller's flag: every command that opens a device shell is refused to a
-		// bot before it gets here.
-		return nil, botNoDeviceShell("--wait", "")
+	if on, apiBase, botNS, keyFile := botEnabled(); on {
+		grant := deviceGrantFromContext(ctx)
+		if grant == "" {
+			return nil, newErr(codeAuth, "a TeknoirBot's device shell needs a device grant: run the command through the device check")
+		}
+		return newBotWGExec(ctx, botFleet(apiBase, botNS, keyFile), grant, domain, ns, device)
 	}
 	return newWGExec(ctx, domain, ns, device)
 }

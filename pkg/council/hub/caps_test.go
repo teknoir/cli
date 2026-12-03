@@ -334,7 +334,7 @@ const specExample = `{
   "proto": 2,
   "hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "roster": {"id": "tpl:standard", "name": "standard", "displayName": "Standard", "version": 1},
-  "level": "read", "thorough": false, "unattended": false, "hostAccess": false, "mayChange": false,
+  "level": "read", "thorough": false, "unattended": false, "hostAccess": false, "deviceAccess": false, "mayChange": false,
   "budget": {"maxTokens": 150000},
   "lead": {"id": "tpl:captain", "version": 1, "slug": "captain", "name": "Captain", "persona": null,
     "description": "leads the council: routes each question, convenes members and writes the answer.",
@@ -465,13 +465,18 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(want, got) {
 		t.Errorf("the round trip lost or renamed a field:\n%s", raw)
 	}
-	// The boolean tags: the example carries both false, which a wrong tag also gives.
+	// The boolean tags: the example carries them all false, which a wrong tag also gives.
 	flags := decodeSnapshot(t, strings.Replace(specExample,
-		`"thorough": false, "unattended": false, "hostAccess": false, "mayChange": false`,
-		`"thorough": true, "unattended": true, "hostAccess": true, "mayChange": true`, 1))
-	if !flags.Thorough || !flags.Unattended || !flags.HostAccess || !flags.MayChange {
-		t.Errorf("thorough, unattended, hostAccess and mayChange = %v, %v, %v, %v, want all true",
-			flags.Thorough, flags.Unattended, flags.HostAccess, flags.MayChange)
+		`"thorough": false, "unattended": false, "hostAccess": false, "deviceAccess": false, "mayChange": false`,
+		`"thorough": true, "unattended": true, "hostAccess": true, "deviceAccess": true, "mayChange": true`, 1))
+	if !flags.Thorough || !flags.Unattended || !flags.HostAccess || !flags.DeviceAccess || !flags.MayChange {
+		t.Errorf("thorough, unattended, hostAccess, deviceAccess and mayChange = %v, %v, %v, %v, %v, want all true",
+			flags.Thorough, flags.Unattended, flags.HostAccess, flags.DeviceAccess, flags.MayChange)
+	}
+	// An older hub sends no deviceAccess: false.
+	old := decodeSnapshot(t, strings.Replace(specExample, `"hostAccess": false, "deviceAccess": false,`, `"hostAccess": false,`, 1))
+	if old.DeviceAccess {
+		t.Error("a snapshot without deviceAccess gave true")
 	}
 }
 

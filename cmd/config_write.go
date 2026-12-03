@@ -72,7 +72,7 @@ func (s *session) finish(res *api.OverrideWriteResult, raw json.RawMessage, warn
 	var werr error
 	start := s.e.clock()
 	if w != nil && !s.dryRun && s.level != waitNone {
-		defer w.close()
+		defer w.close(nil)
 		info.revision, info.storage = res.Revision, res.Storage
 		if info.revision == "" {
 			if v, _, err := s.fl.ConfigTarget(s.cmd.Context(), s.target); err == nil {
@@ -242,7 +242,7 @@ func (e *cliEnv) runSet(cmd *cobra.Command, args []string, f *setFlags) error {
 	if !f.dryRun && !(s.level != waitNone && s.level != waitPublished && isOffNow(getDetail())) {
 		// (an item that is off on the robot has no release to take a baseline of)
 		if err := w.prepare(ctx, []string{id}); err != nil {
-			w.close()
+			w.close(err)
 			return err
 		}
 	}
@@ -250,12 +250,12 @@ func (e *cliEnv) runSet(cmd *cobra.Command, args []string, f *setFlags) error {
 	if f.file != "" {
 		body, err := e.fileOverride(cmd, f, getDetail(), assigns)
 		if err != nil {
-			w.close()
+			w.close(err)
 			return err
 		}
 		res, raw, err = s.fl.PutResourceOverride(ctx, target, id, body, f.dryRun)
 		if err != nil {
-			w.close()
+			w.close(classify(err))
 			return classify(err)
 		}
 	} else {
@@ -268,12 +268,12 @@ func (e *cliEnv) runSet(cmd *cobra.Command, args []string, f *setFlags) error {
 			}
 		}
 		if err := applyImageFlags(&patch, kind, f.images, &info); err != nil {
-			w.close()
+			w.close(err)
 			return err
 		}
 		res, raw, err = s.fl.PatchResourceOverride(ctx, target, id, patch, f.dryRun)
 		if err != nil {
-			w.close()
+			w.close(classify(err))
 			return classify(err)
 		}
 	}
@@ -450,7 +450,7 @@ To make a value disappear from the robot (also the chart's own default), use 'tn
 			info := writeInfo{statusTargets: []string{id}, resources: []string{id}, removed: whole, versionCleared: f.version || whole}
 			w := s.waiter()
 			if err := w.prepare(ctx, []string{id}); err != nil {
-				w.close()
+				w.close(err)
 				return err
 			}
 			var res *api.OverrideWriteResult
@@ -459,18 +459,18 @@ To make a value disappear from the robot (also the chart's own default), use 'tn
 				res, raw, err = s.fl.DeleteResourceOverride(ctx, target, id)
 			} else {
 				if kind != "HelmChart" && (len(keys) > 0 || f.version) {
-					w.close()
+					w.close(usageErr("%s is a %s: values and version apply to HelmCharts; remove an image override with --image <container>", id, kind))
 					return usageErr("%s is a %s: values and version apply to HelmCharts; remove an image override with --image <container>", id, kind)
 				}
 				if kind == "HelmChart" && len(f.images) > 0 {
-					w.close()
+					w.close(usageErr("a HelmChart's image is a value: unset its key, for example: tnctl config unset %s %s image.tag", target, resArg))
 					return usageErr("a HelmChart's image is a value: unset its key, for example: tnctl config unset %s %s image.tag", target, resArg)
 				}
 				patch := api.OverrideResourcePatch{ClearVersion: f.version}
 				for _, k := range keys {
 					segs, perr := valuepath.ParsePath(k)
 					if perr != nil {
-						w.close()
+						w.close(usageErr("%v", perr))
 						return usageErr("%v", perr)
 					}
 					patch.Ops = append(patch.Ops, api.ValueOp{Op: "unset", Path: valuepath.EscapePath(segs)})
@@ -484,7 +484,7 @@ To make a value disappear from the robot (also the chart's own default), use 'tn
 				res, raw, err = s.fl.PatchResourceOverride(ctx, target, id, patch, f.dryRun)
 			}
 			if err != nil {
-				w.close()
+				w.close(classify(err))
 				return classify(err)
 			}
 			return s.finish(res, raw, nil, info, w, func(out io.Writer) {
@@ -554,13 +554,13 @@ layer and Helm then also drops the chart's own default for it. To take back an o
 			}
 			if !f.dryRun && !offNow {
 				if err := w.prepare(ctx, []string{id}); err != nil {
-					w.close()
+					w.close(err)
 					return err
 				}
 			}
 			res, raw, err := s.fl.PatchResourceOverride(ctx, target, id, patch, f.dryRun)
 			if err != nil {
-				w.close()
+				w.close(classify(err))
 				return classify(err)
 			}
 			info := writeInfo{statusTargets: []string{id}, resources: []string{id}}
@@ -618,12 +618,12 @@ what a reset changes.`,
 				info.statusTargets, info.resources = overrideTargets(view)
 				w = s.waiter()
 				if err := w.prepare(ctx, info.resources); err != nil {
-					w.close()
+					w.close(err)
 					return err
 				}
 				res, raw, err = s.fl.DeleteAllOverrides(ctx, target)
 				if err != nil {
-					w.close()
+					w.close(classify(err))
 					return classify(err)
 				}
 				what = "all overrides"
@@ -638,12 +638,12 @@ what a reset changes.`,
 				info.statusTargets, info.resources = []string{id}, []string{id}
 				w = s.waiter()
 				if err := w.prepare(ctx, info.resources); err != nil {
-					w.close()
+					w.close(err)
 					return err
 				}
 				res, raw, err = s.fl.DeleteResourceOverride(ctx, target, id)
 				if err != nil {
-					w.close()
+					w.close(classify(err))
 					return classify(err)
 				}
 				what = id
@@ -884,13 +884,13 @@ if it does not, the platform rejects it (exit 5) and the robot keeps its current
 			w := s.waiter()
 			if !f.dryRun {
 				if err := w.prepare(ctx, info.resources); err != nil {
-					w.close()
+					w.close(err)
 					return err
 				}
 			}
 			res, raw, err := s.fl.PutApplicationOverride(ctx, target, api.ApplicationOverride{RepoURL: repo, Path: p, Revision: rev, Note: f.note}, f.dryRun)
 			if err != nil {
-				w.close()
+				w.close(classify(err))
 				return classify(err)
 			}
 			return s.finish(res, raw, nil, info, w, func(out io.Writer) {
@@ -963,12 +963,12 @@ func newConfigUntryCmd(e *cliEnv) *cobra.Command {
 			info.resourcesAfter = appResourcesAfter(a.RepoURL, a.Path, info.resources)
 			w := s.waiter()
 			if err := w.prepare(ctx, info.resources); err != nil {
-				w.close()
+				w.close(err)
 				return err
 			}
 			res, raw, err := s.fl.DeleteApplicationOverride(ctx, target, a.RepoURL, a.Path)
 			if err != nil {
-				w.close()
+				w.close(classify(err))
 				return classify(err)
 			}
 			return s.finish(res, raw, nil, info, w, func(out io.Writer) {
@@ -1017,6 +1017,13 @@ applied it but it fails (the helm Job failed, a pod is in CrashLoopBackOff or Im
 			if level == waitNone {
 				level = waitReady
 			}
+			// Only applied and ready run a device check that carries the limit (contract 1.3): a
+			// published wait polls the platform alone.
+			if level == waitApplied || level == waitReady {
+				if err := botWaitTimeout(f.timeout); err != nil {
+					return err
+				}
+			}
 			cmd.SilenceUsage = true
 			fl, domain, ns, err := e.targetClient()
 			if err != nil {
@@ -1046,7 +1053,7 @@ applied it but it fails (the helm Job failed, a pod is in CrashLoopBackOff or Im
 				info.resources = dedupe(info.resources)
 			}
 			w := e.newWaiter(fl, domain, ns, target, level, f.timeout, cmd.ErrOrStderr())
-			defer w.close()
+			defer w.close(nil)
 			start := e.clock()
 			if err := w.wait(ctx, info); err != nil {
 				return err

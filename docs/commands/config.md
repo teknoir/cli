@@ -474,6 +474,16 @@ does. A moving tag (`:latest`) does not change the spec, so nothing rolls out: u
 `tnctl config wait <target> [<resource>] [--for published|applied|ready] [--timeout 5m]` does the same
 without writing; without a resource it follows every resource with an override. Default `--for` is `ready`.
 
+In a **TeknoirBot** at Act as me, `published` needs no device shell and works everywhere; `applied` and
+`ready` run inside a council turn only (exit **2** outside one). They ask the platform for one device grant
+for the whole wait (the check carries `tnctl config <target> --wait=<level>`), the wait's checks then run
+through the bot's device shell, and the approval's result is posted when the wait ends. Exit **10** waits for
+the bot's creator to approve it (run the same command again), **11** is a no, **6** a refusal with the
+platform's sentence. For `applied` and `ready` a bot's `--timeout` is 1s to 10m (`--timeout is at most 10m
+in bot mode`); `published` polls only the platform and takes any timeout, as it always did. The device
+check runs when the wait starts, after the write has returned — a write the platform holds for its
+creator's OK does not use up the grant's life. See [bot mode](../bot-mode.md#device-commands).
+
 ## Output
 
 `-o json` / `-o yaml` print the platform's answer unchanged. A write prints the platform's write result

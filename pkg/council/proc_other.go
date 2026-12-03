@@ -17,6 +17,12 @@ var (
 // actGrace is how long a stopped command has between the two signals.
 const actGrace = 5 * time.Second
 
+// actNoFollow is 0: a platform without O_NOFOLLOW checks the open file's mode instead.
+const actNoFollow = 0
+
+// actNonBlock is 0: a platform without O_NONBLOCK checks the path with Lstat first.
+const actNonBlock = 0
+
 // setActProcessGroup does nothing: there are no process groups to join.
 func setActProcessGroup(*exec.Cmd) {}
 

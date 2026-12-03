@@ -58,6 +58,7 @@ func legacyMember(slug string) bool {
 // council when the platform sent none.
 type turnCouncil struct {
 	snap     *hub.Snapshot // this turn's own snapshot: never shared with another turn; Hash "legacy" on the legacy path
+	botLevel string        // the bot's own access level this turn (its whoami answer, levelOrNone'd)
 	lead     *runRole      // nil on member turns
 	members  []*runRole    // roster order
 	reviewer *runRole      // nil when the council has none
@@ -116,7 +117,7 @@ func newTurnCouncil(work *hub.WorkTurn, botLevel string, names func(level string
 		snap = work.Council
 	}
 
-	c := &turnCouncil{snap: snap}
+	c := &turnCouncil{snap: snap, botLevel: botLevel}
 	if snap.Lead != nil {
 		c.lead = &runRole{RoleSnapshot: snap.Lead, wire: memberCaptain, runLevel: minLevel(snap.Lead.Level, botLevel)}
 	}

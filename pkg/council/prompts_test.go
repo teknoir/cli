@@ -10,6 +10,7 @@ import (
 
 	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/hub"
+	"github.com/teknoir/cli/pkg/council/tools"
 )
 
 // testFacts is the facts JSON of a test bot.
@@ -139,7 +140,7 @@ func TestUnattendedLine(t *testing.T) {
 
 func TestFleetSystem(t *testing.T) {
 	f := factsOf("creator", testFacts("bot-three", "team-three"), "Person")
-	got := memberSystem(stdRole(t, "creator", "fleet"), f, "creator", false, testBook())
+	got := memberSystem(stdRole(t, "creator", "fleet"), f, "creator", false, "", testReadView(), testBook())
 	for _, want := range []string{
 		"You are Fleet",
 		"bot-three",
@@ -219,7 +220,7 @@ func TestFactsCut(t *testing.T) {
 }
 
 func TestSkillsDigest(t *testing.T) {
-	digest := testBook().digest(skillNames)
+	digest := testBook().digest(skillNames, testReadView())
 	lines := strings.Split(digest, "\n")
 	if len(lines) != len(skillNames) {
 		t.Fatalf("digest has %d lines, want %d: %s", len(lines), len(skillNames), digest)
@@ -238,7 +239,7 @@ func TestSkillsDigest(t *testing.T) {
 }
 
 func TestReadSkill(t *testing.T) {
-	text, digest, err := testBook().read("teknoir-platform", 0)
+	text, digest, err := testBook().read("teknoir-platform", 0, testReadView())
 	if err != nil {
 		t.Fatalf("read(teknoir-platform, 0): %v", err)
 	}
@@ -259,7 +260,7 @@ func TestReadSkill(t *testing.T) {
 		t.Error("the digest is not the head of the text")
 	}
 	for _, name := range []string{"../x", "", "teknoir-robots/../x", "nope"} {
-		if _, _, err := testBook().read(name, 0); err == nil {
+		if _, _, err := testBook().read(name, 0, testReadView()); err == nil {
 			t.Errorf("read(%q) was allowed", name)
 		}
 	}
@@ -268,30 +269,37 @@ func TestReadSkill(t *testing.T) {
 		t.Errorf("skillNames = %v, want the seven guides", skillNames)
 	}
 	for _, name := range skillNames {
-		if _, _, err := testBook().read(name, 0); err != nil {
+		if _, _, err := testBook().read(name, 0, testReadView()); err != nil {
 			t.Errorf("read(%q): %v", name, err)
 		}
 	}
 	// An offset before the guide, past it, at its very end and inside a character are errors, and
 	// none of them panics: the end of a guide is not a byte to look at.
-	_, _, err = testBook().read("teknoir-platform", -1)
+	_, _, err = testBook().read("teknoir-platform", -1, testReadView())
 	if err == nil || !strings.Contains(err.Error(), "outside") {
 		t.Errorf("offset -1: %v", err)
 	}
 	book := testBook()
-	body := book.skills["teknoir-platform"].text
-	_, _, err = testBook().read("teknoir-platform", 1<<20)
+	// The rendered body is what a reader sees; the empty-guide case below reuses book, so the body
+	// is rendered from a book of its own and book's cache stays empty.
+	fresh := testBook()
+	bodyBytes, err := fresh.body("teknoir-platform", fresh.skills["teknoir-platform"].text, testReadView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(bodyBytes)
+	_, _, err = testBook().read("teknoir-platform", 1<<20, testReadView())
 	if err == nil || !strings.Contains(err.Error(), "offset must be below") || !strings.Contains(err.Error(), strconv.Itoa(len(body))) {
 		t.Errorf("a far offset: %v", err)
 	}
-	if page, digest, err := testBook().read("teknoir-platform", len(body)); err == nil || page != "" || digest != "" ||
+	if page, digest, err := testBook().read("teknoir-platform", len(body), testReadView()); err == nil || page != "" || digest != "" ||
 		!strings.Contains(err.Error(), "is the end of the guide") || !strings.Contains(err.Error(), "there is no more") {
 		t.Errorf("offset len(body): %q, %q, %v", page, digest, err)
 	}
 	// An offset inside a character is an error: the page would start with a continuation byte.
 	for i := 0; i < len(body); i++ {
 		if !utf8.RuneStart(body[i]) {
-			if _, _, err := testBook().read("teknoir-platform", i); err == nil || !strings.Contains(err.Error(), "inside a character") {
+			if _, _, err := testBook().read("teknoir-platform", i, testReadView()); err == nil || !strings.Contains(err.Error(), "inside a character") {
 				t.Errorf("offset %d is inside a character: %v", i, err)
 			}
 			break
@@ -299,14 +307,14 @@ func TestReadSkill(t *testing.T) {
 	}
 	// The last character's offset still reads: the page is that character.
 	if last := len(body) - 1; utf8.RuneStart(body[last]) {
-		if page, _, err := testBook().read("teknoir-platform", last); err != nil || page != body[last:] {
+		if page, _, err := testBook().read("teknoir-platform", last, testReadView()); err != nil || page != body[last:] {
 			t.Errorf("the last character's offset: %q, %v", page, err)
 		}
 	}
 	// An empty guide has one page, at offset 0: reading it is not a panic either.
 	saved := book.skills["teknoir-platform"]
 	book.skills["teknoir-platform"] = skill{description: saved.description}
-	if page, _, err := book.read("teknoir-platform", 0); err != nil || page != "" {
+	if page, _, err := book.read("teknoir-platform", 0, testReadView()); err != nil || page != "" {
 		t.Errorf("offset 0 of an empty guide: %q, %v", page, err)
 	}
 }
@@ -340,7 +348,11 @@ func nextPageLine(offset int) string {
 // A guide longer than a page is read in pages that join back into the body.
 func TestReadSkillPages(t *testing.T) {
 	book := testBook()
-	body := book.skills["teknoir-platform"].text
+	bodyBytes, err := book.body("teknoir-platform", book.skills["teknoir-platform"].text, testReadView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(bodyBytes)
 	if len(body) <= maxSkillText {
 		t.Fatalf("the fixture guide is %d bytes; a paging test needs one over %d", len(body), maxSkillText)
 	}
@@ -350,11 +362,11 @@ func TestReadSkillPages(t *testing.T) {
 		if pages > 10 {
 			t.Fatal("the pages do not end")
 		}
-		page, digest, err := testBook().read("teknoir-platform", offset)
+		page, digest, err := testBook().read("teknoir-platform", offset, testReadView())
 		if err != nil {
 			t.Fatalf("offset %d: %v", offset, err)
 		}
-		if digest != testBook().skills["teknoir-platform"].digest {
+		if digest != cutUTF8(body, maxSkillDigest, "…") {
 			t.Error("a later page carries another digest")
 		}
 		if len(page) > maxSkillText+maxNextPageLine {
@@ -387,7 +399,7 @@ func TestMemberSystemNoDoubleSpace(t *testing.T) {
 	r := *stdRole(t, "read", "fleet")
 	blank := "   "
 	r.Persona, r.Instructions = nil, blank
-	got := memberSystem(&r, factsOf("read", nil, "p"), "read", false, testBook())
+	got := memberSystem(&r, factsOf("read", nil, "p"), "read", false, "", testReadView(), testBook())
 	if strings.Contains(got, "  ") {
 		t.Errorf("the prompt has a double space:\n%s", got)
 	}
@@ -396,14 +408,14 @@ func TestMemberSystemNoDoubleSpace(t *testing.T) {
 	}
 	// Role instructions that are only white space are left out, not added.
 	r.Instructions = "\n  \t"
-	if got := memberSystem(&r, factsOf("read", nil, "p"), "read", false, testBook()); strings.Contains(got, "  ") {
+	if got := memberSystem(&r, factsOf("read", nil, "p"), "read", false, "", testReadView(), testBook()); strings.Contains(got, "  ") {
 		t.Errorf("a blank addendum still reaches the prompt:\n%s", got)
 	}
 }
 
 // A member's level line is the level it runs at, not the bot's: the two differ after an access drop.
 func TestMemberSystemRoleLevel(t *testing.T) {
-	got := memberSystem(stdRole(t, "creator", "fleet"), factsOf("creator", testFacts("scout", "ns"), "Anders"), "read", false, testBook())
+	got := memberSystem(stdRole(t, "creator", "fleet"), factsOf("creator", testFacts("scout", "ns"), "Anders"), "read", false, "", testReadView(), testBook())
 	if !strings.Contains(got, levelReadLine) || strings.Contains(got, levelCreatorLine) {
 		t.Errorf("the prompt is not at read:\n%s", got)
 	}
@@ -593,7 +605,7 @@ func TestCoderPromptLevel(t *testing.T) {
 	for _, want := range []string{
 		"You have your creator's access.",
 		"Change the platform (tnctl writes: configuration, robots, robot types, fleets) only when the person's request asks for that change.",
-		"Risky tnctl commands wait for the person's OK: tnctl exits 10 and names an approval; then run `tnctl approval wait <id>` (never the command again); exit 11 means the person said no or it expired.",
+		"Risky platform writes wait for the person's OK: tnctl exits 10 and names an approval; then run `tnctl approval wait <id>` (never the command again); exit 11 means the person said no or it expired.",
 		coderDataRule,
 	} {
 		if !strings.Contains(creator, want) {
@@ -651,11 +663,11 @@ func TestCoderPromptLevel(t *testing.T) {
 func TestMemberSystemActRules(t *testing.T) {
 	r := *stdRole(t, "creator", "fleet")
 	f := factsOf("creator", testFacts("scout", "ns"), "Anders")
-	plain := memberSystem(&r, f, "creator", false, testBook())
+	plain := memberSystem(&r, f, "creator", false, "", testReadView(), testBook())
 	if !strings.Contains(plain, "proposals (changes worth making and why; never make them)") || strings.Contains(plain, memberActRules) {
 		t.Errorf("a member without act tools has the wrong report tail:\n%s", plain)
 	}
-	acting := memberSystem(&r, f, "creator", true, testBook())
+	acting := memberSystem(&r, f, "creator", true, "", testReadView(), testBook())
 	if !strings.Contains(acting, memberActRules) {
 		t.Errorf("a member with act tools lacks the act rules:\n%s", acting)
 	}
@@ -672,8 +684,237 @@ func TestMemberSystemActRules(t *testing.T) {
 	// report tail, so the standard goldens do not change.
 	for _, slug := range []string{"fleet"} {
 		m := *stdRole(t, "creator", slug)
-		if got := memberSystem(&m, f, "creator", false, testBook()); !strings.Contains(got, "never make them") {
+		if got := memberSystem(&m, f, "creator", false, "", testReadView(), testBook()); !strings.Contains(got, "never make them") {
 			t.Errorf("the standard member %s lost the proposals clause:\n%s", slug, got)
+		}
+	}
+}
+
+// TestDeviceLine: the paragraph each level gets about device commands.
+func TestDeviceLine(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		level                              string
+		device, unattended, mayCh, botRead bool
+		want                               string
+	}{
+		{"creator with device", "creator", true, false, false, false, deviceTools + deviceAttended},
+		{"creator with device, may-change routine", "creator", true, false, true, false, deviceTools + deviceAttended},
+		{"creator with device, routine", "creator", true, true, true, false, deviceTools + deviceUnattended},
+		{"creator with device, routine without mayChange", "creator", true, true, false, false, ""},
+		{"creator without device", "creator", false, false, false, false, deviceNotEnabled},
+		{"creator without device, may-change routine", "creator", false, true, true, false, deviceNotEnabled},
+		{"read on a read bot", "read", false, false, false, true, deviceReadOnly},
+		{"read with the flag", "read", true, false, false, true, deviceReadOnly},
+		{"read in a may-change routine", "read", false, true, true, true, deviceReadOnly},
+		{"read below the bot's level", "read", false, false, false, false, deviceNotAtLevel},
+		{"read below the bot's level, may-change routine", "read", false, true, true, false, deviceNotAtLevel},
+		{"read in a routine", "read", false, true, false, true, ""},
+		{"none", "none", false, false, false, false, ""},
+		{"none with the flag", "none", true, false, false, false, ""},
+		{"unknown", "admin", false, false, false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deviceLine(tc.level, tc.device, tc.unattended, tc.mayCh, tc.botRead); got != tc.want {
+				t.Errorf("deviceLine(%q, %v, %v, %v, %v) = %q, want %q", tc.level, tc.device, tc.unattended, tc.mayCh, tc.botRead, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestKitViewDevice: device access in the kit follows the tool that runs the commands: run_tnctl
+// for a role, the Coder's own shell for the Coder.
+func TestKitViewDevice(t *testing.T) {
+	// A lead at creator offered run_tnctl, with the hub's device access.
+	s := actSnapshot(t, false, toolRunTnctl)
+	s.DeviceAccess = true
+	c := actCouncil(t, s, "creator")
+	if v := c.kitView(c.lead); !v.Device || v.Level != tools.LevelCreator {
+		t.Errorf("the lead offered run_tnctl: view %+v, want Device at creator", v)
+	}
+	// A member at creator without run_tnctl: no device.
+	c = memberCouncilWithTools(t, "creator", "fleet", []string{"list_robots"})
+	c.snap.DeviceAccess = true
+	if v := c.kitView(roleOfSlug(t, c, "fleet")); v.Device {
+		t.Errorf("a member without run_tnctl: view %+v, want no Device", v)
+	}
+	// With it: device.
+	c = memberCouncilWithTools(t, "creator", "fleet", []string{"list_robots", toolRunTnctl})
+	c.snap.DeviceAccess = true
+	if v := c.kitView(roleOfSlug(t, c, "fleet")); !v.Device {
+		t.Errorf("a member offered run_tnctl: view %+v, want Device", v)
+	}
+	// Below creator run_tnctl does not matter.
+	c = memberCouncilWithTools(t, "read", "fleet", []string{"list_robots", toolRunTnctl})
+	c.snap.DeviceAccess = true
+	if v := c.kitView(roleOfSlug(t, c, "fleet")); v.Device || v.Level != "read" {
+		t.Errorf("a read member: view %+v, want no Device", v)
+	}
+	// The Coder runs tnctl in its own shell: its level and the snapshot decide.
+	coderSnapshot := func() *hub.Snapshot {
+		s := customSnapshot(t, func(s *hub.Snapshot) {
+			s.DeviceAccess = true
+			cd := s.Members[1]
+			cd.Runtime, cd.ID = runtimeCoder, coderTemplateID
+			cd.Tools = nil
+			s.Members[1] = cd
+		})
+		return s
+	}
+	cc := customCouncilWith(t, coderSnapshot(), "creator")
+	r := cc.coderRole()
+	if r == nil {
+		t.Fatal("the council has no coder role")
+	}
+	if v := cc.kitView(r); !v.Device || v.Level != tools.LevelCreator {
+		t.Errorf("the Coder at creator: view %+v, want Device even without run_tnctl", v)
+	}
+	cc.snap.DeviceAccess = false
+	if v := cc.kitView(r); v.Device {
+		t.Errorf("the Coder without the platform's device access: view %+v, want no Device", v)
+	}
+	rc := customCouncilWith(t, coderSnapshot(), "read")
+	if r := rc.coderRole(); r == nil {
+		t.Fatal("the read council has no coder role")
+	} else if v := rc.kitView(r); v.Device {
+		t.Errorf("the Coder at read: view %+v, want no Device", v)
+	}
+	// No role is no device.
+	if v := cc.kitView(nil); v.Device || v.Host {
+		t.Errorf("a nil role: view %+v, want neither Device nor Host", v)
+	}
+}
+
+// TestLeadDeviceLine: the lead's paragraph follows the level it runs at and the turn's device
+// access, and a lead at creator without the act tools gets none.
+func TestLeadDeviceLine(t *testing.T) {
+	f := factsOf("creator", nil, "Anders")
+	// Creator with device access, a person watching.
+	s := actSnapshot(t, false, toolRunTnctl)
+	s.DeviceAccess = true
+	c := actCouncil(t, s, "creator")
+	got := captainRouteSystem(f, "auto", c, testBook())
+	for _, want := range []string{deviceTools, deviceAttended, deviceNeverRules} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the creator prompt with device access lacks %q", want)
+		}
+	}
+	if strings.Contains(got, deviceReadOnly) || strings.Contains(got, deviceNotEnabled) {
+		t.Error("the creator prompt with device access carries another level's line")
+	}
+
+	// Creator without device access.
+	c = actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	got = captainRouteSystem(f, "auto", c, testBook())
+	if !strings.Contains(got, deviceNotEnabled) || strings.Contains(got, deviceTools) {
+		t.Errorf("the creator prompt without device access says %q", got)
+	}
+
+	// Creator without the act tools: no device paragraph, the Coder gets the change.
+	s = actSnapshot(t, false)
+	s.DeviceAccess = true
+	s.Lead.Tools = []string{"inspect_pod", "list_robots", "whoami"}
+	c = actCouncil(t, s, "creator")
+	if got := captainRouteSystem(f, "auto", c, testBook()); strings.Contains(got, deviceTools) || strings.Contains(got, deviceNotEnabled) {
+		t.Errorf("a creator lead without run_tnctl got a device paragraph:\n%s", got)
+	}
+
+	// Read: the exact command and the Act as me hint.
+	c = stdAskCouncil(t, "read")
+	if got := captainRouteSystem(factsOf("read", nil, "Anders"), "auto", c, testBook()); !strings.Contains(got, deviceReadOnly) {
+		t.Errorf("the read prompt lacks its device line:\n%s", got)
+	}
+	// None: no device paragraph (the guide digests name devices, which is the guides' own text).
+	c = stdAskCouncil(t, "none")
+	if got := captainRouteSystem(factsOf("none", nil, "Anders"), "auto", c, testBook()); strings.Contains(got, deviceTools) || strings.Contains(got, deviceReadOnly) {
+		t.Errorf("the none prompt talks about devices:\n%s", got)
+	}
+
+	// A may-change routine with device access: the unattended variant, and never the person's card.
+	s = actSnapshot(t, false, toolRunTnctl)
+	s.DeviceAccess, s.Unattended, s.Thorough, s.MayChange = true, true, true, true
+	c = actCouncil(t, s, "creator")
+	got = captainRouteSystem(f, "council", c, testBook())
+	if !strings.Contains(got, deviceTools+deviceUnattended) || strings.Contains(got, deviceAttended) {
+		t.Errorf("the may-change routine's device paragraph is wrong:\n%s", got)
+	}
+	// A routine without mayChange runs at read: no device line at all.
+	s = actSnapshot(t, false, toolRunTnctl)
+	s.DeviceAccess, s.Unattended, s.Thorough, s.MayChange = true, true, true, false
+	// The hub runs a routine without mayChange at read: the bot level is read.
+	if c = actCouncil(t, s, "read"); c.lead.runLevel != "read" {
+		t.Fatalf("a routine without mayChange runs at %q, want read", c.lead.runLevel)
+	}
+	if got := captainRouteSystem(f, "council", c, testBook()); strings.Contains(got, deviceTools) || strings.Contains(got, deviceReadOnly) {
+		t.Errorf("a routine without mayChange carries a device paragraph:\n%s", got)
+	}
+}
+
+// TestMemberDeviceLine: a member the turn offers run_tnctl at creator gets the device paragraph; a
+// member without it, or below creator, gets none.
+func TestMemberDeviceLine(t *testing.T) {
+	f := factsOf("creator", testFacts("scout", "ns"), "Anders")
+	c := memberCouncilWithTools(t, "creator", "fleet", []string{"list_robots", toolRunTnctl})
+	c.snap.DeviceAccess = true
+	r := roleOfSlug(t, c, "fleet")
+	line := roleDeviceLine(c, r)
+	if !strings.Contains(line, deviceTools) || !strings.Contains(line, deviceAttended) {
+		t.Fatalf("the member's device line = %q", line)
+	}
+	got := memberSystem(r, f, r.runLevel, true, line, c.kitView(r), testBook())
+	if !strings.Contains(got, deviceTools) || !strings.Contains(got, memberActRules) {
+		t.Errorf("the member's prompt lacks the device paragraph or the act rules:\n%s", got)
+	}
+	// A member the turn does not offer run_tnctl gets none.
+	c = memberCouncilWithTools(t, "creator", "fleet", []string{"list_robots"})
+	c.snap.DeviceAccess = true
+	if got := roleDeviceLine(c, roleOfSlug(t, c, "fleet")); got != "" {
+		t.Errorf("a member without run_tnctl got %q", got)
+	}
+	// A member at read never gets one, whatever the flag says.
+	c = memberCouncilWithTools(t, "read", "fleet", []string{"list_robots", toolRunTnctl})
+	c.snap.DeviceAccess = true
+	if got := roleDeviceLine(c, roleOfSlug(t, c, "fleet")); got != "" {
+		t.Errorf("a read member got %q", got)
+	}
+}
+
+// TestCoderPromptDeviceAccess: a creator's Coder prompt names the device commands; a may-change
+// routine's variant refuses a device change; without the flag it says they are off.
+func TestCoderPromptDeviceAccess(t *testing.T) {
+	task := conveneTask{Member: memberCoder, Task: "t", Why: "w"}
+	device := coderPrompt("restart the camera", task, false, coderAccess{Level: "creator", DeviceAccess: true})
+	for _, want := range []string{coderDeviceRule, "tnctl exec <device> -- <command>"} {
+		if !strings.Contains(device, want) {
+			t.Errorf("the creator's Coder prompt with device access lacks %q:\n%s", want, device)
+		}
+	}
+	if strings.Contains(device, deviceNotEnabled) {
+		t.Error("the creator's Coder prompt with device access says they are off")
+	}
+	// The general rule says to wait on the approval; the device sentence says a device command is
+	// run again instead, never approved-waited.
+	if !strings.Contains(device, "never run `tnctl approval wait`: run the same command again to keep waiting") {
+		t.Errorf("the creator's Coder device sentence does not keep a device command off approval wait:\n%s", device)
+	}
+	off := coderPrompt("restart the camera", task, false, coderAccess{Level: "creator"})
+	if !strings.Contains(off, deviceNotEnabled) || strings.Contains(off, coderDeviceRule) {
+		t.Errorf("the creator's Coder prompt without device access = %q", coderPlatformRule(coderAccess{Level: "creator"}))
+	}
+	routine := coderPrompt("restart the camera", task, false, coderAccess{Level: "creator", DeviceAccess: true, MayChange: true})
+	if !strings.Contains(routine, coderDeviceUnattendedRule) || strings.Contains(routine, coderDeviceRule) {
+		t.Errorf("the may-change routine's Coder prompt has the wrong device sentence:\n%s", routine)
+	}
+	for _, want := range []string{"refused here (exit 6, unattended)", "name the exact command under Waiting"} {
+		if !strings.Contains(routine, want) {
+			t.Errorf("the may-change routine's Coder device sentence lacks %q", want)
+		}
+	}
+	// Read and none are unchanged, whatever the flag says.
+	for _, level := range []string{"read", "none"} {
+		got := coderPlatformRule(coderAccess{Level: level, DeviceAccess: true})
+		if strings.Contains(got, "Devices:") || !strings.Contains(got, "This bot is at access level "+level) {
+			t.Errorf("a %s Coder prompt changed with device access: %q", level, got)
 		}
 	}
 }

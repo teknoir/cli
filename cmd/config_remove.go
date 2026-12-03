@@ -90,13 +90,13 @@ Exit 8 also means the item is not local, so it cannot be removed here; the messa
 			gone := &goneItem{id: id, kind: kind, ns: ns, name: name}
 			if !f.dryRun && s.level != waitNone {
 				if err := w.prepareRemove(ctx, target, id, gone); err != nil {
-					w.close()
+					w.close(err)
 					return err
 				}
 			}
 			res, raw, err := s.fl.RemoveLocalItem(ctx, target, id, f.dryRun)
 			if err != nil {
-				w.close()
+				w.close(classify(removeNotFoundHint(err, target)))
 				return classify(removeNotFoundHint(err, target))
 			}
 			out, errw := cmd.OutOrStdout(), cmd.ErrOrStderr()
@@ -111,14 +111,14 @@ Exit 8 also means the item is not local, so it cannot be removed here; the messa
 			start := e.clock()
 			switch {
 			case waiting && !res.Noop:
-				defer w.close()
+				defer w.close(nil)
 				gone.targetNS = removedTargetNS(res, ns)
 				if res.RevertsTo != nil {
 					gone.revertsTo = res.RevertsTo.Layer
 				}
 				werr = w.wait(ctx, writeInfo{gone: gone})
 			default:
-				w.close()
+				w.close(nil)
 			}
 			if s.format != "table" {
 				if waiting {
@@ -294,6 +294,10 @@ func (e *stillThereError) Error() string { return e.msg }
 // prepareRemove runs before the delete. It records the config hash device-controller has published,
 // and for applied it makes sure the robot is reachable before anything is removed. A removal that
 // hands the item to a git copy (a dry run says so) needs no robot, it is followed in the published view.
+//
+// A bot's reachability check is skipped (contract 1.3, X0): the write may be held for an approval
+// longer than a grant minted now would live, so the device check runs when the wait starts. The
+// config hash is not a device read and is still recorded.
 func (w *waiter) prepareRemove(ctx context.Context, target, id string, g *goneItem) error {
 	v, _, err := w.fl.ConfigTarget(ctx, target)
 	if err != nil {
@@ -313,9 +317,14 @@ func (w *waiter) prepareRemove(ctx context.Context, target, id string, g *goneIt
 	if pre.RevertsTo != nil || pre.Noop {
 		return nil
 	}
+	if on, _, _, _ := botEnabled(); on {
+		return nil
+	}
 	ctx = w.interruptible(ctx)
 	if _, err := w.shell(ctx); err != nil {
-		if errors.Is(err, context.Canceled) {
+		if botShellErr(err) || errors.Is(err, context.Canceled) {
+			// The device check's own answer (bot mode) keeps its code and text; a stopped wait ends
+			// as it is.
 			return err
 		}
 		return newErr(codeError, "cannot check the robot before the change (%v); --wait=%s needs WireGuard SSH to %s. Use --wait=published, or see: tnctl wg status %s", err, w.level, orDash(w.device), orDash(w.device))
@@ -470,6 +479,9 @@ func helmDeleteJobLogScript(ns, release string) string {
 func (w *waiter) waitGoneDevice(ctx context.Context, g *goneItem) error {
 	ex, err := w.shell(ctx)
 	if err != nil {
+		if botShellErr(err) {
+			return err
+		}
 		return newErr(codeError, "cannot check the robot: %v (see: tnctl wg status %s)", err, orDash(w.device))
 	}
 	var tr transient
@@ -496,6 +508,10 @@ func (w *waiter) waitGoneDevice(ctx context.Context, g *goneItem) error {
 			if ferr := tr.fail(err); ferr != nil {
 				if errors.Is(ferr, context.DeadlineExceeded) {
 					return w.stillThere(g)
+				}
+				if botShellErr(ferr) {
+					// A refusal (the ssh side channel's answer) is the wait's answer as it is.
+					return ferr
 				}
 				return newErr(codeError, "cannot check the robot: %v%s", ferr, rootWaitHint(ferr))
 			}

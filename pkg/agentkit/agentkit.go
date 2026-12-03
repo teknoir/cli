@@ -142,6 +142,11 @@ type Options struct {
 	DryRun   bool // print the plan, write nothing
 	Force    bool // overwrite files the user changed, replace a differing MCP entry
 
+	// Audience is who reads the kit: person (the default), bot-none, bot-read, bot-creator,
+	// bot-creator-device, or raw, which installs the kit's bytes as they are. Every .md file of the
+	// kit is rendered for it, and list and uninstall compare against the same rendering.
+	Audience string
+
 	// lockTimeout is how long an edit of the user-scope Claude config waits for Claude Code's lock;
 	// zero is the default. Tests shorten it.
 	lockTimeout time.Duration
@@ -196,7 +201,7 @@ type op struct {
 
 func newOp(o *Options) *op {
 	if o.KitVersion == "" {
-		o.KitVersion = "0.4.0"
+		o.KitVersion = "0.5.0"
 	}
 	if o.TnctlVersion == "" {
 		o.TnctlVersion = "dev"
@@ -399,8 +404,25 @@ func (p *op) allRoots(withHooks bool) []root {
 	return out
 }
 
+// renderForAudience renders a kit file's bytes for the install audience: a .md file is rendered for
+// the audience's view, and every other file (and every file of the raw audience) is kept as it is.
+func (p *op) renderForAudience(name string, b []byte) ([]byte, error) {
+	v, render, err := audienceView(p.o.Audience)
+	if err != nil {
+		return nil, err
+	}
+	if !render || !strings.HasSuffix(name, ".md") {
+		return b, nil
+	}
+	out, err := Render(b, v)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return out, nil
+}
+
 // kitFiles returns the files the kit installs into a root: the skills as <skill>/<file> for a skills
-// root, the guard alone for the hooks directory.
+// root, the guard alone for the hooks directory. Every .md file is rendered for the audience.
 func (p *op) kitFiles(kind string) (map[string][]byte, error) {
 	if kind == kindHooks {
 		b, err := fs.ReadFile(p.o.FS, "hooks/teknoir-guard")
@@ -422,6 +444,10 @@ func (p *op) kitFiles(kind string) (map[string][]byte, error) {
 			return err
 		}
 		b, err := fs.ReadFile(p.o.FS, path)
+		if err != nil {
+			return err
+		}
+		b, err = p.renderForAudience(path, b)
 		if err != nil {
 			return err
 		}

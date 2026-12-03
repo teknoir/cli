@@ -37,10 +37,10 @@ func parseWaitLevelFlag(s, flag string, bare waitLevel) (waitLevel, error) {
 		return waitLevel(strings.ToLower(s)), nil
 	case waitApplied, waitReady:
 		l := waitLevel(strings.ToLower(s))
-		// A TeknoirBot may not open a device shell. Refused here, before the command has read anything
-		// or written anything: a wait that cannot work must not leave a change behind.
-		if on, _, _, _ := botEnabled(); on {
-			return l, botNoDeviceShell(flag, l)
+		// applied and ready need a device shell, which in bot mode is a device command: refused
+		// here, before anything is read or written, when this tnctl is not inside a council turn.
+		if on, _, _, _ := botEnabled(); on && !deviceInTurn() {
+			return l, deviceOutsideTurn()
 		}
 		return l, nil
 	}
@@ -73,7 +73,31 @@ func (f *waitFlags) level() (waitLevel, error) {
 	if bare == waitNone {
 		bare = waitReady
 	}
-	return parseWaitLevelFlag(f.wait, "--wait", bare)
+	l, err := parseWaitLevelFlag(f.wait, "--wait", bare)
+	if err != nil {
+		return l, err
+	}
+	// Only applied and ready carry their seconds to the device check (contract 1.3): a published
+	// wait polls the platform alone, and has no bot cap.
+	if l == waitApplied || l == waitReady {
+		if err := botWaitTimeout(f.timeout); err != nil {
+			return waitNone, err
+		}
+	}
+	return l, nil
+}
+
+// botWaitTimeout refuses a wait timeout a bot cannot honor (contract 1.7, section 8): a bot's wait
+// carries its seconds to the device check, which caps them at 10m, so a longer --timeout would be
+// cut there while the wait on this side ran longer.
+func botWaitTimeout(timeout time.Duration) error {
+	if on, _, _, _ := botEnabled(); !on {
+		return nil
+	}
+	if timeout < time.Second || timeout > 10*time.Minute {
+		return usageErr("--timeout is at most 10m in bot mode")
+	}
+	return nil
 }
 
 // misplaced catches "--wait applied": a level written after a bare --wait is taken as a
@@ -153,6 +177,17 @@ type waiter struct {
 	lastLine  string
 	stage     string
 	deadline  time.Time
+
+	// botApproval is the device approval whose command this wait ran (bot mode only); botErr is
+	// how the wait ended, for its result. The result is posted when the waiter closes.
+	botApproval string
+	botErr      error
+	// botWaited records that the wait itself ran: an approval used without it (a failed write, an
+	// unreachable device) never got an outcome of its own (contract 7.4).
+	botWaited bool
+	// botReport is the last check answer, which close writes once more after the children are gone
+	// (contract 8): only the wait itself knows the answer it ran on.
+	botReport *actReport
 }
 
 func (e *cliEnv) newWaiter(fl *api.Fleet, domain, ns, target string, level waitLevel, limit time.Duration, errw io.Writer) *waiter {
@@ -163,7 +198,9 @@ func (e *cliEnv) newWaiter(fl *api.Fleet, domain, ns, target string, level waitL
 		baselines: map[string]helmBaseline{}, lastMsg: map[string]string{}}
 }
 
-func (w *waiter) close() {
+// close tears the waiter down. err is the wait's outcome when close ends it: an approval the wait
+// used but never reached its own wait() is a failed wait, and posts its failure (exit 1), never 0.
+func (w *waiter) close(err error) {
 	if w.ex != nil {
 		w.ex.Close()
 		w.ex = nil
@@ -171,6 +208,35 @@ func (w *waiter) close() {
 	if w.sigStop != nil {
 		w.sigStop()
 		w.sigStop, w.sigCtx = nil, nil
+	}
+	if w.botReport != nil {
+		// The act report, once more, after every child is gone: the last write is tnctl's own
+		// (contract 8). A child could only have seen the path by a bug, and this wins over it.
+		r := w.botReport
+		class, approval := "", ""
+		if r.Class != nil {
+			class = *r.Class
+		}
+		if r.Approval != nil {
+			approval = *r.Approval
+		}
+		writeActReport(r.Verb, r.Decision, class, approval)
+	}
+	if w.botApproval != "" {
+		// The approval covered the whole wait: its result is how the wait ended, posted once, after
+		// the device shell is gone.
+		res := w.botErr
+		if res == nil {
+			res = err
+		}
+		if res == nil && !w.botWaited {
+			// The approval was used but the wait never ran: that is a failure, never exit 0.
+			res = newErr(codeError, "the wait ended before it could follow the change")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = w.fl.ApprovalResult(ctx, w.botApproval, resultExit(res), "")
+		cancel()
+		w.botApproval = ""
 	}
 }
 
@@ -203,17 +269,20 @@ func (w *waiter) shell(ctx context.Context) (deviceExec, error) {
 	if w.ex != nil {
 		return w.ex, nil
 	}
-	// Before the device is looked up: a bot may not reach a device shell, and the refusal must send
-	// no request at all.
-	if on, _, _, _ := botEnabled(); on {
-		return nil, botNoDeviceShell("--wait", w.level)
-	}
 	if w.device == "" {
 		v, _, err := w.fl.ConfigTarget(ctx, w.target)
 		if err != nil {
 			return nil, err
 		}
 		w.device = v.Target.Device
+	}
+	if on, _, _, _ := botEnabled(); on {
+		ex, err := w.botShell(ctx)
+		if err != nil {
+			return nil, err
+		}
+		w.ex = ex
+		return ex, nil
 	}
 	if w.e.newExec == nil {
 		return nil, errors.New("running commands on devices is not available")
@@ -226,11 +295,63 @@ func (w *waiter) shell(ctx context.Context) (deviceExec, error) {
 	return ex, nil
 }
 
+// botShell is shell in bot mode: the wait asks the platform for a device grant first (verb
+// config-wait, as root, with the canonical descriptor of the wait), and every probe of the wait
+// then runs through the bot's device shell. At a refusal the check's own message is the answer.
+func (w *waiter) botShell(ctx context.Context) (deviceExec, error) {
+	if err := deviceOutsideTurn(); err != nil {
+		return nil, err
+	}
+	if w.e.newExec == nil {
+		return nil, errors.New("running commands on devices is not available")
+	}
+	sweepBotTmpDirs()
+	req := newDeviceCheckRequest("config-wait", []string{w.device}, true, configWaitDescriptor(w.target, w.level), deviceSeconds(w.limit))
+	var ex deviceExec
+	err := deviceCheckRun{
+		Fleet: w.fl, Req: req, Approved: &w.botApproval,
+		LastAnswer: func(verb, decision, class, approval string) {
+			r := actReport{V: 1, Verb: verb, Decision: decision}
+			if class != "" {
+				r.Class = &class
+			}
+			if approval != "" {
+				r.Approval = &approval
+			}
+			w.botReport = &r
+		},
+		Run: func(grant string) error {
+			var err error
+			ex, err = w.e.newExec(withDeviceGrant(ctx, grant), w.domain, w.ns, w.device)
+			return err
+		},
+	}.do(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return ex, nil
+}
+
+// configWaitDescriptor is the canonical command a config wait's check carries (contract 1.3).
+// Backstage never runs it; it feeds the approval card and the audit line.
+func configWaitDescriptor(target string, level waitLevel) string {
+	return "tnctl config " + shq(target) + " --wait=" + string(level)
+}
+
 // prepare runs before the write: for applied and ready it records what the device has now, so
 // that "a new helm Job" can be told from the old one. It fails before anything is written when the
 // device cannot be reached.
+//
+// A bot's prepare does nothing: its device check mints a grant whose TTL (the check's seconds plus a
+// minute) does not cover a write the platform may hold for an approval for minutes. The check runs
+// when the wait actually starts, after the write has returned, as the pure `config wait` does, and
+// with the same limit; like that wait it runs without a baseline (a succeeded helm Job counts as
+// applied).
 func (w *waiter) prepare(ctx context.Context, ids []string) error {
 	if w.level != waitApplied && w.level != waitReady {
+		return nil
+	}
+	if on, _, _, _ := botEnabled(); on {
 		return nil
 	}
 	ctx = w.interruptible(ctx)
@@ -251,7 +372,10 @@ func (w *waiter) prepare(ctx context.Context, ids []string) error {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
+			if botShellErr(err) || errors.Is(err, context.Canceled) {
+				// A bot's check answered (a refusal, a pending approval) with its own code and text;
+				// a stopped wait ends as it is. A person keeps the hint: their ssh errors are not
+				// the check's answer.
 				return err
 			}
 			if isRootError(err) {
@@ -264,10 +388,12 @@ func (w *waiter) prepare(ctx context.Context, ids []string) error {
 }
 
 // wait follows a written change up to the level. It returns nil when the level is reached.
-func (w *waiter) wait(ctx context.Context, info writeInfo) error {
+func (w *waiter) wait(ctx context.Context, info writeInfo) (werr error) {
+	defer func() { w.botErr = werr }()
 	if w.level == waitNone {
 		return nil
 	}
+	w.botWaited = true
 	if w.level == waitApplied || w.level == waitReady {
 		ctx = w.interruptible(ctx)
 	}
@@ -382,6 +508,15 @@ func (t *transient) fail(err error) error {
 	if isRootError(err) {
 		return err
 	}
+	// A refusal that is not the network's: a bad request, a denied grant, too many requests or a
+	// person's no are answers of this moment, not of a poll that will do better (contract 5.4).
+	var ce *cliError
+	if errors.As(err, &ce) {
+		switch ce.code {
+		case codeUsage, codeAuth, codeRateLimit, codeDeclined:
+			return err
+		}
+	}
 	if t.n++; t.n > 5 {
 		return err
 	}
@@ -491,6 +626,10 @@ type devCheck struct {
 func (w *waiter) waitDevice(ctx context.Context, info writeInfo) error {
 	ex, err := w.shell(ctx)
 	if err != nil {
+		// A bot's check answer keeps its own exit code and text; the generic hint would hide it.
+		if botShellErr(err) {
+			return err
+		}
 		return newErr(codeError, "cannot check the robot: %v (see: tnctl wg status %s)", err, orDash(w.device))
 	}
 	var checks []*devCheck
@@ -519,6 +658,10 @@ func (w *waiter) waitDevice(ctx context.Context, info writeInfo) error {
 			res, err := w.checkOnce(ctx, ex, c)
 			if err != nil {
 				if ferr := tr.fail(err); ferr != nil {
+					if botShellErr(ferr) {
+						// A refusal (the ssh side channel's answer) is the wait's answer as it is.
+						return ferr
+					}
 					return newErr(codeError, "cannot check the robot: %v%s", ferr, rootWaitHint(ferr))
 				}
 				w.progress(c.id, "retrying after "+err.Error())

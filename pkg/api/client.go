@@ -138,7 +138,7 @@ func doRawHeaders(ctx context.Context, method, rawURL, token string, header http
 		}
 		bodyReader = bytes.NewReader(jsonBody)
 		if isSecretRequest(method, rawURL) {
-			debugf("Request Body: <%d bytes, not shown: local item manifest, may hold Secret values>", len(jsonBody))
+			debugf("Request Body: <%d bytes, not shown: it may hold Secret values>", len(jsonBody))
 		} else {
 			debugf("Request Body: %s", string(jsonBody))
 		}
@@ -180,7 +180,7 @@ func doRawHeaders(ctx context.Context, method, rawURL, token string, header http
 	}
 	debugf("Response Status: %s", resp.Status)
 	if isSecretRoute(rawURL) && resp.StatusCode >= 200 && resp.StatusCode <= 299 {
-		debugf("Response Body: <%d bytes, not shown: device logins>", len(respBody))
+		debugf("Response Body: <%d bytes, not shown: it may hold a secret>", len(respBody))
 	} else {
 		debugf("Response Body: %s", string(respBody))
 	}
@@ -197,16 +197,25 @@ func doRawHeaders(ctx context.Context, method, rawURL, token string, header http
 	return json.RawMessage(respBody), nil
 }
 
-// isSecretRoute reports whether the answer of this URL holds secrets (device logins), which debug
-// output must not show.
+// isSecretRoute reports whether the answer of this URL holds secrets (device logins, a device grant
+// or a hub ticket), which debug output must not show.
 func isSecretRoute(rawURL string) bool {
-	return strings.HasSuffix(stripQuery(rawURL), "/credentials")
+	u := stripQuery(rawURL)
+	return strings.HasSuffix(u, "/credentials") ||
+		strings.HasSuffix(u, "/council/device/check") ||
+		strings.HasSuffix(u, "/devices/login") ||
+		strings.HasSuffix(u, "/tunnel-ticket")
 }
 
 // isSecretRequest reports whether the body sent to this URL may hold secret values: the manifest
-// of a local item (a Secret's data or stringData), which debug output must not show.
+// of a local item (a Secret's data or stringData), or the SSH user auth payload the platform is
+// asked to sign. Debug output must not show either.
 func isSecretRequest(method, rawURL string) bool {
-	return method != http.MethodGet && strings.HasSuffix(stripQuery(rawURL), "/local")
+	if method == http.MethodGet {
+		return false
+	}
+	u := stripQuery(rawURL)
+	return strings.HasSuffix(u, "/local") || strings.HasSuffix(u, "/ssh-sign")
 }
 
 // errorFromResponse builds the Error of a non-2xx response.

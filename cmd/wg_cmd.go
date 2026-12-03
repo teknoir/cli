@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -88,10 +90,6 @@ var wgStatusCmd = &cobra.Command{
 	SilenceUsage:  true,
 	SilenceErrors: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		fl, domain, ns, err := defaultEnv.targetClient()
-		if err != nil {
-			return err
-		}
 		dev := device
 		if len(args) > 0 {
 			dev = args[0]
@@ -99,11 +97,27 @@ var wgStatusCmd = &cobra.Command{
 		if dev == "" {
 			return fmt.Errorf("a device is required: tnctl wg status <device>")
 		}
-		hub, turn := hubSettings(wgStatusHubURL, wgStatusTURNServer, domain)
-		o := wgStatusOptions{domain: domain, namespace: ns, device: dev, hubURL: hub, turnServer: turn, p2p: !wgStatusNoP2P}
+		botOn, _, _, _ := botEnabled()
+		if botOn {
+			// A bot asks the platform for a grant first; the tunnel ticket then comes from the
+			// platform for that grant, never from a login.
+			if err := deviceOutsideTurn(); err != nil {
+				return err
+			}
+			sweepBotTmpDirs()
+		}
+		fl, domain, ns, err := defaultEnv.targetClient()
+		if err != nil {
+			return err
+		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), wgSignals()...)
 		defer stop()
 		lookup := func(c context.Context) ([]wgapi.ServiceSpec, error) { return fleetServices(c, fl, dev) }
+		if botOn {
+			return runBotWGStatus(ctx, fl, ns, dev, lookup)
+		}
+		hub, turn := hubSettings(wgStatusHubURL, wgStatusTURNServer, domain)
+		o := wgStatusOptions{domain: domain, namespace: ns, device: dev, hubURL: hub, turnServer: turn, p2p: !wgStatusNoP2P}
 		if code := runWGStatus(ctx, o, newWGCredential(domain), nil, lookup, os.Stdout, os.Stderr); code != wgExitOK {
 			return &exitError{code: code}
 		}
@@ -118,6 +132,63 @@ func init() {
 	f.BoolVar(&wgStatusNoP2P, "no-p2p", false, "skip the direct-path attempt")
 	f.StringVar(&wgStatusTURNServer, "turn-server", "", "TURN server host:port overriding the hub's (env TNCTL_WG_TURN_SERVER)")
 	f.StringVar(&wgStatusHubURL, "wg-hub-url", "", "WireGuard hub URL (default https://wg.<domain>, env TNCTL_WG_HUB)")
+}
+
+// runBotWGStatus is wg status for a TeknoirBot: the device check first (verb wg-status), then a
+// hub session whose ticket comes from the platform for that grant. No plane B and no user login.
+func runBotWGStatus(ctx context.Context, fl *api.Fleet, ns, dev string, lookup func(context.Context) ([]wgapi.ServiceSpec, error)) error {
+	req := newDeviceCheckRequest("wg-status", []string{dev}, false, "", 60)
+	var code int
+	tail := &tailWriter{}
+	out := io.MultiWriter(os.Stdout, tail)
+	errOut := io.MultiWriter(os.Stderr, tail)
+	err := runDeviceChecked(ctx, fl, req, func(grant string) error {
+		cred := newBotWGCredential(fl, grant, dev, wgapi.ServiceSSHID)
+		domain := botDomain()
+		hub, turn := hubSettings("", "", domain)
+		o := wgStatusOptions{domain: domain, namespace: ns, device: dev, hubURL: hub, turnServer: turn, p2p: false}
+		fail := &wgFailure{}
+		code = runWGStatusRecording(ctx, o, cred.credential, nil, lookup, out, errOut, fail)
+		if code == wgExitOK {
+			return nil
+		}
+		if fail.err == nil {
+			return newErr(codeError, "device tunnels are not available right now; try again")
+		}
+		return botWGStatusError(fail.err, cred)
+	}, tail)
+	if err != nil {
+		return err
+	}
+	if code != wgExitOK {
+		return &exitError{code: code}
+	}
+	return nil
+}
+
+// botWGStatusError maps a failed bot session: the hub's answer, or the Backstage refusal that
+// minted the ticket last saw (contract 5.3).
+func botWGStatusError(err error, cred *botWGCredential) error {
+	status, code, message, ok := refusalOf(err)
+	if !ok {
+		// The ticket route's own answer: the hub never saw it.
+		status, code, message = cred.last()
+		ok = status != 0 || code != ""
+	}
+	if ok {
+		if code != reasonBotAccess {
+			return deviceRefusal(status, code, message, cred.namespace, cred.device)
+		}
+		// The hub refused the session as "bot_access": the remembered Backstage answer says which.
+		if st, c, msg := cred.last(); c != "" && c != reasonBotAccess {
+			return deviceRefusal(st, c, msg, cred.namespace, cred.device)
+		}
+		return deviceRefusal(status, code, message, cred.namespace, cred.device)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return newErr(codeTimeout, "the device tunnel did not come up in time; try again")
+	}
+	return newErr(codeError, "device tunnels are not available right now; try again")
 }
 
 // wgSignals are the signals that end a WireGuard command cleanly (closing its hub session): SIGINT,

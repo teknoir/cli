@@ -11,7 +11,7 @@ func newAgentInstallCmd(_ *cliEnv) *cobra.Command {
 	var mcp, council, hooks, agentsMD, dryRun, force bool
 	c := &cobra.Command{
 		SilenceUsage: true,
-		Use:          "install [--agent claude|codex|opencode|all] [--user|--project|--managed DIR]",
+		Use:          "install [--agent claude|codex|opencode|all] [--audience A] [--user|--project|--managed DIR]",
 		Short:        "Install the agent kit: the skills, and with --mcp/--hooks the MCP server and the guard hook",
 		Long: `Install the Teknoir agent kit for the coding agents of this computer.
 
@@ -28,6 +28,10 @@ hooks are Claude Code only. --managed installs the skills, and with Claude Code 
 and --hooks only adds the settings entry to copy into Claude Code's managed settings. --agents-md adds
 the kit's section to ./AGENTS.md (project scope).
 
+--audience is who reads the kit: person (the default), bot-none, bot-read, bot-creator,
+bot-creator-device, or raw for the kit's bytes as they are. Every markdown file of the kit is rendered
+for that reader; a TeknoirBot image installs its own audience, and agent list --audience A checks it.
+
 A file you changed is never overwritten without --force: it is listed, the rest of the install runs, and
 the exit code is non-zero. Every root gets a .tnctl-agent-kit.json manifest, so a later install upgrades
 what it wrote and uninstall removes exactly that.`,
@@ -36,6 +40,7 @@ what it wrote and uninstall removes exactly that.`,
   tnctl agent install --agent claude --mcp --council
   tnctl agent install --agent codex,opencode --project --mcp
   tnctl agent install --managed /etc/claude-code/.claude --hooks
+  tnctl agent install --managed /etc/teknoirbot/kit --agent opencode --audience bot-read
   tnctl agent install --dry-run`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -76,6 +81,7 @@ what it wrote and uninstall removes exactly that.`,
 		},
 	}
 	f.addScopeFlags(c, true, "User scope: ~/.claude and ~/.agents (the default)")
+	f.addAudienceFlag(c)
 	c.Flags().BoolVar(&mcp, "mcp", false, "Also register the read-only teknoir MCP server (tnctl mcp)")
 	c.Flags().BoolVar(&council, "council", false,
 		"With --mcp, register tnctl mcp --council: the read tools plus the council tools that hand work to a TeknoirBot's council (council_ask and council_run start work on the bot and use its token budget)")

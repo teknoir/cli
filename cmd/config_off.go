@@ -217,7 +217,7 @@ func (e *cliEnv) runOffOn(cmd *cobra.Command, args []string, f *offFlags, off bo
 	}
 
 	w := s.waiter()
-	defer w.close()
+	defer w.close(nil)
 
 	var res *api.OverrideWriteResult
 	var appRes *api.ApplicationOffResult
@@ -368,10 +368,10 @@ func (s *session) finishOff(res *api.OverrideWriteResult, raw json.RawMessage, w
 	start := s.e.clock()
 	switch {
 	case waiting:
-		defer w.close()
+		defer w.close(nil)
 		werr = w.wait(s.cmd.Context(), info)
 	case w != nil:
-		w.close()
+		w.close(nil)
 	}
 	if s.format != "table" {
 		raw = addWarnings(raw, warnings)
@@ -719,13 +719,21 @@ func impactWarnings(impacts []api.OffImpact) []string {
 // prepareOffOn runs before an off or on write: for applied and ready it makes sure the robot is
 // reachable before anything is written, and takes the baseline of the HelmCharts (so that a new
 // helm Job can be told from the old one).
+//
+// A bot's prepare does nothing (contract 1.3, X0): the write may be held for an approval longer than
+// a grant minted now would live, so the check runs when the wait starts, after the write returns.
 func (w *waiter) prepareOffOn(ctx context.Context, helmIDs []string) error {
 	if w.level != waitApplied && w.level != waitReady {
 		return nil
 	}
+	if on, _, _, _ := botEnabled(); on {
+		return nil
+	}
 	ctx = w.interruptible(ctx)
 	if _, err := w.shell(ctx); err != nil {
-		if errors.Is(err, context.Canceled) {
+		if botShellErr(err) || errors.Is(err, context.Canceled) {
+			// The device check's own answer (bot mode) keeps its code and text; a stopped wait ends
+			// as it is.
 			return err
 		}
 		return newErr(codeError, "cannot check the robot before the change (%v); --wait=%s needs WireGuard SSH to %s. Use --wait=published, or see: tnctl wg status %s", err, w.level, orDash(w.device), orDash(w.device))

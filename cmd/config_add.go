@@ -397,7 +397,7 @@ func (s *session) putLocal(ctx context.Context, file string, docs []localDoc, re
 	run := &localRun{}
 	errw := s.cmd.ErrOrStderr()
 	w := s.waiter()
-	defer w.close()
+	defer w.close(nil)
 	waiting := !s.dryRun && s.level != waitNone
 	var hashBefore string
 	if waiting {

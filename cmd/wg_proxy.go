@@ -50,6 +50,13 @@ type wgProxyOptions struct {
 	direct         bool
 	p2p            bool   // ask for a direct (plane B) path; the ssh stream uses service "ssh"
 	stunServer     string // STUN host:port overriding the hub's
+
+	// Bot mode: the session asks for a named service (ssh) rather than a port, never uses plane B,
+	// and writes a refusal to statusFile before it exits non-zero (contracts 5.1 and 5.4).
+	bot        bool
+	service    string
+	statusFile string
+	onFail     func(err error)
 }
 
 var wgProxyOpts wgProxyOptions
@@ -65,6 +72,51 @@ var wgProxyCmd = &cobra.Command{
 	SilenceErrors: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		o := wgProxyOpts
+
+		// ssh ends its ProxyCommand with SIGHUP when the connection closes. Caught, it ends the
+		// relay and the deferred Close tells the hub; uncaught, the process dies first and the
+		// hub keeps the session until it expires, so a few quick ssh/exec calls in a row hit the
+		// per-device session limit. A write to stdout after ssh has gone must not kill it
+		// either: with SIGPIPE ignored the write fails and the relay ends normally. (A hangup
+		// before the tunnel's handshake still leaves the session to expire: the hub cannot be
+		// told without the tunnel.)
+		signal.Ignore(syscall.SIGPIPE)
+		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		defer stop()
+
+		if on, apiBase, ns, keyFile := botEnabled(); on {
+			// A bot's wg-proxy is started by ssh with the parent's device grant in its environment;
+			// it never reads the user's login or config, and it tunnels through the bot listener.
+			grant := strings.TrimSpace(os.Getenv(envBotDeviceGrant))
+			if grant == "" {
+				wgLine(os.Stderr, "a TeknoirBot's wg-proxy needs %s; tnctl starts it from a device command", envBotDeviceGrant)
+				return &exitError{code: codeAuth}
+			}
+			if ns == "" {
+				wgLine(os.Stderr, "%s is not set", envBotNamespace)
+				return &exitError{code: codeUsage}
+			}
+			o.bot, o.service = true, api.ServiceSSHID
+			o.p2p = false
+			o.domain = botDomain()
+			if o.turnServer == "" {
+				o.turnServer = resolveWGOption("", envWGTurnServer, "")
+			}
+			if o.hubURL == "" {
+				o.hubURL = resolveWGOption("", envWGHub, "")
+			}
+			if o.hubURL == "" && o.domain != "" {
+				o.hubURL = defaultHubURL(o.domain)
+			}
+			cred := newBotWGCredential(botFleet(apiBase, ns, keyFile), grant, o.device, o.service)
+			o.onFail = botProxyOnFail(cred, o.statusFile)
+			code := runWGProxy(ctx, o, cred.credential, nil, os.Stdin, os.Stdout, os.Stderr)
+			if code != wgExitOK {
+				return &exitError{code: code}
+			}
+			return nil
+		}
+
 		// --domain is the root's persistent flag; Load resolves flag, config, default.
 		cfg, lerr := config.Load()
 		if lerr != nil {
@@ -81,17 +133,6 @@ var wgProxyCmd = &cobra.Command{
 		if o.hubURL == "" && o.domain != "" {
 			o.hubURL = defaultHubURL(o.domain)
 		}
-
-		// ssh ends its ProxyCommand with SIGHUP when the connection closes. Caught, it ends the
-		// relay and the deferred Close tells the hub; uncaught, the process dies first and the
-		// hub keeps the session until it expires, so a few quick ssh/exec calls in a row hit the
-		// per-device session limit. A write to stdout after ssh has gone must not kill it
-		// either: with SIGPIPE ignored the write fails and the relay ends normally. (A hangup
-		// before the tunnel's handshake still leaves the session to expire: the hub cannot be
-		// told without the tunnel.)
-		signal.Ignore(syscall.SIGPIPE)
-		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-		defer stop()
 
 		// The token is read from ~/.tnctl.yaml (and refreshed) on every call,
 		// never from argv or the environment. Session creation may use the
@@ -120,6 +161,8 @@ func init() {
 	f.BoolVar(&wgProxyOpts.p2p, "p2p", false, "try a direct WireGuard path to the device (falls back to the hub)")
 	f.StringVar(&wgProxyOpts.stunServer, "stun-server", "", "STUN server host:port overriding the hub's")
 	f.BoolVar(&wgProxyOpts.direct, "direct", false, "debug: send WireGuard straight to the hub over UDP (in-cluster only)")
+	f.StringVar(&wgProxyOpts.statusFile, "status-file", "", "bot mode: file to write a refusal to before exiting non-zero")
+	_ = f.MarkHidden("status-file")
 }
 
 func (o *wgProxyOptions) validate() error {
@@ -148,6 +191,23 @@ func (o *wgProxyOptions) validate() error {
 		return errors.New("--direct and --turn-server are mutually exclusive")
 	}
 	return nil
+}
+
+// botProxyOnFail writes what failed a bot's wg-proxy to the status file the parent reads after
+// ssh's 255 (contract 5.4): the hub's own answer, else the ticket route's last one, else 503.
+func botProxyOnFail(cred *botWGCredential, path string) func(error) {
+	return func(err error) {
+		if st, code, _, ok := refusalOf(err); ok {
+			writeStatusFile(path, st, code)
+			return
+		}
+		// Not the hub's refusal: the ticket route's own answer says more (a 429, a 503).
+		if st, code, _ := cred.last(); st != 0 || code != "" {
+			writeStatusFile(path, st, code)
+			return
+		}
+		writeStatusFile(path, http.StatusServiceUnavailable, "unavailable")
+	}
 }
 
 // wgLine prints the one stderr line every failure ends in.
@@ -200,6 +260,12 @@ func wgHint(reason, namespace, device string) string {
 		return "the hub rejected the request; update tnctl"
 	case api.ReasonInternal:
 		return "the hub failed; retry shortly"
+	case reasonBotClientsOff:
+		return "device tunnels for TeknoirBots are off on this platform"
+	case reasonTicketInvalid:
+		return "the device tunnel ticket was not accepted; reconnect"
+	case reasonBotAccess:
+		return "this bot is not at Act as me, or its creator changed"
 	}
 	return "access denied"
 }
@@ -208,7 +274,13 @@ func wgHint(reason, namespace, device string) string {
 // after "tnctl: wireguard: ".
 func describeWGError(err error, o *wgProxyOptions) string {
 	var he *wgclient.Error
+	var bad *botAccessDenied
+	var refused *botRouteRefused
 	switch {
+	case errors.As(err, &refused):
+		return refused.Error()
+	case errors.As(err, &bad):
+		return bad.Error()
 	case errors.Is(err, auth.ErrSessionExpired):
 		return auth.SessionExpiredMessage
 	case errors.As(err, &he):
@@ -254,7 +326,10 @@ func runWGProxy(ctx context.Context, o wgProxyOptions, cred wgclient.Credential,
 	}
 
 	req := &api.ClientSessionRequest{Namespace: o.namespace, Device: o.device, Port: o.port, Posture: wgPosture()}
-	if o.p2p {
+	if o.bot {
+		// A bot addresses a device only by service id, and never asks for plane B (contract 5.1).
+		req.Service, req.Port = o.service, 0
+	} else if o.p2p {
 		// Named services are what plane B grants are made for (phase 2). The
 		// raw-port request stays for the plain hub path, which older hubs know.
 		req.Service, req.Port = api.ServiceSSHID, 0
@@ -276,9 +351,12 @@ func runWGProxy(ctx context.Context, o wgProxyOptions, cred wgclient.Credential,
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, wgCreateTimeout)
-	sess, err := wgclient.Create(cctx, opts)
+	sess, err := createWGClient(cctx, opts, o.bot)
 	cancel()
 	if err != nil {
+		if o.onFail != nil {
+			o.onFail(err)
+		}
 		wgLine(stderr, "%s", describeWGError(err, &o))
 		return wgExitFail
 	}
@@ -331,6 +409,9 @@ func relayWGStdio(ctx context.Context, sess *wgclient.Session, conn net.Conn, st
 
 	sessionEnded := func() int {
 		if err := sess.Err(); err != nil {
+			if o.onFail != nil {
+				o.onFail(err)
+			}
 			wgLine(stderr, "session ended: %s", describeWGError(err, o))
 			return wgExitFail
 		}

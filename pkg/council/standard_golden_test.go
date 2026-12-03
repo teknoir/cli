@@ -86,6 +86,9 @@ type goldenRequest struct {
 type goldenCoderTask struct {
 	Prompt string `json:"prompt"`
 	Effort string `json:"effort"`
+	// Variant is the OpenCode config variant the Coder's level gave it (none, read, creator or
+	// creator-device).
+	Variant string `json:"variant,omitempty"`
 }
 
 // goldenToolCall is one tool call the council made, with the access level it ran at and its parsed
@@ -624,7 +627,7 @@ func recordCoderTasks(c *fakeCoder) []goldenCoderTask {
 	tasks := c.started()
 	out := make([]goldenCoderTask, 0, len(tasks))
 	for _, task := range tasks {
-		out = append(out, goldenCoderTask{Prompt: task.Prompt, Effort: task.Effort})
+		out = append(out, goldenCoderTask{Prompt: task.Prompt, Effort: task.Effort, Variant: task.ConfigVariant})
 	}
 	return out
 }

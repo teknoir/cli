@@ -906,7 +906,7 @@ func TestDefaultConfigHome(t *testing.T) {
 		// A config home and a project-config flag the bot's own environment sets: neither travels.
 		return []string{"XDG_CONFIG_HOME=/home/someone/.config", "OPENCODE_DISABLE_PROJECT_CONFIG=0"}
 	}})
-	env := r.environment(Task{TurnID: testTurn})
+	env := r.environment(Task{TurnID: testTurn}, r.cfg.ConfigFile)
 	for _, wantLine := range []string{
 		"XDG_CONFIG_HOME=" + DefaultConfigHome,
 		"OPENCODE_DISABLE_PROJECT_CONFIG=1",
@@ -921,13 +921,13 @@ func TestDefaultConfigHome(t *testing.T) {
 // unattended turn's approval wait is TNCTL_APPROVAL_WAIT=0s; an empty wait leaves the variable unset.
 func TestEnvironmentClaimAndApprovalWait(t *testing.T) {
 	r := New(Config{Environ: func() []string { return nil }})
-	env := strings.Join(r.environment(Task{TurnID: testTurn, Claim: "clm_1", ApprovalWait: "0s"}), "\n")
+	env := strings.Join(r.environment(Task{TurnID: testTurn, Claim: "clm_1", ApprovalWait: "0s"}, r.cfg.ConfigFile), "\n")
 	for _, want := range []string{"TEKNOIRBOT_CLAIM=clm_1", "TNCTL_APPROVAL_WAIT=0s"} {
 		if !hasEnv(env, want) {
 			t.Errorf("the environment lacks %q: %q", want, env)
 		}
 	}
-	env = strings.Join(r.environment(Task{TurnID: testTurn}), "\n")
+	env = strings.Join(r.environment(Task{TurnID: testTurn}, r.cfg.ConfigFile), "\n")
 	if strings.Contains(env, "TNCTL_APPROVAL_WAIT") {
 		t.Errorf("an empty approval wait set the variable: %q", env)
 	}
@@ -1078,5 +1078,83 @@ func TestNewThreadKeepsItsOwnEffort(t *testing.T) {
 	}
 	if _, effort := loadSessions(b.Home).get(otherThr); effort != "low" {
 		t.Errorf("the new thread's effort is stored as %q", effort)
+	}
+}
+
+// TestConfigVariant: each variant picks opencode-<variant>.json beside the default file, and a
+// missing variant file falls back to the default.
+func TestConfigVariant(t *testing.T) {
+	needUnix(t)
+	b := newBed(t)
+	dir := filepath.Dir(b.ConfigFile)
+	for _, v := range []string{"none", "read", "creator", "creator-device"} {
+		if err := os.WriteFile(filepath.Join(dir, "opencode-"+v+".json"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory where a variant's file should be is not a config file either.
+	if err := os.MkdirAll(filepath.Join(dir, "opencode-bad.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := New(b.Config())
+	for _, v := range []string{"none", "read", "creator", "creator-device"} {
+		if got, want := r.configFile(Task{ConfigVariant: v}), filepath.Join(dir, "opencode-"+v+".json"); got != want {
+			t.Errorf("configFile(%q) = %q, want %q", v, got, want)
+		}
+	}
+	for _, v := range []string{"", "bogus", "bad"} {
+		if got := r.configFile(Task{ConfigVariant: v}); got != b.ConfigFile {
+			t.Errorf("configFile(%q) = %q, want the default file", v, got)
+		}
+	}
+}
+
+// TestConfigVariantOpenCodeConfig: the variant reaches OpenCode as OPENCODE_CONFIG, and a missing
+// variant falls back to the default file.
+func TestConfigVariantOpenCodeConfig(t *testing.T) {
+	needUnix(t)
+	b := newBed(t)
+	dir := filepath.Dir(b.ConfigFile)
+	variantFile := filepath.Join(dir, "opencode-creator-device.json")
+	if err := os.WriteFile(variantFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	task := b.task("go")
+	task.ConfigVariant = "creator-device"
+	if rep := ctxRun(New(b.Config()), task); rep.State != StateDone {
+		t.Fatalf("state %q reason %q error %q", rep.State, rep.Reason, rep.Error)
+	}
+	if env := b.read("env"); !hasEnv(env, "OPENCODE_CONFIG="+variantFile) {
+		t.Errorf("the environment does not carry the variant file: %s", env)
+	}
+	// A variant the image lacks: the default file is used, and the run goes on.
+	task.ConfigVariant = "none"
+	if rep := ctxRun(New(b.Config()), task); rep.State != StateDone {
+		t.Fatalf("state %q reason %q error %q", rep.State, rep.Reason, rep.Error)
+	}
+	if env := b.read("env"); !hasEnv(env, "OPENCODE_CONFIG="+b.ConfigFile) {
+		t.Errorf("a missing variant did not fall back: %s", env)
+	}
+	// A variant name outside the four is a bad task: nothing starts.
+	task.ConfigVariant = "../../etc/passwd"
+	if rep := ctxRun(New(b.Config()), task); rep.State != StateFailed || rep.Reason != ReasonBadTask {
+		t.Errorf("a bad variant: state %q reason %q", rep.State, rep.Reason)
+	}
+}
+
+// TestEnvironmentNeverCarriesActReport: the Coder never gets the daemon's act report path, even when
+// the daemon's own environment holds one.
+func TestEnvironmentNeverCarriesActReport(t *testing.T) {
+	needUnix(t)
+	b := newBed(t)
+	cfg := b.Config()
+	cfg.Environ = func() []string {
+		return []string{"PATH=" + b.Bin + ":" + os.Getenv("PATH"), "TNCTL_ACT_REPORT=/tmp/x/report.json"}
+	}
+	if rep := ctxRun(New(cfg), b.task("go")); rep.State != StateDone {
+		t.Fatalf("state %q reason %q error %q", rep.State, rep.Reason, rep.Error)
+	}
+	if env := b.read("env"); hasName(env, "TNCTL_ACT_REPORT") || strings.Contains(env, "TNCTL_ACT_REPORT") {
+		t.Errorf("the Coder got TNCTL_ACT_REPORT: %s", env)
 	}
 }

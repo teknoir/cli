@@ -20,6 +20,9 @@ type agentFlags struct {
 	user    bool
 	project bool
 	managed string
+	// audience is who reads the kit: person (the default), bot-none, bot-read, bot-creator,
+	// bot-creator-device or raw (the kit's bytes as they are).
+	audience string
 }
 
 // addScopeFlags adds --agent and the three scopes (mutually exclusive) to a command. userHelp is the
@@ -35,6 +38,12 @@ func (f *agentFlags) addScopeFlags(c *cobra.Command, withAgents bool, userHelp s
 	c.Flags().StringVar(&f.managed, "managed", "", "Managed scope: skills below DIR, and the guard for Claude Code (nothing else)")
 }
 
+// addAudienceFlag adds --audience to a command: the reader of the kit the command installs or checks.
+func (f *agentFlags) addAudienceFlag(c *cobra.Command) {
+	c.Flags().StringVar(&f.audience, "audience", "person",
+		"Who reads the kit: person, bot-none, bot-read, bot-creator, bot-creator-device or raw")
+}
+
 // options builds the agentkit options of the scope the flags name.
 func (f *agentFlags) options() (*agentkit.Options, error) {
 	if n := len(f.scopes()); n > 1 {
@@ -45,7 +54,7 @@ func (f *agentFlags) options() (*agentkit.Options, error) {
 		return nil, usageErr("%v", err)
 	}
 	o := &agentkit.Options{Agents: agents, Scope: agentkit.ScopeUser, FS: kit.FS, KitVersion: kit.Version,
-		TnctlVersion: Version}
+		TnctlVersion: Version, Audience: f.audience}
 	if home, err := os.UserHomeDir(); err == nil {
 		o.Home = home
 	}
@@ -126,7 +135,7 @@ func newAgentListCmd(_ *cliEnv) *cobra.Command {
 	var check bool
 	c := &cobra.Command{
 		SilenceUsage: true,
-		Use:          "list [--agent ...] [--check] [--user|--project|--managed DIR]",
+		Use:          "list [--agent ...] [--check] [--audience A] [--user|--project|--managed DIR]",
 		Short:        "Show the agent kit installs of this computer and whether they match this tnctl",
 		Long: `Show the agent kit installs of this computer: every root that has a manifest, the kit version
 it holds and the one this tnctl carries, the files missing, changed or outdated, and which agent config
@@ -135,13 +144,18 @@ files register the teknoir MCP server.
 Both scopes are visited unless --user, --project or --managed names one, and the roots of every agent
 unless --agent names some.
 
+--audience is the reader the install was made for, and the kit is compared as that reader's rendering of
+it: person (the default), bot-none, bot-read, bot-creator, bot-creator-device, or raw for the kit's
+bytes as they are.
+
 --check exits non-zero when anything differs from the kit this tnctl carries (a missing or changed file,
 another kit version, or nothing installed at all); a managed install is checked as a whole. It is for CI
 and for the TeknoirBot image test.`,
 		Example: `  tnctl agent list
   tnctl agent list --check
   tnctl agent list --managed /etc/claude-code/.claude --check
-  tnctl agent list --agent opencode --managed /etc/teknoirbot/kit --check`,
+  tnctl agent list --agent opencode --managed /etc/teknoirbot/kit --check
+  tnctl agent list --audience bot-read --check`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format, err := outputFormat()
@@ -184,6 +198,7 @@ and for the TeknoirBot image test.`,
 		},
 	}
 	f.addScopeFlags(c, true, "Only the user scope (default: both scopes)")
+	f.addAudienceFlag(c)
 	c.Flags().BoolVar(&check, "check", false, "Exit non-zero when an install differs from this tnctl's kit, or nothing is installed")
 	return c
 }
@@ -193,16 +208,20 @@ func newAgentUninstallCmd(_ *cliEnv) *cobra.Command {
 	var mcp, hooks, agentsMD bool
 	c := &cobra.Command{
 		SilenceUsage: true,
-		Use:          "uninstall [--agent ...] [--user|--project|--managed DIR] [--mcp] [--hooks] [--agents-md]",
+		Use:          "uninstall [--agent ...] [--audience A] [--user|--project|--managed DIR] [--mcp] [--hooks] [--agents-md]",
 		Short:        "Remove the agent kit from this computer",
 		Long: `Remove the agent kit from the scope given: exactly the files the kit's manifests record, while
 they still match, and the manifests. A file you changed is kept and reported.
+
+--audience is the reader the install was made for, so a section it cannot remove is printed as that
+reader's rendering of it: person (the default), bot-none, bot-read, bot-creator, bot-creator-device,
+or raw for the kit's bytes as they are.
 
 --mcp also removes the teknoir MCP server from the agent config files, --hooks the guard hook and its
 PreToolUse entry, --agents-md the section from ./AGENTS.md.`,
 		Example: `  tnctl agent uninstall
   tnctl agent uninstall --agent claude --mcp --hooks
-  tnctl agent uninstall --project --mcp --agents-md`,
+  tnctl agent uninstall --project --mcp --agents-md --audience bot-read`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if agentsMD && !f.project {
@@ -232,6 +251,7 @@ PreToolUse entry, --agents-md the section from ./AGENTS.md.`,
 		},
 	}
 	f.addScopeFlags(c, true, "User scope: ~/.claude and ~/.agents (the default)")
+	f.addAudienceFlag(c)
 	c.Flags().BoolVar(&mcp, "mcp", false, "Also remove the teknoir MCP server from the agent config files")
 	c.Flags().BoolVar(&hooks, "hooks", false, "Also remove the guard hook and its PreToolUse entry")
 	c.Flags().BoolVar(&agentsMD, "agents-md", false, "Also remove the kit's section from ./AGENTS.md")

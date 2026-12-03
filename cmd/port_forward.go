@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/teknoir/cli/pkg/config"
@@ -21,6 +22,7 @@ var (
 	pfNoP2P      bool
 	pfTURNServer string
 	pfWGHubURL   string
+	pfFor        time.Duration
 )
 
 var portForwardCmd = &cobra.Command{
@@ -40,8 +42,25 @@ goes away once production has moved to WireGuard) the target is host:port
 instead, and --to is available:
   tnctl port-forward my-device 8080:localhost:80
   tnctl port-forward my-device 31883:31883 (defaults to localhost:31883)
-  tnctl port-forward my-device --port 8080 --to localhost:80`,
+  tnctl port-forward my-device --port 8080 --to localhost:80
+
+In a TeknoirBot at Act as me (bot mode) only a device's published service is
+reachable, for one local command or for a while:
+  tnctl port-forward my-device grafana -- curl -s "$TNCTL_FORWARD_URL"
+  tnctl port-forward my-device grafana --for 5m
+The command sees TNCTL_FORWARD_PORT and TNCTL_FORWARD_URL and runs at most 2m;
+--for is 1s to 10m and prints the URL. ssh, --to, --port and the legacy
+[local-port:]host:port form are refused. See docs/commands/port-forward.md.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if on, _, _, _ := botEnabled(); on {
+			// A bot forwards one published service, for one command or for a while, and never
+			// through the legacy SSH tunnel (stage3b C4).
+			cmd.SilenceUsage = true
+			return runBotPortForwardCmd(cmd, args, device, pfFor)
+		}
+		if pfFor != 0 {
+			return usageErr("--for is a TeknoirBot's flag: a person's forward runs until Ctrl+C")
+		}
 		deviceName, mapping, err := parsePortForwardArgs(args, device)
 		if err != nil {
 			return err
@@ -262,4 +281,5 @@ func init() {
 	portForwardCmd.Flags().StringVar(&pfWGHubURL, "wg-hub-url", "",
 		"WireGuard: hub URL (default https://wg.<domain>, env TNCTL_WG_HUB)")
 	portForwardCmd.Flags().StringVarP(&targetAddr, "to", "t", "", "Legacy SSH tunnel only: target address on the device network (e.g. 127.0.0.1:80)")
+	portForwardCmd.Flags().DurationVar(&pfFor, "for", 0, "TeknoirBot only: forward for this long (1s to 10m) instead of for one command")
 }

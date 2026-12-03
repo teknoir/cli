@@ -30,6 +30,9 @@ func (p *op) validate() error {
 	if p.o.Council && !p.o.MCP {
 		return errors.New("--council needs --mcp")
 	}
+	if _, _, err := audienceView(p.o.Audience); err != nil {
+		return err
+	}
 	switch p.o.Scope {
 	case ScopeManaged:
 		if p.o.ManagedDir == "" {

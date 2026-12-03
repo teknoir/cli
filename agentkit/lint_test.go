@@ -5,6 +5,7 @@ package agentkit
 // heading outside a fenced code block.
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -19,6 +20,9 @@ import (
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
+
+	agentkitplugin "github.com/teknoir/cli/agentkit/internal/plugin"
+	render "github.com/teknoir/cli/pkg/agentkit"
 )
 
 // kitVersion is the version every skill's metadata.teknoir-kit-version must carry: the package's Version.
@@ -586,4 +590,426 @@ func relTo(base, target string) (string, error) {
 		return "", fmt.Errorf("%s is not below %s", target, base)
 	}
 	return strings.TrimPrefix(target, base+"/"), nil
+}
+
+// kitAudienceViews are the readers every kit markdown file is written for: a person's agent and a
+// TeknoirBot at each access level, device access on and off, and with root on its own computer.
+var kitAudienceViews = []struct {
+	name string
+	view render.View
+}{
+	{"person", render.View{Person: true}},
+	{"bot none", render.View{Level: "none"}},
+	{"bot read", render.View{Level: "read"}},
+	{"bot creator", render.View{Level: "creator"}},
+	{"bot creator with device access", render.View{Level: "creator", Device: true}},
+	{"bot creator with device access and root on its own computer", render.View{Level: "creator", Device: true, Host: true}},
+}
+
+// kitMarkdown is every markdown file whose passages may carry audience tags: the skills, and the
+// AGENTS.md snippet.
+func kitMarkdown(t *testing.T) []string {
+	t.Helper()
+	var files []string
+	err := fs.WalkDir(FS, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		switch {
+		case strings.HasSuffix(p, "/AGENTS.snippet.md") || p == "AGENTS.snippet.md":
+			files = append(files, p)
+		case strings.HasPrefix(p, "skills/") && strings.HasSuffix(p, ".md"):
+			files = append(files, p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		t.Fatal("the embedded kit has no markdown file to check")
+	}
+	sort.Strings(files)
+	return files
+}
+
+// TestKitTagsLint: every markdown file of the embedded kit carries well-formed audience tags.
+func TestKitTagsLint(t *testing.T) {
+	for _, name := range kitMarkdown(t) {
+		data, err := fs.ReadFile(FS, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := render.LintTags(data); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// TestKitRendersPerAudience: every kit markdown file renders for every reader the kit is written for
+// - a person's agent, and a TeknoirBot at each access level - and no tag line survives the render.
+func TestKitRendersPerAudience(t *testing.T) {
+	for _, name := range kitMarkdown(t) {
+		data, err := fs.ReadFile(FS, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, tc := range kitAudienceViews {
+			got, err := render.Render(data, tc.view)
+			if err != nil {
+				t.Errorf("%s for the %s view: %v", name, tc.name, err)
+				continue
+			}
+			if line := tagLine(got); line != "" {
+				t.Errorf("%s for the %s view: an unrendered tag line: %q", name, tc.name, line)
+			}
+		}
+	}
+}
+
+// tagLine returns the first line of text that is or looks like an audience tag outside a fenced code
+// block, or "" when there is none.
+func tagLine(text []byte) string {
+	inFence := false
+	for _, line := range strings.Split(string(text), "\n") {
+		s := strings.TrimSpace(line)
+		if _, ok := fenceStart(s); ok {
+			// Markdown allows mixed fence styles, but every block in the kit uses one character, so a
+			// plain toggle tracks the fences here.
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if strings.HasPrefix(s, "<!--") && strings.Contains(s, "for") {
+			return line
+		}
+	}
+	return ""
+}
+
+// fenceStart reports whether line opens or closes a fenced code block: three or more backticks or
+// tildes after optional spaces.
+func fenceStart(s string) (byte, bool) {
+	if len(s) < 3 || (s[0] != '`' && s[0] != '~') {
+		return 0, false
+	}
+	ch := s[0]
+	n := 0
+	for n < len(s) && s[n] == ch {
+		n++
+	}
+	return ch, n >= 3
+}
+
+// rendered reads the embedded kit file name and renders it for the view, failing the test on error.
+func rendered(t *testing.T, name string, view render.View) string {
+	t.Helper()
+	data, err := fs.ReadFile(FS, name)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	got, err := render.Render(data, view)
+	if err != nil {
+		t.Fatalf("%s for the %s view: %v", name, viewLabel(view), err)
+	}
+	return string(got)
+}
+
+// viewLabel names a view for a message.
+func viewLabel(view render.View) string {
+	switch {
+	case view.Person:
+		return "person"
+	case view.Device:
+		return "bot creator with device access"
+	case view.Level == "creator":
+		return "bot creator without device access"
+	default:
+		return "bot " + view.Level
+	}
+}
+
+// TestKitAudienceText checks that the passages tagged for one audience say what is true for it.
+func TestKitAudienceText(t *testing.T) {
+	person := render.View{Person: true}
+	none := render.View{Level: "none"}
+	read := render.View{Level: "read"}
+	nodevice := render.View{Level: "creator"}
+	device := render.View{Level: "creator", Device: true}
+
+	const kitSkills = "skills/"
+	platformSkill := kitSkills + "teknoir-platform/SKILL.md"
+	configSkill := kitSkills + "teknoir-config/SKILL.md"
+
+	t.Run("platform: device commands at Act as me with device access", func(t *testing.T) {
+		got := rendered(t, platformSkill, device)
+		for _, want := range []string{"## Device commands (Act as me)", "tnctl exec", "tnctl port-forward", "tnctl wg status"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the device view of %s does not contain %q", platformSkill, want)
+			}
+		}
+		i := strings.Index(got, "## Device commands (Act as me)")
+		if i < 0 {
+			t.Fatalf("the device view of %s has no device-command section", platformSkill)
+		}
+		for _, want := range []string{"tnctl exec", "--timeout", "10m", "--for", "tnctl approval wait", "tb-*", "&"} {
+			if !strings.Contains(got[i:], want) {
+				t.Errorf("the device-command section of %s does not contain %q", platformSkill, want)
+			}
+		}
+		for _, banned := range []string{"Device shells are not available to a bot", "which an agent never runs"} {
+			if strings.Contains(got, banned) {
+				t.Errorf("the device view of %s still says %q", platformSkill, banned)
+			}
+		}
+	})
+
+	t.Run("platform: the person still runs the device commands", func(t *testing.T) {
+		got := rendered(t, platformSkill, person)
+		for _, want := range []string{"tnctl ssh", "tnctl exec", "An agent never runs it: give the person the command."} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the person view of %s does not contain %q", platformSkill, want)
+			}
+		}
+		if strings.Contains(got, "## Device commands (Act as me)") {
+			t.Errorf("the person view of %s carries the bot's device-command section", platformSkill)
+		}
+	})
+
+	t.Run("platform: read points at Act as me", func(t *testing.T) {
+		got := rendered(t, platformSkill, read)
+		for _, want := range []string{"Act as me", "tnctl exec", "lets you run it"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the read view of %s does not contain %q", platformSkill, want)
+			}
+		}
+		if strings.Contains(got, "## Device commands (Act as me)") {
+			t.Errorf("the read view of %s carries the bot's device-command section", platformSkill)
+		}
+	})
+
+	t.Run("platform: nodevice says device access is not enabled", func(t *testing.T) {
+		got := rendered(t, platformSkill, nodevice)
+		if !strings.Contains(got, "not enabled on this platform yet") {
+			t.Errorf("the creator-without-device view of %s does not say device access is not enabled yet", platformSkill)
+		}
+	})
+
+	t.Run("nodevice wording in council and the AGENTS.md snippet", func(t *testing.T) {
+		for _, name := range []string{kitSkills + "teknoir-council/SKILL.md", "AGENTS.snippet.md"} {
+			if got := rendered(t, name, nodevice); !strings.Contains(got, "not enabled on this platform yet") {
+				t.Errorf("the creator-without-device view of %s does not say device access is not enabled yet", name)
+			}
+		}
+	})
+
+	t.Run("platform: off reads only what the person could run", func(t *testing.T) {
+		got := rendered(t, platformSkill, none)
+		for _, want := range []string{"you run no device command", "read only what the person could run"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the off view of %s does not contain %q", platformSkill, want)
+			}
+		}
+	})
+
+	t.Run("config: applied and ready at Act as me with device access", func(t *testing.T) {
+		got := rendered(t, configSkill, device)
+		if strings.Contains(got, "**refused**") {
+			t.Errorf("the device view of %s still refuses a wait level", configSkill)
+		}
+		if !strings.Contains(got, "--wait=applied") {
+			t.Errorf("the device view of %s does not name --wait=applied", configSkill)
+		}
+	})
+
+	t.Run("config: applied and ready refused at Read only", func(t *testing.T) {
+		got := rendered(t, configSkill, read)
+		if !strings.Contains(got, "**refused**") {
+			t.Errorf("the read view of %s does not call a wait level refused", configSkill)
+		}
+	})
+}
+
+// TestPluginTreeInSync: plugin/teknoir must be the kit as the person sees it, byte for byte, with the
+// same modes. The marketplace serves that tree, so a plugin install reads the rendered kit; an edit
+// to the kit without regenerating the tree would show every audience's blocks at once.
+func TestPluginTreeInSync(t *testing.T) {
+	const (
+		rel = "../plugin/teknoir"
+		fix = "run go run ./agentkit/internal/genplugin"
+	)
+	want, err := agentkitplugin.Build(FS)
+	if err != nil {
+		t.Fatalf("build the plugin tree: %v", err)
+	}
+	got := map[string]fs.FileInfo{}
+	err = filepath.WalkDir(rel, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		name, err := filepath.Rel(rel, p)
+		if err != nil {
+			return err
+		}
+		got[filepath.ToSlash(name)] = info
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("%s: %v: %s", rel, err, fix)
+	}
+	for name, f := range want {
+		info, ok := got[name]
+		if !ok {
+			t.Errorf("%s: missing from %s: %s", name, rel, fix)
+			continue
+		}
+		if info.Mode().Perm() != f.Mode {
+			t.Errorf("%s: mode %v, the kit installs it %v: %s", name, info.Mode().Perm(), f.Mode, fix)
+		}
+		data, err := os.ReadFile(filepath.Join(rel, filepath.FromSlash(name)))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if !bytes.Equal(data, f.Data) {
+			t.Errorf("%s: differs from the kit rendered for the person: %s", name, fix)
+		}
+	}
+	for name := range got {
+		if _, ok := want[name]; !ok {
+			t.Errorf("%s: not in the kit: %s", name, fix)
+		}
+	}
+}
+
+// platformQuotes are the sentences a guide may quote that the platform says, not tnctl: their text
+// lives in Backstage and wg-hub, so the Go sources of this repo cannot carry them.
+var platformQuotes = map[string]string{
+	"A TeknoirBot may not use this endpoint.":                                "a Backstage bot route's 403 (device_backend)",
+	"The Shell of <robot> is off. Ask a person to turn it on in the portal.": "the fleet API's terminal_off answer",
+	"This would make the <robot>'s Device N KiB. At most 1228 KiB (1.2 MiB) fits, because the cluster stores a Device in at most 1.5 MiB. Remove something first.": "Backstage's config size check",
+	"valuesContent is too large (N characters, at most 65536).": "Backstage's config size check",
+	"The note can be at most 512 characters.":                   "Backstage's note check",
+}
+
+// refusalMarkers mark a quoted sentence as a tnctl refusal rather than an example or a description.
+var refusalMarkers = []string{
+	"is not available to", "cannot run", "run only inside", "at most", "is off", "needs a device shell", "not enabled",
+}
+
+// TestSkillRefusalQuotesExist: a guide that quotes a tnctl refusal must quote one tnctl still prints.
+// A sentence that lives only in a guide is drift: a model told to match on it will not recognise the
+// real refusal. A quote written `"<command>" is not available …` is checked from its first sentence
+// after the command (the command itself is `%q` in the Go source).
+func TestSkillRefusalQuotesExist(t *testing.T) {
+	names := kitMarkdown(t)
+	if len(names) == 0 {
+		t.Skip("no skills/ next to the test")
+	}
+	src, err := goSources("..")
+	if err != nil {
+		t.Fatalf("read the Go sources: %v", err)
+	}
+	for _, name := range names {
+		data, err := fs.ReadFile(FS, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, quote := range quotedRefusals(string(data)) {
+			if _, ok := platformQuotes[quote]; ok {
+				continue
+			}
+			if !quotedSentenceIn(quote, src) {
+				t.Errorf("%s quotes %q, which no Go source prints: quote the real refusal, or describe the exit code only", name, quote)
+			}
+		}
+	}
+}
+
+// quotedRefusals is every single-line code span of a markdown text that is a whole sentence naming a
+// refusal, outside a fenced code block. A sentence ends with "." and carries one of refusalMarkers.
+func quotedRefusals(text string) []string {
+	var out []string
+	inFence := false
+	for _, line := range strings.Split(text, "\n") {
+		if _, ok := fenceStart(strings.TrimSpace(line)); ok {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		for _, loc := range codeSpan.FindAllStringSubmatchIndex(line, -1) {
+			s := line[loc[2]:loc[3]]
+			// A whole sentence: it ends with a full stop, inside the span or right after it.
+			if len(s) < 24 || (!strings.HasSuffix(s, ".") && !strings.HasPrefix(line[loc[1]:], ".")) {
+				continue
+			}
+			for _, marker := range refusalMarkers {
+				if strings.Contains(s, marker) {
+					out = append(out, s)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+// codeSpan matches one inline code span of a line.
+var codeSpan = regexp.MustCompile("`([^`\\n]+)`")
+
+// quotedSentenceIn reports whether the sentence of quote is in src: the quote as it is, or the part
+// after its last double quote (a quote that begins with the command, which the source writes as %q).
+func quotedSentenceIn(quote, src string) bool {
+	flat := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	src = flat(src)
+	cands := []string{quote}
+	if i := strings.LastIndex(quote, `"`); i >= 0 {
+		cands = append(cands, quote[i+1:])
+	}
+	for _, c := range cands {
+		if c = strings.TrimSpace(c); len(c) >= 24 && strings.Contains(src, flat(c)) {
+			return true
+		}
+	}
+	return false
+}
+
+// goSources is every non-test Go file of the module, joined: what the tnctl binary can print.
+func goSources(root string) (string, error) {
+	var b strings.Builder
+	for _, dir := range []string{"cmd", "pkg"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+				return nil
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			b.Write(data)
+			b.WriteByte('\n')
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	return b.String(), nil
 }

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"strings"
 
@@ -21,6 +22,13 @@ const (
 	// manage the bot itself.
 	envBotTurn  = "TEKNOIRBOT_TURN"
 	envBotClaim = "TEKNOIRBOT_CLAIM"
+	// envBotDeviceGrant carries a device grant (tbg_…) from a command that passed the device check
+	// to the ssh and wg-proxy children it starts. It is never given to anything else, and never
+	// forwarded to the device.
+	envBotDeviceGrant = "TEKNOIRBOT_DEVICE_GRANT"
+	// envActReport is the path the council daemon gives a turn's tnctl: after each device check,
+	// tnctl writes what was decided there so the daemon can tell a read from a change.
+	envActReport = "TNCTL_ACT_REPORT"
 )
 
 // botEnabled reports whether this tnctl runs in bot mode, and its settings: the bot API's base, the
@@ -82,40 +90,61 @@ func checkBotNamespace(want string) error {
 	return nil
 }
 
-// botNoDeviceShell is the refusal of a device shell in bot mode: --wait=applied and --wait=ready need
-// one, --wait=published does not. flag is the flag the level came from (--wait, or --for of config
-// wait) and is named in the message; level is the wait mode the caller knows, "" when it has none.
-func botNoDeviceShell(flag string, level waitLevel) error {
-	if level == "" {
-		return newErr(codeAuth, "a TeknoirBot cannot run commands on devices: %s=applied and %s=ready need a device shell; use %s=published", flag, flag, flag)
-	}
-	return newErr(codeAuth, "a TeknoirBot cannot run commands on devices: %s=%s needs a device shell; use %s=published", flag, level, flag)
+// deviceTurn is the turn and claim of the council turn this tnctl runs in. Both are required for
+// every device command: outside a turn a bot may reach no device.
+func deviceTurn() (turn, claim string, ok bool) {
+	turn = strings.TrimSpace(os.Getenv(envBotTurn))
+	claim = strings.TrimSpace(os.Getenv(envBotClaim))
+	return turn, claim, turn != "" && claim != ""
 }
 
-// botRefused are the commands a TeknoirBot may not run, matched on the command path ("wg status") and
-// every path below it. They open tunnels, hold device logins or change what this computer is.
+// deviceOutsideTurn is the refusal of a device command outside a council turn: exit 2, before any
+// call. The daemon sets the turn and the claim; a person's shell sets neither.
+func deviceOutsideTurn() error {
+	if _, _, ok := deviceTurn(); ok {
+		return nil
+	}
+	return usageErr("device commands run only inside a council turn")
+}
+
+// deviceInTurn reports whether this tnctl runs inside a council turn, with both the turn and the
+// claim: the daemon sets them together.
+func deviceInTurn() bool {
+	_, _, ok := deviceTurn()
+	return ok
+}
+
+// botShellErr reports whether err is a *cliError from a bot's device shell. In bot mode that shell
+// is a device check, and its answer (a refusal, a pending approval, a wait) is a *cliError with its
+// own exit code and text: that answer is the command's, and wrapping it as "cannot check the robot"
+// would hide it. A person's ssh failures keep the WireGuard hint.
+func botShellErr(err error) bool {
+	if on, _, _, _ := botEnabled(); !on {
+		return false
+	}
+	var ce *cliError
+	return errors.As(err, &ce)
+}
+
+// botRefused are the commands a TeknoirBot may not run, matched on the command path's first word.
+// They hold device logins, open tunnels no grant covers, or change what this computer is. The
+// device commands (exec, logs, config --wait, wg status, port-forward, ansible, ansible-playbook)
+// are handled in botPreRun, since only part of those groups is open to a bot.
 var botRefused = map[string]bool{
-	"login":             true,
-	"ssh":               true,
-	"exec":              true,
-	"logs":              true,
-	"port-forward":      true,
-	"socks-proxy":       true,
-	"wg":                true,
-	"wg-proxy":          true,
-	"ansible":           true,
-	"ansible-playbook":  true,
-	"ansible-inventory": true,
-	"bootstrap":         true,
-	"add":               true,
-	"domain":            true,
-	"chat":              true,
+	"login":       true,
+	"ssh":         true,
+	"socks-proxy": true,
+	"bootstrap":   true,
+	"add":         true,
+	"domain":      true,
+	"chat":        true,
 }
 
 // botRefusedText is the refusal's own text, for the commands whose reason is not a tunnel or a device
 // login. Every other refused command gets botRefusedError's.
 var botRefusedText = map[string]string{
 	"chat": `"tnctl chat" is not available to a TeknoirBot: a bot does not use the person chat.`,
+	"ssh":  `"tnctl ssh" is not available to a TeknoirBot: a bot has no terminal: use tnctl exec <device> -- <command>.`,
 }
 
 // botRefusedError is the refusal of such a command: exit code 6, the same as "not allowed". The
@@ -125,7 +154,7 @@ func botRefusedError(path string) error {
 	if text, ok := botRefusedText[first]; ok {
 		return newErr(codeAuth, "%s", text)
 	}
-	return newErr(codeAuth, "%q is not available to a TeknoirBot: it cannot open tunnels or hold device logins. For logs use \"tnctl inspect logs\".", "tnctl "+path)
+	return newErr(codeAuth, "%q is not available to a TeknoirBot: it cannot open tunnels or hold device logins.", "tnctl "+path)
 }
 
 // botRefusedCouncil is the refusal of a council command a TeknoirBot may not run. Every person's
@@ -200,6 +229,27 @@ func botPreRun(cmd *cobra.Command, args []string) error {
 		// The refusal is the whole answer: no usage text after it.
 		cmd.SilenceUsage = true
 		return botRefusedError(path)
+	}
+	// "tnctl wg" holds one command a bot may run: wg status, through the device check. The rest
+	// (init, peer, enroll, …) open tunnels no grant covers. "tnctl wg-proxy" is a bot's own child,
+	// started by ssh with a device grant in its environment; run by hand it has none.
+	if first == "wg" && path != "wg status" {
+		cmd.SilenceUsage = true
+		return botRefusedError(first)
+	}
+	if first == "wg-proxy" {
+		if strings.TrimSpace(os.Getenv(envBotDeviceGrant)) == "" {
+			cmd.SilenceUsage = true
+			return newErr(codeAuth, "tnctl wg-proxy needs a device grant in bot mode; tnctl starts it itself from a device command")
+		}
+	}
+	// "tnctl ansible-inventory" is the inventory shim a bot's ansible run starts: it reads only the
+	// run's inventory file, and only with the run's device grant.
+	if first == "ansible-inventory" {
+		if strings.TrimSpace(os.Getenv(envBotDeviceGrant)) == "" {
+			cmd.SilenceUsage = true
+			return newErr(codeAuth, "tnctl ansible-inventory needs a device grant in bot mode; tnctl starts it itself from a device command")
+		}
 	}
 	// A bot runs "tnctl council serve" and nothing else of the council (the host agent runs without a
 	// key, so never in bot mode): the group's own help is harmless, every other subcommand is a person's.

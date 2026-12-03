@@ -378,10 +378,24 @@ var ansibleInventoryCmd = &cobra.Command{
 	Long: `Ansible dynamic inventory script protocol: prints JSON on stdout.
 Use it through 'tnctl ansible' / 'tnctl ansible-playbook', or as an inventory
 executable. See docs/commands/ansible.md.`,
-	Args:          cobra.NoArgs,
+	Args: func(cmd *cobra.Command, args []string) error {
+		if on, _, _, _ := botEnabled(); on {
+			// The bot's shim reads its own flags only.
+			return nil
+		}
+		if len(args) > 0 {
+			return usageErr("ansible-inventory takes no arguments: use --list or --host <name>")
+		}
+		return nil
+	},
 	SilenceUsage:  true,
 	SilenceErrors: false,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if on, _, _, _ := botEnabled(); on {
+			// A bot's ansible run starts this shim with its grant: it reads only the run's own
+			// inventory, never the fleet.
+			return runBotAnsibleInventory(cmd)
+		}
 		if ansibleList == (ansibleHost != "") {
 			return fmt.Errorf("exactly one of --list or --host is required")
 		}

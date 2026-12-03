@@ -3,7 +3,7 @@ name: teknoir-k3s-apps
 description: Build and run your own apps on a TeknoirBot computer. It covers the inner k3s, the apps namespace and its admission rules, buildctl to the bot builder, the bot registry, Deployments and Services, checking an app from the council pod, and cleanup. Use when asked to build an image, write a Dockerfile, deploy, run, restart, scale or debug an app inside a TeknoirBot, or to view a service on the bot computer. For a robot configuration use teknoir-config; for device telemetry use teknoir-mqtt-streams.
 license: Apache-2.0
 metadata:
-  teknoir-kit-version: "0.4.0"
+  teknoir-kit-version: "0.5.0"
 ---
 
 # Apps on a TeknoirBot's computer
@@ -174,6 +174,13 @@ to this section, not an error to fix. `tnctl port-forward <device> 8080:<service
 one of the device's Tunneling services (`tnctl port-forward <device>` lists them); a newly added
 app is reachable this way only once it is declared as one of them.
 
+<!-- for: device -->
+At Act as me with device access you run these yourself: `--wait=applied` and `tnctl config wait --for
+applied|ready` read the robot over a device shell, and `tnctl port-forward <device> <service-id> --
+<command>` runs the command with the tunnel open on `127.0.0.1` (closed after, or with `--for <dur>`
+of at most `10m`).
+<!-- /for -->
+
 ## Hazards and the errors you will see
 
 | Symptom | Cause | Fix |
@@ -209,8 +216,21 @@ app is reachable this way only once it is declared as one of them.
 ## Bot mode
 
 In bot mode (`tnctl whoami -o json` reports `"mode":"bot"`) this skill is the main way to run
-anything: the bot has no shell on a device and no `ssh`, `exec` or `port-forward` over Tunneling.
-Everything above applies to the bot's own computer, and only there.
+anything on the bot's own computer.
+<!-- for: device -->
+At Act as me with device access the bot also has a device shell: `tnctl exec`, `tnctl logs` and
+`tnctl port-forward` reach another device, with risky commands waiting for the person's OK (skill
+`teknoir-platform`). Everything else in this skill applies to the bot's own computer only.
+<!-- /for -->
+<!-- for: none, read, nodevice, devicelead -->
+You have no shell on a device and no `ssh`, `exec` or `port-forward` over Tunneling. Everything
+else in this skill applies to the bot's own computer only.
+<!-- /for -->
+<!-- for: person -->
+Without device access the bot has no shell on a device and no `ssh`, `exec` or `port-forward` over
+Tunneling; at Act as me with device access it runs `exec`, `logs` and `port-forward` itself. Everything
+else in this skill applies to the bot's own computer only.
+<!-- /for -->
 
 - `kubectl` and `buildctl` are the bot's tools on its own VM; they do not reach another device.
 - The agent's role, the builder and the registry come with the agent: the platform adds them to

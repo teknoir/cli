@@ -6,10 +6,10 @@ agent to operate Teknoir devices and robots, the guard hook and the registration
 that installs it.
 
 ```bash
-tnctl agent install [--agent claude|codex|opencode|all] [--user|--project|--managed DIR]
+tnctl agent install [--agent claude|codex|opencode|all] [--audience A] [--user|--project|--managed DIR]
                     [--mcp] [--council] [--hooks] [--agents-md] [--dry-run] [--force]
-tnctl agent list [--agent ...] [--check] [--user|--project|--managed DIR]
-tnctl agent uninstall [--agent ...] [--user|--project|--managed DIR] [--mcp] [--hooks] [--agents-md]
+tnctl agent list [--agent ...] [--check] [--audience A] [--user|--project|--managed DIR]
+tnctl agent uninstall [--agent ...] [--audience A] [--user|--project|--managed DIR] [--mcp] [--hooks] [--agents-md]
 ```
 
 The kit works with your own `tnctl` rights: an agent sees what you see, in the teamspace your `tnctl`
@@ -52,6 +52,14 @@ tnctl agent install --project --agent claude --mcp --agents-md   # in this repos
 
 With no `--agent` every agent is installed for, in the user scope.
 
+- `--audience` is who reads the kit: `person` (the default), `bot-none`, `bot-read`, `bot-creator`,
+  `bot-creator-device`, or `raw` for the kit's bytes exactly as embedded. A guide marks a passage for some
+  readers with a `<!-- for: person, bot -->` line and closes it with `<!-- /for -->`; the install renders
+  every `.md` file of the kit (the `AGENTS.md` snippet too) for the audience and removes the tag lines;
+  `raw` installs them as they are. `agent list --audience A` checks an install against that audience's rendering, so an
+  install made for a TeknoirBot's level reports in sync only for the audience it was installed with, and
+  `agent uninstall --audience A` prints a section it cannot remove as that reader's rendering of it. The
+  kit as embedded carries no tags, so every audience installs the same bytes today.
 - `--mcp` registers the read-only `teknoir` MCP server ([`tnctl mcp`](mcp.md)) in the agent's config
   file, merging into what is there: every other server and key survives. A `teknoir` entry that differs is kept and
   warned about unless `--force` replaces it. Codex starts an MCP server with a cleared environment, so the
@@ -142,7 +150,7 @@ skills, or guard, are not there fails too. CI and the TeknoirBot image test use 
 
 ```bash
 tnctl agent uninstall --agent claude --mcp --hooks
-tnctl agent uninstall --project --mcp --agents-md
+tnctl agent uninstall --project --mcp --agents-md --audience bot-read
 ```
 
 Deletes exactly the files the manifests record, while they still match (a file you changed is kept and
@@ -164,8 +172,9 @@ Claude Code can also take the kit as a plugin, from the repository:
 /plugin install teknoir@teknoir-agent-kit
 ```
 
-The plugin has no hook: a hook that sees every command is installed only with `tnctl agent install
---hooks`.
+The plugin is `plugin/teknoir/`, the kit rendered for the person view and generated from `agentkit/`
+(`go run ./agentkit/internal/genplugin`). The plugin has no hook: a hook that sees every command is
+installed only with `tnctl agent install --hooks`.
 
 ## Output and exit codes
 
