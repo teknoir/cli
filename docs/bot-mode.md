@@ -94,12 +94,18 @@ the platform to sign each SSH login (`tnctl wg status` shows whether the tunnel 
   time is up. Without `--` or `--for` it exits 2. `ssh` (service `ssh` or `22`), `--to`, the legacy
   `local-port:host:port` form and `--port` are refused: a bot reaches ssh through `tnctl exec`.
 - `tnctl ansible …` / `tnctl ansible-playbook …` run against the devices the namespace lists, with one device check
-  for the whole run: `--list-hosts` first (with the namespace's device names and no login), then one grant for
-  every selected device, then the play. A run is capped at 10m. The argv may not set its own connection, user,
-  key or inventory: `-c/--connection`, `-i/--inventory`, `-u/--user`, `--private-key`, `--key-file`,
-  `--ssh-common-args`, `--ssh-extra-args`, `--scp-extra-args`, `--sftp-extra-args`, `--become-method`,
-  `-M/--module-path`, and any `-e/--extra-vars` that sets a top-level `ansible_*` variable (the `k=v` form,
-  inline JSON/YAML, and `@file`, which is read) are refused with exit 2. An argv that selects no device exits 3
+  for the whole run: `--list-hosts` first (with the namespace's device names and no login; the bot's own `tb-*`
+  computer is never one), then one grant for every selected device, then the play. A run is capped at 10m. The argv
+  may not set its own connection, user, key, inventory or playbook directory: `-i/--inventory/--inventory-file`,
+  `-c/--connection`, `-u/--user`, `--private-key/--key-file`, `--ssh-common-args`, `--ssh-extra-args`,
+  `--scp-extra-args`, `--sftp-extra-args`, `--become-method`, `-M/--module-path`, `--playbook-dir`,
+  `--connection-password-file/--conn-pass-file` and `-k/--ask-pass` are refused with exit 2, and so is any
+  `-e/--extra-vars` that sets a top-level `ansible_*` variable (the `k=v` form, inline JSON/YAML, and `@file`,
+  which is read). In bot mode every long option is spelled in full: a prefix (`--priv`, `--extra`) or an unknown
+  option (`--foo`) is refused with exit 2, and `-e=VALUE` is read as argparse reads it. ansible's configuration is
+  pinned too: every inherited `ANSIBLE_*` variable is dropped except a few benign ones, `ANSIBLE_CONFIG` is the
+  run's own `[defaults]`-only file, and each host pins `ansible_connection: ssh`. An argv that selects no device
+  exits 3
   (`no device matches`), and so does a device with no usable login. `ansible` exiting 8 (a host was unreachable
   or failed) is exit 1 with `ansible exited 8 (a host was unreachable or failed)`; its 6, 9, 10 and 11 are exit 1
   too (`the command itself exited N`), since those codes are tnctl's own. A risky play (one that runs as root, or

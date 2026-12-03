@@ -65,8 +65,11 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 	if err := deviceOutsideTurn(); err != nil {
 		return err
 	}
+	// A signal to tnctl ends the context, so every deferred cleanup (the tool, the agent, the
+	// masters, the run's directory) still runs.
+	ctx, stop := signalContext(cmd.Context())
+	defer stop()
 	sweepBotTmpDirs()
-	ctx := cmd.Context()
 	bin, err := exec.LookPath(tool)
 	if err != nil {
 		return fmt.Errorf("%s is not installed or not in PATH (install Ansible, e.g. 'pipx install ansible-core')", tool)
@@ -99,6 +102,9 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 		return newErr(codeError, "cannot create the run's temporary directory: %s", oneLine(err.Error()))
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
+	if err := writeBotAnsibleConfig(dir); err != nil {
+		return err
+	}
 
 	hosts, err := botAnsibleListHosts(ctx, fl, bin, dir, args, cmd.ErrOrStderr())
 	if err != nil {
@@ -117,6 +123,10 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 	tail := &tailWriter{}
 	out := io.MultiWriter(cmd.OutOrStdout(), tail)
 	errOut := io.MultiWriter(cmd.ErrOrStderr(), tail)
+	// The run's directory stays live while the person decides: every approval poll moves its mtime,
+	// so the stale sweep never removes a run that is waiting.
+	fl.OnApprovalPoll = botAnsiblePollHook(dir)
+	defer func() { fl.OnApprovalPoll = nil }()
 	return runDeviceChecked(ctx, fl, req, func(grant string) error {
 		return botAnsibleRun(ctx, botAnsibleRunInput{
 			fleet: fl, grant: grant, tool: tool, bin: bin, dir: dir,
@@ -124,6 +134,16 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 			stdin: cmd.InOrStdin(), stdout: out, stderr: errOut,
 		})
 	}, tail)
+}
+
+// botAnsiblePollHook is the confirm loop's poll hook of an ansible run: it moves the run
+// directory's mtime, so the stale sweep (botTmpMaxAge) never removes a run that is waiting for the
+// person's OK.
+func botAnsiblePollHook(dir string) func() {
+	return func() {
+		now := time.Now()
+		_ = os.Chtimes(dir, now, now)
+	}
 }
 
 // botAnsibleListHosts is the listing phase: every device of the bot's namespace goes into
@@ -136,7 +156,8 @@ func botAnsibleListHosts(ctx context.Context, fl *api.Fleet, bin, dir string, ar
 	}
 	hosts := map[string]any{}
 	for _, d := range deviceList {
-		if d.Name != "" {
+		// A bot's own computer is never a target, so no argv can select it with hosts: all.
+		if d.Name != "" && !strings.HasPrefix(d.Name, botComputerPrefix) {
 			hosts[d.Name] = map[string]any{}
 		}
 	}
@@ -151,7 +172,7 @@ func botAnsibleListHosts(ctx context.Context, fl *api.Fleet, bin, dir string, ar
 	lctx, cancel := context.WithTimeout(ctx, ansibleListTimeout)
 	defer cancel()
 	c := exec.CommandContext(lctx, bin, append([]string{"-i", hostsPath, "--list-hosts"}, args...)...)
-	c.Env = botAnsibleEnv("")
+	c.Env = botAnsibleEnv("", botAnsibleConfigPath(dir))
 	var buf bytes.Buffer
 	c.Stdout, c.Stderr = &buf, &buf
 	err = c.Run()
@@ -159,14 +180,24 @@ func botAnsibleListHosts(ctx context.Context, fl *api.Fleet, bin, dir string, ar
 	if buf.Len() > 0 {
 		_, _ = io.Copy(stderr, &buf)
 	}
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return nil, &exitError{code: ee.ExitCode()}
-		}
+	if err == nil {
+		return listed, nil
+	}
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
 		return nil, newErr(codeError, "cannot run %s --list-hosts: %s", filepath.Base(bin), oneLine(err.Error()))
 	}
-	return listed, nil
+	switch {
+	case lctx.Err() == context.DeadlineExceeded && ctx.Err() == nil:
+		// The listing has its own time limit, shorter than the run's.
+		return nil, timedOut(ansibleListTimeout)
+	case ctx.Err() != nil:
+		// tnctl itself was stopped: the listing's own status is not the answer.
+		return nil, interrupted()
+	case ee.ExitCode() < 0:
+		return nil, newErr(codeError, "%s --list-hosts was stopped by a signal", filepath.Base(bin))
+	}
+	return nil, botAnsibleExitCode(ee.ExitCode())
 }
 
 // listHostsBlock matches the "hosts (N):" line of ansible's --list-hosts output, capturing its
@@ -213,9 +244,7 @@ func botAnsibleRoot(args []string, playbook []byte) bool {
 	root := false
 	_, _ = walkAnsibleArgs(args, func(name, _ string, short bool) error {
 		switch name {
-		case "b", "K":
-			root = true
-		case "become", "become-user":
+		case "become", "become-user", "ask-become-pass", "become-password-file":
 			root = true
 		}
 		return nil
@@ -232,27 +261,98 @@ func ansibleMainPlaybook(args []string) string {
 	return pos[0]
 }
 
-// ansibleValueShort are the short flags that take a value: their value is one word, attached or
-// the next argument, and is never read as a flag of its own.
-var ansibleValueShort = map[byte]bool{
-	'a': true, 'B': true, 'c': true, 'e': true, 'f': true, 'i': true,
-	'l': true, 'M': true, 'm': true, 'P': true, 't': true, 'T': true, 'u': true,
+// botComputerPrefix is the name prefix of a TeknoirBot's own computer. A bot computer is never a
+// device target (contract 1.3), so the listing inventory leaves it out.
+const botComputerPrefix = "tb-"
+
+// ansibleLongOpts is ansible's and ansible-playbook's whole long option list, every spelling and
+// alias, mapped to its canonical name (ansible-core 2.18.20 and 2.21.5; an option only one version
+// has is in it too). It is an exact allowlist, not a prefix match: ansible's argparse accepts any
+// unique prefix (--priv is --private-key), so a bot refuses everything a prefix could stand for.
+var ansibleLongOpts = map[string]string{
+	"help":                     "help",
+	"version":                  "version",
+	"verbose":                  "verbose",
+	"become":                   "become",
+	"become-method":            "become-method",
+	"become-user":              "become-user",
+	"ask-become-pass":          "ask-become-pass",
+	"become-password-file":     "become-password-file",
+	"become-pass-file":         "become-password-file",
+	"inventory":                "inventory",
+	"inventory-file":           "inventory",
+	"list-hosts":               "list-hosts",
+	"limit":                    "limit",
+	"flush-cache":              "flush-cache",
+	"poll":                     "poll",
+	"background":               "background",
+	"one-line":                 "one-line",
+	"tree":                     "tree",
+	"private-key":              "private-key",
+	"key-file":                 "private-key",
+	"user":                     "user",
+	"connection":               "connection",
+	"timeout":                  "timeout",
+	"ssh-common-args":          "ssh-common-args",
+	"sftp-extra-args":          "sftp-extra-args",
+	"scp-extra-args":           "scp-extra-args",
+	"ssh-extra-args":           "ssh-extra-args",
+	"ask-pass":                 "ask-pass",
+	"connection-password-file": "connection-password-file",
+	"conn-pass-file":           "connection-password-file",
+	"check":                    "check",
+	"diff":                     "diff",
+	"extra-vars":               "extra-vars",
+	"vault-id":                 "vault-id",
+	"ask-vault-password":       "ask-vault-password",
+	"ask-vault-pass":           "ask-vault-password",
+	"vault-password-file":      "vault-password-file",
+	"vault-pass-file":          "vault-password-file",
+	"forks":                    "forks",
+	"module-path":              "module-path",
+	"playbook-dir":             "playbook-dir",
+	"task-timeout":             "task-timeout",
+	"args":                     "args",
+	"module-name":              "module-name",
+	"force-handlers":           "force-handlers",
+	"tags":                     "tags",
+	"skip-tags":                "skip-tags",
+	"syntax-check":             "syntax-check",
+	"list-tasks":               "list-tasks",
+	"list-tags":                "list-tags",
+	"step":                     "step",
+	"start-at-task":            "start-at-task",
 }
 
-// ansibleValueLong are the long flags that take a value.
-var ansibleValueLong = map[string]bool{
-	"args": true, "background": true, "become-method": true, "become-user": true,
-	"connection": true, "connection-password-file": true, "extra-vars": true, "forks": true,
-	"inventory": true, "key-file": true, "limit": true, "module-name": true, "module-path": true,
-	"new-vault-id": true, "new-vault-password-file": true, "playbook-dir": true, "poll": true,
-	"private-key": true, "scp-extra-args": true, "sftp-extra-args": true, "ssh-common-args": true,
-	"ssh-extra-args": true, "start-at-task": true, "tags": true, "timeout": true, "tree": true,
-	"user": true, "vault-id": true, "vault-password-file": true,
+// ansibleLongValue are the canonical long options that take a value.
+var ansibleLongValue = map[string]bool{
+	"become-method": true, "become-user": true, "become-password-file": true,
+	"inventory": true, "limit": true, "poll": true, "background": true, "tree": true,
+	"private-key": true, "user": true, "connection": true, "timeout": true,
+	"ssh-common-args": true, "sftp-extra-args": true, "scp-extra-args": true,
+	"ssh-extra-args": true, "connection-password-file": true, "extra-vars": true,
+	"vault-id": true, "vault-password-file": true, "forks": true, "module-path": true,
+	"playbook-dir": true, "task-timeout": true, "args": true, "module-name": true,
+	"tags": true, "skip-tags": true, "start-at-task": true,
+}
+
+// ansibleShortOpts are ansible's and ansible-playbook's short options, each mapped to its long
+// canonical name. Two spellings share a letter (-t is --tree for ansible and --tags for
+// ansible-playbook); both take a value and neither is refused, so one entry serves both.
+var ansibleShortOpts = map[byte]string{
+	'h': "help", 'v': "verbose", 'b': "become", 'K': "ask-become-pass",
+	'i': "inventory", 'l': "limit", 'P': "poll", 'B': "background", 'o': "one-line",
+	't': "tags", 'u': "user", 'c': "connection", 'T': "timeout", 'k': "ask-pass",
+	'C': "check", 'D': "diff", 'e': "extra-vars", 'J': "ask-vault-password",
+	'f': "forks", 'M': "module-path", 'a': "args", 'm': "module-name",
 }
 
 // walkAnsibleArgs visits every flag of an ansible argv, in every spelling (--name=value, --name
-// value, -x, -xvalue, clusters of short flags), and returns the positional arguments in order. The
-// value of a flag is never visited, so "-a 'echo -i'" is one value, not an -i.
+// value, -x, -xvalue, -e=value, clusters of short flags), and returns the positional arguments in
+// order. A long option is visited under its canonical name; a spelling ansible's parser would
+// accept but this table does not know (a prefix, or an unknown option) is a usage error, and so is
+// a short flag it does not know. The value of a flag is never visited, so "-a 'echo -i'" is one
+// value, not an -i.
 func walkAnsibleArgs(args []string, visit func(name, value string, short bool) error) ([]string, error) {
 	var pos []string
 	for i := 0; i < len(args); i++ {
@@ -262,31 +362,44 @@ func walkAnsibleArgs(args []string, visit func(name, value string, short bool) e
 			return append(pos, args[i+1:]...), nil
 		case strings.HasPrefix(a, "--"):
 			name, val, hasVal := strings.Cut(a[2:], "=")
-			if !hasVal && ansibleValueLong[name] && i+1 < len(args) {
+			canonical, ok := ansibleLongOpts[name]
+			if !ok {
+				return nil, usageErr("use the full option name: --%s is not one tnctl knows", name)
+			}
+			if !hasVal && ansibleLongValue[canonical] && i+1 < len(args) {
 				val = args[i+1]
 				i++
 			}
-			if err := visit(name, val, false); err != nil {
+			if err := visit(canonical, val, false); err != nil {
 				return nil, err
 			}
 		case len(a) > 1 && a[0] == '-':
 			cluster := a[1:]
 			for j := 0; j < len(cluster); j++ {
-				c := cluster[j]
-				if ansibleValueShort[c] {
-					val := cluster[j+1:]
-					if val == "" && i+1 < len(args) {
-						val = args[i+1]
-						i++
-					}
-					if err := visit(string(c), val, true); err != nil {
+				canonical, ok := ansibleShortOpts[cluster[j]]
+				if !ok {
+					return nil, usageErr("-%c is not an option tnctl knows for a TeknoirBot", cluster[j])
+				}
+				if !ansibleLongValue[canonical] {
+					if err := visit(canonical, "", true); err != nil {
 						return nil, err
 					}
-					break
+					continue
 				}
-				if err := visit(string(c), "", true); err != nil {
+				// A value-taking flag's value is the rest of the cluster or the next argument. An
+				// attached value's one leading "=" is dropped, as argparse does: -e=x and -e x are
+				// the same, and so is -ve=x.
+				var val string
+				if j+1 < len(cluster) {
+					val = strings.TrimPrefix(cluster[j+1:], "=")
+				} else if i+1 < len(args) {
+					val = args[i+1]
+					i++
+				}
+				if err := visit(canonical, val, true); err != nil {
 					return nil, err
 				}
+				break
 			}
 		default:
 			pos = append(pos, a)
@@ -295,34 +408,33 @@ func walkAnsibleArgs(args []string, visit func(name, value string, short bool) e
 	return pos, nil
 }
 
-// botAnsibleRefused are the flags a bot's ansible argv may not carry, mapped to the spelling in the
-// refusal: they would replace the device login, the connection or the transport the platform gives
-// it (contract 1.3). A short flag's name is its one letter, a long flag's its name without "--".
+// botAnsibleRefused are the canonical flags a bot's ansible argv may not carry, mapped to the
+// spelling in the refusal: they would replace the device login, the connection, the transport or
+// the playbook directory the platform gives it (contract 1.3).
 var botAnsibleRefused = map[string]string{
-	"c":               "--connection",
-	"connection":      "--connection",
-	"i":               "--inventory",
-	"inventory":       "--inventory",
-	"u":               "--user",
-	"user":            "--user",
-	"private-key":     "--private-key",
-	"key-file":        "--key-file",
-	"ssh-common-args": "--ssh-common-args",
-	"ssh-extra-args":  "--ssh-extra-args",
-	"scp-extra-args":  "--scp-extra-args",
-	"sftp-extra-args": "--sftp-extra-args",
-	"become-method":   "--become-method",
-	"M":               "--module-path",
-	"module-path":     "--module-path",
+	"inventory":                "--inventory",
+	"connection":               "--connection",
+	"user":                     "--user",
+	"private-key":              "--private-key",
+	"ssh-common-args":          "--ssh-common-args",
+	"ssh-extra-args":           "--ssh-extra-args",
+	"scp-extra-args":           "--scp-extra-args",
+	"sftp-extra-args":          "--sftp-extra-args",
+	"become-method":            "--become-method",
+	"module-path":              "--module-path",
+	"playbook-dir":             "--playbook-dir",
+	"connection-password-file": "--connection-password-file",
+	"ask-pass":                 "--ask-pass",
 }
 
-// checkBotAnsibleArgv refuses the flags a bot's ansible argv may not carry, before anything runs.
+// checkBotAnsibleArgv refuses the flags a bot's ansible argv may not carry, and every option
+// ansible's parser would accept but this tnctl does not know, before anything runs.
 func checkBotAnsibleArgv(args []string) error {
 	_, err := walkAnsibleArgs(args, func(name, value string, short bool) error {
 		if canonical, ok := botAnsibleRefused[name]; ok {
 			return usageErr("%s is not allowed for a TeknoirBot: the platform gives each device's login, connection and inventory", canonical)
 		}
-		if name == "e" || name == "extra-vars" {
+		if name == "extra-vars" {
 			return checkBotExtraVars(value)
 		}
 		return nil
@@ -333,47 +445,142 @@ func checkBotAnsibleArgv(args []string) error {
 // ansibleExtraVarFileMax caps an @file extra-vars file.
 const ansibleExtraVarFileMax = 1 << 20
 
+// botAnsibleVarAssignment matches an ansible_* variable being assigned anywhere in an extra-vars
+// value, in any spelling ("ansible_user=root", "ansible_user: root", "ansible_user =root"). It is
+// defence in depth behind the structural checks: a spelling they do not read is still refused.
+var botAnsibleVarAssignment = regexp.MustCompile(`ansible_[A-Za-z0-9_]*\s*[=:]`)
+
+// botExtraVarRefusal is the refusal of an extra var that sets an ansible_* variable.
+func botExtraVarRefusal(name string) error {
+	return usageErr("--extra-vars may not set %s for a TeknoirBot: the platform gives each device's login, connection and inventory", name)
+}
+
 // checkBotExtraVars refuses an extra var that sets an ansible_* variable, which would replace the
-// device login or the transport the platform gives it: the k=v form, inline JSON/YAML, and @file
-// (read here; a file that cannot be parsed is refused).
+// device login or the transport the platform gives it. ansible's own reading of -e is mirrored: a
+// value starting with @ is a file, one starting with [ or { is JSON or YAML, and anything else is
+// shell-like k=v words; every form is refused when a top-level name starts ansible_.
 func checkBotExtraVars(value string) error {
-	refuse := func(name string) error {
-		return usageErr("--extra-vars may not set %s for a TeknoirBot: the platform gives each device's login, connection and inventory", name)
+	if botAnsibleVarAssignment.MatchString(value) {
+		return usageErr("--extra-vars may not set an ansible_* variable for a TeknoirBot: the platform gives each device's login, connection and inventory")
 	}
-	if strings.HasPrefix(value, "@") {
-		path := strings.TrimPrefix(value, "@")
-		fi, err := os.Lstat(path)
-		if err != nil || !fi.Mode().IsRegular() {
-			return usageErr("--extra-vars %s: cannot read the file", value)
+	switch t := strings.TrimSpace(value); {
+	case strings.HasPrefix(value, "@"):
+		return checkBotExtraVarsFile(value)
+	case strings.HasPrefix(t, "["), strings.HasPrefix(t, "{"):
+		m, ok := botExtraVarsMap([]byte(t))
+		if !ok {
+			return usageErr("--extra-vars %s: inline variables must be a map", value)
 		}
-		if fi.Size() > ansibleExtraVarFileMax {
-			return usageErr("--extra-vars %s: the file is too large", value)
-		}
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return usageErr("--extra-vars %s: cannot read the file", value)
-		}
-		var m map[string]any
-		if err := yaml.Unmarshal(b, &m); err != nil {
-			return usageErr("--extra-vars %s: the file is not readable as variables", value)
-		}
-		return refusedAnsibleVars(m, refuse)
+		return refusedAnsibleVars(m, botExtraVarRefusal)
 	}
+	return checkBotExtraVarsWords(value)
+}
+
+// checkBotExtraVarsFile is the @file form: the file must be a regular file a person can read, and
+// parse as a map.
+func checkBotExtraVarsFile(value string) error {
+	path := strings.TrimPrefix(value, "@")
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return usageErr("--extra-vars %s: cannot read the file", value)
+	}
+	if fi.Size() > ansibleExtraVarFileMax {
+		return usageErr("--extra-vars %s: the file is too large", value)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return usageErr("--extra-vars %s: cannot read the file", value)
+	}
+	m, ok := botExtraVarsMap(b)
+	if !ok {
+		return usageErr("--extra-vars %s: the file is not a map of variables", value)
+	}
+	return refusedAnsibleVars(m, botExtraVarRefusal)
+}
+
+// botExtraVarsMap parses JSON or YAML into a map, as ansible's loader does: JSON first (a duplicate
+// key keeps the last value), then YAML. ok is false for anything that is not a map, a top-level
+// list included.
+func botExtraVarsMap(b []byte) (map[string]any, bool) {
 	var m map[string]any
-	if err := yaml.Unmarshal([]byte(value), &m); err == nil && m != nil {
-		return refusedAnsibleVars(m, refuse)
+	if err := json.Unmarshal(b, &m); err == nil && m != nil {
+		return m, true
 	}
-	// The k=v form: name=value pairs separated by commas.
-	for _, part := range strings.Split(value, ",") {
-		name, _, ok := strings.Cut(part, "=")
+	var v any
+	if err := yaml.Unmarshal(b, &v); err != nil {
+		return nil, false
+	}
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return nil, false
+	}
+	return m, true
+}
+
+// checkBotExtraVarsWords is the k=v form: ansible's parse_kv splits the value like a shell does
+// (whitespace separates words; quotes and backslashes group), and every word's name is checked.
+func checkBotExtraVarsWords(value string) error {
+	for _, word := range ansibleSplitArgs(value) {
+		name, _, ok := strings.Cut(word, "=")
 		if !ok {
 			continue
 		}
 		if name = strings.TrimSpace(name); strings.HasPrefix(name, "ansible_") {
-			return refuse(name)
+			return botExtraVarRefusal(name)
 		}
 	}
 	return nil
+}
+
+// ansibleSplitArgs splits value into words as Python's shlex, and so ansible's parse_kv, does:
+// whitespace separates words outside quotes; single quotes are literal; inside double quotes and
+// in unquoted text a backslash escapes the next character.
+func ansibleSplitArgs(value string) []string {
+	var words []string
+	var b strings.Builder
+	inWord := false
+	var quote byte
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			} else {
+				b.WriteByte(c)
+			}
+		case quote == '"':
+			switch {
+			case c == '"':
+				quote = 0
+			case c == '\\' && i+1 < len(value):
+				i++
+				b.WriteByte(value[i])
+			default:
+				b.WriteByte(c)
+			}
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			if inWord {
+				words = append(words, b.String())
+				b.Reset()
+				inWord = false
+			}
+		case c == '\'' || c == '"':
+			quote = c
+			inWord = true
+		case c == '\\' && i+1 < len(value):
+			i++
+			b.WriteByte(value[i])
+			inWord = true
+		default:
+			b.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		words = append(words, b.String())
+	}
+	return words
 }
 
 // refusedAnsibleVars refuses an extra-vars map with a top-level ansible_* key.
@@ -386,14 +593,25 @@ func refusedAnsibleVars(m map[string]any, refuse func(string) error) error {
 	return nil
 }
 
-// botAnsibleEnv is the environment of a child that runs before or without a grant: the grant and
-// the act report are taken out, and the user's own ssh agent never reaches the devices.
-func botAnsibleEnv(grant string) []string {
-	env := make([]string, 0, len(os.Environ())+1)
+// botAnsibleInherited are the only ANSIBLE_* variables a bot's ansible run inherits: where to run
+// and how to print, never which key, config, plugin or connection to use.
+var botAnsibleInherited = map[string]bool{
+	"ANSIBLE_HOME": true, "ANSIBLE_LOCAL_TEMP": true, "ANSIBLE_HOST_KEY_CHECKING": true,
+	"ANSIBLE_RETRY_FILES_ENABLED": true, "ANSIBLE_FORCE_COLOR": true, "ANSIBLE_NOCOLOR": true,
+}
+
+// botAnsibleEnv is the environment of a child of an ansible run (the listing, the run itself, the
+// masters' cleanup): the grant and the act report are taken out, the user's ssh agent never reaches
+// the devices, every inherited ANSIBLE_* variable is dropped except botAnsibleInherited, and
+// cfgPath, when set, is the run's own ANSIBLE_CONFIG.
+func botAnsibleEnv(grant, cfgPath string) []string {
+	env := make([]string, 0, len(os.Environ())+2)
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		switch k {
-		case envBotDeviceGrant, envActReport, "SSH_AUTH_SOCK":
+		switch {
+		case k == envBotDeviceGrant || k == envActReport || k == "SSH_AUTH_SOCK":
+			continue
+		case strings.HasPrefix(k, "ANSIBLE_") && !botAnsibleInherited[k]:
 			continue
 		}
 		env = append(env, kv)
@@ -401,7 +619,24 @@ func botAnsibleEnv(grant string) []string {
 	if grant != "" {
 		env = append(env, envBotDeviceGrant+"="+grant)
 	}
+	if cfgPath != "" {
+		env = append(env, "ANSIBLE_CONFIG="+cfgPath)
+	}
 	return env
+}
+
+// botAnsibleConfigPath is the run's ansible.cfg, inside the run's directory.
+func botAnsibleConfigPath(dir string) string { return filepath.Join(dir, "ansible.cfg") }
+
+// writeBotAnsibleConfig pins ansible's configuration for a run (contract 1.3): ANSIBLE_CONFIG
+// points at this file, and its only section is [defaults], so neither ./ansible.cfg nor
+// ~/.ansible.cfg is read and nothing in them can change the connection.
+func writeBotAnsibleConfig(dir string) error {
+	path := botAnsibleConfigPath(dir)
+	if err := writeFileIfDifferent(path, []byte("[defaults]\n"), 0o600); err != nil {
+		return newErr(codeError, "cannot write the run's ansible.cfg: %s", oneLine(err.Error()))
+	}
+	return nil
 }
 
 // botAnsibleRunInput is one run with a grant.
@@ -452,9 +687,12 @@ func botAnsibleRun(ctx context.Context, in botAnsibleRunInput) error {
 	runCtx, cancel := context.WithTimeout(ctx, ansibleRunCap)
 	defer cancel()
 	c := exec.CommandContext(runCtx, in.bin, append([]string{"-i", shim}, in.args...)...)
-	c.Env = append(botAnsibleEnv(in.grant), envAnsibleInventoryFile+"="+invPath)
+	c.Env = append(botAnsibleEnv(in.grant, botAnsibleConfigPath(in.dir)), envAnsibleInventoryFile+"="+invPath)
 	c.Stdin, c.Stdout, c.Stderr = in.stdin, in.stdout, in.stderr
 	runErr := runForwarding(c, nil)
+	// The devices' become passwords are not needed once the tool is gone: drop them before the
+	// masters are closed, so nothing that runs after the tool can read them.
+	clearBotAnsiblePasswords(in, logins)
 	closeBotAnsibleMasters(in.dir, logins)
 	if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		return timedOut(ansibleRunCap)
@@ -579,6 +817,13 @@ func writeBotAnsibleInventory(in botAnsibleRunInput, logins []botAnsibleLogin) (
 			"ansible_host":     l.Name,
 			"ansible_user":     l.Username,
 			"ansible_ssh_args": botAnsibleSSHArgs(in.dir, in.ns, l.Name, sock, proxy),
+			// The connection is pinned here as well as in the run's ansible.cfg: no inventory or
+			// variable file a playbook reads can turn the device into a local or paramiko host, or
+			// give ssh extra options of its own (contract 1.3).
+			"ansible_connection":      "ssh",
+			"ansible_ssh_common_args": "",
+			"ansible_ssh_extra_args":  "",
+			"ansible_ssh_executable":  "ssh",
 		}
 		if in.root && l.Password != "" {
 			// The device's login password, only for a root grant, so sudo may ask for it.
@@ -647,14 +892,40 @@ func writeBotAnsibleShim(dir string) (string, error) {
 // its masters behind, and they would hold the device's tunnel open.
 func closeBotAnsibleMasters(dir string, logins []botAnsibleLogin) {
 	control := filepath.Join(dir, "cm-%C")
+	// The cleanup gets the same cleaned environment as the run, with no grant, no act report and no
+	// ssh agent; it runs no ansible, so it gets no ANSIBLE_CONFIG either.
+	env := botAnsibleEnv("", "")
 	for _, l := range logins {
 		ctx, cancel := context.WithTimeout(context.Background(), ansibleControlTimeout)
 		c := exec.CommandContext(ctx, "ssh", "-F", "none", "-O", "exit", "-o", "ControlPath="+control, l.Username+"@"+l.Name)
+		c.Env = env
 		c.Stdout, c.Stderr = io.Discard, io.Discard
 		_ = c.Run()
 		cancel()
 	}
 }
+
+// clearBotAnsiblePasswords rewrites the run's inventory without the devices' become passwords, as
+// soon as the tool has exited: a copy of the logins with no password keeps every other host
+// variable exactly as it was.
+func clearBotAnsiblePasswords(in botAnsibleRunInput, logins []botAnsibleLogin) {
+	redacted := make([]botAnsibleLogin, len(logins))
+	for i, l := range logins {
+		l.Password = ""
+		redacted[i] = l
+	}
+	_, _ = writeBotAnsibleInventory(in, redacted)
+}
+
+// botToolExit is a tool's own exit status that tnctl answers with a different code: Error is
+// tnctl's message, and an approval's card posts the tool's raw status (resultExit).
+type botToolExit struct {
+	code int
+	err  error
+}
+
+func (e *botToolExit) Error() string { return e.err.Error() }
+func (e *botToolExit) Unwrap() error { return e.err }
 
 // botAnsibleExit maps the tool's own exit status: a wg-proxy refusal first, then ansible's 8 (a
 // host was unreachable or failed) and the codes tnctl reserves to itself, then the tool's own.
@@ -662,13 +933,22 @@ func botAnsibleExit(code int, in botAnsibleRunInput) error {
 	if refusal := botAnsibleRefusal(in); refusal != nil {
 		return refusal
 	}
+	return botAnsibleExitCode(code)
+}
+
+// botAnsibleExitCode is botAnsibleExit without the wg-proxy refusal files: the listing phase has
+// none, and a listing's 8, 6, 9, 10 and 11 collide with tnctl's own codes just the same.
+func botAnsibleExitCode(code int) error {
+	var err error
 	switch code {
 	case codeConflict: // 8: ansible's "a host was unreachable or failed"
-		return newErr(codeError, "ansible exited 8 (a host was unreachable or failed)")
+		err = newErr(codeError, "ansible exited 8 (a host was unreachable or failed)")
 	case codeAuth, codeRateLimit, codeWaiting, codeDeclined: // 6, 9, 10, 11 are tnctl's own
-		return newErr(codeError, "the command itself exited %d", code)
+		err = newErr(codeError, "the command itself exited %d", code)
+	default:
+		return &exitError{code: code}
 	}
-	return &exitError{code: code}
+	return &botToolExit{code: code, err: err}
 }
 
 // botAnsibleRefusal reads every host's wg-proxy status file, in host order. A refusal is printed

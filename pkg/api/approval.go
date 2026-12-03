@@ -293,6 +293,9 @@ func (f *Fleet) awaitApproval(ctx context.Context, method, heldURL, id string, w
 	deadline := approvalDeadline(wait)
 	var last *Approval
 	for {
+		if f.OnApprovalPoll != nil {
+			f.OnApprovalPoll()
+		}
 		view, _, err := f.Approval(ctx, id)
 		if err == nil {
 			last = view

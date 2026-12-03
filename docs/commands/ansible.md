@@ -102,12 +102,31 @@ namespace with the platform's logins, one device check for the whole run:
    key and a signing agent in a `0700` temporary directory. The private key never reaches the bot's computer.
 4. The run is capped at 10m, and `tnctl` ends each host's shared connection (`ssh -O exit`) when it is done.
 
-The argv may not replace the connection, the user, the key or the inventory the platform gives it. These are refused
-with exit 2, in every spelling (`-i x`, `-ix`, `--inventory=x`, `--inventory x`, and so on):
-`-c`/`--connection`, `-i`/`--inventory`, `-u`/`--user`, `--private-key`/`--key-file`, `--ssh-common-args`,
-`--ssh-extra-args`, `--scp-extra-args`, `--sftp-extra-args`, `--become-method`, `-M`/`--module-path`, and any
-`-e`/`--extra-vars` that sets a top-level `ansible_*` variable (the `k=v` form, inline JSON/YAML, and `@file`, which
-is read; a file it cannot parse is refused).
+The argv may not replace the connection, the user, the key, the inventory or the playbook directory the platform
+gives it. These are refused with exit 2, in every spelling (`-i x`, `-ix`, `--inventory=x`, `--inventory-file x`,
+and so on): `-i`/`--inventory`/`--inventory-file`, `-c`/`--connection`, `-u`/`--user`,
+`--private-key`/`--key-file`, `--ssh-common-args`, `--ssh-extra-args`, `--scp-extra-args`, `--sftp-extra-args`,
+`--become-method`, `-M`/`--module-path`, `--playbook-dir`,
+`--connection-password-file`/`--conn-pass-file`, and `-k`/`--ask-pass`.
+
+**Full option names only.** ansible's own parser accepts any unique prefix of a long option (`--priv` is
+`--private-key`, `--extra` is `--extra-vars`), so a bot's argv must spell every long option in full and use only
+options tnctl knows: `--priv=/k`, `--extra=ansible_user=root`, `--e x` and an unknown `--foo` are all refused with
+exit 2 (`use the full option name: --foo is not one tnctl knows`). Short flags likewise: only ansible's own are
+accepted, and `-e=VALUE` (and `-ve=VALUE`) is read as argparse reads it, with one leading `=` dropped.
+
+Any `-e`/`--extra-vars` that sets a top-level `ansible_*` variable is refused, read the way ansible reads it: the
+`k=v` form (shell-split on whitespace, quotes honoured), inline JSON/YAML (`{…}` or `[…]`, where a top-level list is
+refused), and `@file` (read here; a file that cannot be parsed, or whose top-level keys are not a map, is refused).
+A name further down (`{"settings":{"ansible_user":"root"}}`) is fine; as defence in depth, an `ansible_…` name
+immediately followed by optional spaces and `=` or `:` is refused wherever it appears in the value.
+
+ansible's configuration is pinned for the run: tnctl drops every inherited `ANSIBLE_*` variable except
+`ANSIBLE_HOME`, `ANSIBLE_LOCAL_TEMP`, `ANSIBLE_HOST_KEY_CHECKING`, `ANSIBLE_RETRY_FILES_ENABLED`,
+`ANSIBLE_FORCE_COLOR` and `ANSIBLE_NOCOLOR`, and points `ANSIBLE_CONFIG` at a `0600` file in the run's temporary
+directory whose only section is `[defaults]`. Neither `./ansible.cfg` nor `~/.ansible.cfg` is read. Every host also
+pins `ansible_connection: ssh`, empty `ansible_ssh_common_args`/`ansible_ssh_extra_args`, and
+`ansible_ssh_executable: ssh`. The bot's own computer (`tb-*`) is never in the listing inventory.
 
 Exit codes: 3 when no device matches (`no device matches`) or a selected device has no usable login; a wg-proxy
 refusal of any host is printed and answers with its own code; `ansible` exiting 8 is exit 1 with

@@ -8,8 +8,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -131,31 +133,59 @@ func runBotForward(ctx context.Context, o botForwardOptions) error {
 	return runForwardCommand(ctx, fctx, cancel, done, port, o)
 }
 
+// botForwardGrace is how long the run-through command's group has to end after tnctl forwards a
+// signal to it, before the group is killed.
+var botForwardGrace = 5 * time.Second
+
 // runForwardCommand runs the run-through command with the forward up, stops the forward when the
 // command exits, and answers with the command's exit code.
 func runForwardCommand(ctx context.Context, fctx context.Context, cancelForward context.CancelFunc, done chan error, port int, o botForwardOptions) error {
+	defer func() { cancelForward(); <-done }()
 	runCtx, cancelRun := context.WithTimeout(fctx, botForwardCommandCap)
 	defer cancelRun()
-	c := exec.CommandContext(runCtx, o.command[0], o.command[1:]...)
+	c := exec.Command(o.command[0], o.command[1:]...)
 	c.Env = botForwardEnv(port)
 	c.Stdin, c.Stdout, c.Stderr = o.stdin, o.stdout, o.stderr
-	// A signal goes to the command; the forward is stopped once the command is gone. The command's
-	// own children are killed with it at the cap.
+	// The command gets a process group of its own, so every path below ends the whole group: a shell
+	// that leaves a background child must not outlive the forward.
 	setProcessGroup(c)
-	stopKill := make(chan struct{})
-	err := runForwarding(c, func() {
-		pid := c.Process.Pid
-		go func() {
-			select {
-			case <-runCtx.Done():
-				killProcessGroup(pid)
-			case <-stopKill:
-			}
-		}()
-	})
-	close(stopKill)
-	cancelForward()
-	<-done
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+	if err := c.Start(); err != nil {
+		return newErr(codeError, "cannot run %s: %s", o.command[0], oneLine(err.Error()))
+	}
+	pid := c.Process.Pid
+	defer killProcessGroup(pid)
+	waited := make(chan error, 1)
+	go func() { waited <- c.Wait() }()
+
+	signalled := false
+	var err error
+	select {
+	case err = <-waited:
+	case sig := <-sigs:
+		// A signal to tnctl goes to the command's whole group, which gets botForwardGrace to end;
+		// then the group is killed.
+		signalled = true
+		signalProcessGroup(pid, sig)
+		err = waitForwardGrace(waited, pid)
+	case <-runCtx.Done():
+		if ctx.Err() != nil {
+			// tnctl itself was stopped: the command's group gets the signal and the same grace, and
+			// the command's own status is not the answer.
+			signalled = true
+			signalProcessGroup(pid, syscall.SIGTERM)
+			err = waitForwardGrace(waited, pid)
+			break
+		}
+		// The 2m cap: the group is killed, and the cap's own text is the answer.
+		killProcessGroup(pid)
+		err = <-waited
+	}
+	if signalled {
+		return interrupted()
+	}
 	if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		return newErr(codeError, "the command did not finish within %s", botForwardCommandCap)
 	}
@@ -164,11 +194,23 @@ func runForwardCommand(ctx context.Context, fctx context.Context, cancelForward 
 	case err == nil:
 		return nil
 	case errors.As(err, &ee):
-		// A signal tnctl got is forwarded to the command, so its own status (130 for SIGINT) is
-		// the answer, also when tnctl itself was stopped.
 		return &exitError{code: ee.ExitCode()}
 	}
 	return newErr(codeError, "cannot run %s: %s", o.command[0], oneLine(err.Error()))
+}
+
+// waitForwardGrace waits for the command's group to end after a forwarded signal, and kills the
+// group once botForwardGrace is over.
+func waitForwardGrace(waited <-chan error, pid int) error {
+	timer := time.NewTimer(botForwardGrace)
+	defer timer.Stop()
+	select {
+	case err := <-waited:
+		return err
+	case <-timer.C:
+		killProcessGroup(pid)
+		return <-waited
+	}
 }
 
 // botForwardEnded maps a forward that ended on its own: a refusal first, then the transport.

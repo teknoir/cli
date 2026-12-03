@@ -25,6 +25,10 @@ type Fleet struct {
 	Root string
 	// Token returns a valid bearer token for each request.
 	Token func(ctx context.Context) (string, error)
+	// OnApprovalPoll, when set, is called before each read of an approval being waited on
+	// (WaitApproval). cmd sets it so a device run that waits for a person's OK keeps its temporary
+	// directory out of the stale sweep.
+	OnApprovalPoll func()
 	// bot is set by NewBotFleet: this client talks to the bot API as a TeknoirBot, which may not
 	// read device logins.
 	bot bool

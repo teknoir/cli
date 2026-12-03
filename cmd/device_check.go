@@ -147,11 +147,16 @@ func postApprovalResult(fl *api.Fleet, id string, runErr error, tail *tailWriter
 }
 
 // resultExit is the exit status an approval's card shows. A command killed by --timeout posts 124
-// (as timeout(1) does), never the killed process's -1; a command a signal interrupted posts 130.
+// (as timeout(1) does), never the killed process's -1; a run through ansible posts the tool's own
+// status, never the code tnctl mapped it to; a command a signal interrupted posts 130.
 func resultExit(err error) int {
 	var to *commandTimedOut
 	if errors.As(err, &to) {
 		return 124
+	}
+	var te *botToolExit
+	if errors.As(err, &te) {
+		return te.code
 	}
 	return exitCodeOf(err)
 }
