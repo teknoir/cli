@@ -2874,3 +2874,40 @@ func TestCoderNeedsAnAskKeyedOnRuntime(t *testing.T) {
 		}
 	})
 }
+
+// TestCoderVariant: the Coder's config variant is its level, with -device at creator when the hub
+// gives device access.
+func TestCoderVariant(t *testing.T) {
+	for _, tc := range []struct {
+		level  string
+		device bool
+		want   string
+	}{
+		{"none", false, "none"},
+		{"none", true, "none"},
+		{"read", false, "read"},
+		{"read", true, "read"},
+		{"creator", false, "creator"},
+		{"creator", true, "creator-device"},
+		{"", true, "none"},
+	} {
+		if got := coderVariant(coderAccess{Level: tc.level, DeviceAccess: tc.device}); got != tc.want {
+			t.Errorf("coderVariant(%q, device %v) = %q, want %q", tc.level, tc.device, got, tc.want)
+		}
+	}
+}
+
+// TestCoderAccessDevice: the turn's snapshot reaches the Coder's prompt and its config variant.
+func TestCoderAccessDevice(t *testing.T) {
+	c := actCouncil(t, func() *hub.Snapshot {
+		s := actSnapshot(t, false, toolRunTnctl)
+		s.DeviceAccess = true
+		return s
+	}(), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	r := roleOfSlug(t, c, "coder")
+	a := tt.coderAccess(r)
+	if !a.DeviceAccess || coderVariant(a) != "creator-device" {
+		t.Errorf("the Coder's access = %+v, variant %q", a, coderVariant(a))
+	}
+}

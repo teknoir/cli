@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,8 +49,17 @@ const (
 	minActTimeout = hostagent.MinTimeoutSec
 	maxActTimeout = hostagent.MaxTimeoutSec
 
-	// actRunTime is the most a run_tnctl command may run beyond its approval wait.
-	actRunTime = 3 * time.Minute
+	// actRunTime is the most a run_tnctl command may run beyond its approval wait, and
+	// actRunTimeLong the longer time a device command that may take minutes gets: a minute over
+	// tnctl's own 10m --timeout, so tnctl reaches its own deadline first.
+	actRunTime     = 3 * time.Minute
+	actRunTimeLong = 11 * time.Minute
+	// actRunTimeSlow is the --timeout or --for above which an exec, a port-forward or a config
+	// wait gets actRunTimeLong.
+	actRunTimeSlow = 2 * time.Minute
+	// actConfigWaitTimeout is a config wait's --timeout when the command does not name one: the
+	// default tnctl's own wait flag has.
+	actConfigWaitTimeout = 5 * time.Minute
 	// actApprovalCap is the longest approval wait run_tnctl passes to tnctl, and actApprovalMargin
 	// the time it leaves before the turn's deadline for the answer.
 	actApprovalCap    = 10 * time.Minute
@@ -100,6 +110,188 @@ func (t *turn) actReads(name string, input json.RawMessage) bool {
 		return false
 	}
 	return readVerbs[path[len(path)-1]]
+}
+
+// actRunTimeFor is how long the tnctl command of an act call may run beyond its approval wait: the
+// long time for ansible and ansible-playbook, for a port-forward with --for over two minutes, for an
+// exec with --timeout over two minutes and for a config wait with --wait or a timeout over two
+// minutes; three minutes for everything else. A config wait without a --timeout gets tnctl's own
+// five minutes. A command the resolver cannot name, and a duration it cannot read, get the plain
+// three minutes.
+func (t *turn) actRunTimeFor(args []string) time.Duration {
+	path, err := t.resolveTnctl(args)
+	if err != nil || len(path) == 0 {
+		return actRunTime
+	}
+	switch path[0] {
+	case "ansible", "ansible-playbook":
+		return actRunTimeLong
+	case "exec":
+		if d, ok := actFlagDuration(args, "--timeout"); ok && d > actRunTimeSlow {
+			return actRunTimeLong
+		}
+	case "port-forward":
+		if d, ok := actFlagDuration(args, "--for"); ok && d > actRunTimeSlow {
+			return actRunTimeLong
+		}
+	case "config":
+		if !actConfigWaits(args, path) {
+			return actRunTime
+		}
+		d, ok := actFlagDuration(args, "--timeout")
+		if !ok {
+			d = actConfigWaitTimeout
+		}
+		if d > actRunTimeSlow {
+			return actRunTimeLong
+		}
+	}
+	return actRunTime
+}
+
+// actConfigWaits reports whether a resolved config command follows a wait: the config wait command
+// itself, or a write with --wait, its own wait being the one that takes the minutes.
+func actConfigWaits(args, path []string) bool {
+	if len(path) == 2 && path[1] == "wait" {
+		return true
+	}
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--wait" || strings.HasPrefix(a, "--wait=") {
+			return true
+		}
+	}
+	return false
+}
+
+// actFlagDuration is the duration of flag in args, in its "--flag <d>" or "--flag=<d>" form, read
+// only up to a "--" separator: what a run-through command after it carries is not the command's own.
+// The last occurrence wins, as a repeated pflag does; one that does not parse leaves no answer.
+func actFlagDuration(args []string, flag string) (time.Duration, bool) {
+	var d time.Duration
+	var found bool
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		var v string
+		switch {
+		case a == flag:
+			if i+1 >= len(args) {
+				return 0, false
+			}
+			v = args[i+1]
+			i++
+		case strings.HasPrefix(a, flag+"="):
+			v = a[len(flag)+1:]
+		default:
+			continue
+		}
+		parsed, err := time.ParseDuration(v)
+		d, found = parsed, err == nil
+		if err != nil {
+			d = 0
+		}
+	}
+	return d, found
+}
+
+// actTimePlan is how long an act call's tnctl gets: run for the command itself, wait for a person's
+// OK and timeout for the whole call. What is left after the command's own run time caps the wait,
+// so the kill timer never sits at the wait itself: a late OK still gets time to run. noTime says the
+// turn has no time left even for that.
+type actTimePlan struct {
+	run, wait, timeout time.Duration
+	noTime             bool
+}
+
+// actTimePlanFor is the time plan of the command args: its run time, its approval wait and the
+// call's timeout, all inside the turn's remaining time less actApprovalMargin.
+func (t *turn) actTimePlanFor(args []string) actTimePlan {
+	left := t.D.Sub(t.d.cfg.Now()) - actApprovalMargin
+	if left <= 0 {
+		return actTimePlan{noTime: true}
+	}
+	run := t.actRunTimeFor(args)
+	wait := min(t.actApprovalWait(), max(0, left-run))
+	return actTimePlan{run: run, wait: wait, timeout: min(run+wait, left)}
+}
+
+// actReport is what tnctl writes about the device check of one run_tnctl command (contract 8). Its
+// last write wins, and only the three fields the daemon reads are kept.
+type actReport struct {
+	V        int    `json:"v"`
+	Verb     string `json:"verb"`
+	Decision string `json:"decision"`
+	Class    string `json:"class"`
+	Approval string `json:"approval"`
+}
+
+// maxActReport bounds an act report: tnctl writes at most 4 KiB.
+const maxActReport = 4 << 10
+
+// readActReport reads the act report tnctl wrote at path. It looks at the path before it opens it —
+// a link, a FIFO or anything but a regular file of mode 0600 is no report, and an open of one could
+// block the turn — and then reads the open file with the same regular-file and size checks. A file
+// over maxActReport and text that is not an object are no report either.
+func readActReport(path string) (actReport, bool) {
+	before, err := os.Lstat(path)
+	if err != nil || !before.Mode().IsRegular() || before.Mode().Perm() != 0o600 || before.Size() > maxActReport {
+		return actReport{}, false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|actNoFollow|actNonBlock, 0)
+	if err != nil {
+		return actReport{}, false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxActReport {
+		return actReport{}, false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxActReport+1))
+	if err != nil || len(b) > maxActReport {
+		return actReport{}, false
+	}
+	var r actReport
+	if json.Unmarshal(b, &r) != nil {
+		return actReport{}, false
+	}
+	return r, true
+}
+
+// actReportRead reports whether a report says its command only read: a version 1 report, allowed, of
+// class read. Anything else is no answer, and the daemon's own rule stands.
+func actReportRead(r actReport) bool {
+	return r.V == 1 && r.Decision == "allow" && r.Class == "read"
+}
+
+// actReportVerb is the verb of the report an act call can trust: the device verb of its resolved
+// command — exec, logs, port-forward, ansible and ansible-playbook as themselves, wg status as
+// wg-status and a pure config wait as config-wait — and false for every other command. A command
+// whose resolved leaf is a platform write (config set … --wait=applied and the like: any verb
+// outside readVerbs) is false: a report of the device check that follows its write may never stand
+// in for that write, which must still reach the Critic.
+func actReportVerb(path []string) (string, bool) {
+	if len(path) == 0 {
+		return "", false
+	}
+	leaf := path[len(path)-1]
+	switch path[0] {
+	case "exec", "logs", "port-forward", "ansible", "ansible-playbook":
+		return path[0], leaf == path[0]
+	case "wg":
+		if len(path) == 2 && leaf == "status" {
+			return "wg-status", true
+		}
+	case "config":
+		if len(path) == 2 && leaf == "wait" && readVerbs[leaf] {
+			return "config-wait", true
+		}
+	}
+	return "", false
 }
 
 // runTnctlTool is the run_tnctl tool, whose input is the tnctl arguments after "tnctl". Strict tool
@@ -330,6 +522,9 @@ const timeoutExit = 124
 // tnctl, which would talk to a real platform.
 var actExec = execSelf
 
+// actExe is the binary run_tnctl runs: the daemon's own. A test replaces it.
+var actExe = os.Executable
+
 // execSelf runs exe with args — no shell — in dir, with env, in its own process group. A timeout or
 // the end of ctx stops the whole group: SIGTERM, then SIGKILL after grace. The combined output
 // keeps its first actOutputLimit bytes; a longer one says so at its end.
@@ -353,11 +548,17 @@ func execSelf(ctx context.Context, exe string, args, env []string, dir string, t
 	var waitErr error
 	select {
 	case waitErr = <-waited:
+		// tnctl is gone, but a child it left behind could still hold the pipes, and rewrite its
+		// report after the daemon read it: the group goes with it.
+		_ = signalActGroup(pgid, actKillSignal)
 	case <-timer.C:
 		timedOut = true
 		stopActGroup(pgid, waited)
+		// tnctl may have gone on SIGTERM while a child that ignores it lives on: the whole group goes.
+		_ = signalActGroup(pgid, actKillSignal)
 	case <-ctx.Done():
 		stopActGroup(pgid, waited)
+		_ = signalActGroup(pgid, actKillSignal)
 		return 0, "", false, ctx.Err()
 	}
 	out, dropped := buf.String(), buf.dropped
@@ -429,26 +630,41 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 	if slices.Contains(refusedActCommands, path[0]) {
 		return actError(`run_tnctl does not run "tnctl ` + path[0] + `": that manages this bot, and it is the person's step`)
 	}
+	plan := t.actTimePlanFor(in.Args)
+	if plan.noTime {
+		return actError("the turn has no time left for a command")
+	}
 	dir, err := t.actWorkDir()
 	if err != nil {
 		return actError(err.Error())
 	}
-	exe, err := os.Executable()
+	exe, err := actExe()
 	if err != nil {
 		return actError("the council cannot find its own tnctl")
 	}
-	wait := t.actApprovalWait()
+	// The act report is tnctl's own: a fresh 0700 directory the daemon owns, gone again with this
+	// call. PassthroughEnv drops a value the daemon inherited, so the one below is the only one.
+	reportDir, err := os.MkdirTemp("", "tnctl-act-report-")
+	if err != nil {
+		return actError("the act report cannot be made: " + err.Error())
+	}
+	defer func() { _ = os.RemoveAll(reportDir) }()
+	reportPath := filepath.Join(reportDir, "report.json")
 	env := append(coder.PassthroughEnv(os.Environ()),
 		"TEKNOIRBOT_TURN="+t.work.ID,
 		"TEKNOIRBOT_CLAIM="+t.work.ClaimID,
 		"TEKNOIRBOT_MEMBER="+r.wire,
-		"TNCTL_APPROVAL_WAIT="+wait.String(),
+		"TNCTL_APPROVAL_WAIT="+plan.wait.String(),
+		"TNCTL_ACT_REPORT="+reportPath,
 	)
-	exit, out, timedOut, err := actExec(t.ctx, exe, in.Args, env, dir, actRunTime+wait)
+	exit, out, timedOut, err := actExec(t.ctx, exe, in.Args, env, dir, plan.timeout)
 	if err != nil {
 		return actError("tnctl did not run: " + err.Error())
 	}
+	report, hasReport := readActReport(reportPath)
+	verb, isDeviceCheck := actReportVerb(path)
 	res := tools.Output("tnctl", out)
+	res.ActRead = hasReport && isDeviceCheck && report.Verb == verb && actReportRead(report)
 	lead := fmt.Sprintf("exit %d", exit)
 	if timedOut {
 		lead = fmt.Sprintf("exit %d (timed out)", exit)

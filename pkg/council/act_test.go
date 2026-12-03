@@ -3,10 +3,12 @@ package council
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 
+	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/hub"
 	"github.com/teknoir/cli/pkg/council/tools"
 	"github.com/teknoir/cli/pkg/hostagent"
@@ -94,6 +97,17 @@ func TestSnapshotActFields(t *testing.T) {
 	}
 	if !w.Council.HostAccess || !w.Council.MayChange {
 		t.Errorf("hostAccess %v mayChange %v, want both true", w.Council.HostAccess, w.Council.MayChange)
+	}
+	// deviceAccess is the same: absent is false, and it decodes when it is sent.
+	if w.Council.DeviceAccess {
+		t.Error("a snapshot without deviceAccess gave true")
+	}
+	raw = strings.Replace(old, `"level":"read"`, `"level":"read","deviceAccess":true`, 1)
+	if err := json.Unmarshal([]byte(raw), &w); err != nil {
+		t.Fatal(err)
+	}
+	if !w.Council.DeviceAccess {
+		t.Error("deviceAccess did not decode")
 	}
 }
 
@@ -265,14 +279,19 @@ func TestRunTnctl(t *testing.T) {
 		"TEKNOIRBOT_TURN":     work.ID,
 		"TEKNOIRBOT_CLAIM":    work.ClaimID,
 		"TEKNOIRBOT_MEMBER":   c.lead.wire,
-		"TNCTL_APPROVAL_WAIT": "9m0s",
+		"TNCTL_APPROVAL_WAIT": "6m0s",
 	} {
 		if env[k] != want {
 			t.Errorf("%s = %q, want %q", k, env[k], want)
 		}
 	}
-	if gotTimeout != actRunTime+9*time.Minute {
-		t.Errorf("timeout = %v, want %v", gotTimeout, actRunTime+9*time.Minute)
+	// Nine minutes are left before the turn's deadline less the margin; the command's own three
+	// minutes come first, and the approval wait takes what is left, so a late OK can still run.
+	if gotTimeout != 9*time.Minute {
+		t.Errorf("timeout = %v, want the 9 minutes left before the turn's deadline less the margin", gotTimeout)
+	}
+	if w, err := time.ParseDuration(env["TNCTL_APPROVAL_WAIT"]); err != nil || w <= 0 || w >= gotTimeout {
+		t.Errorf("the approval wait %q is not a positive wait under the timeout %v", env["TNCTL_APPROVAL_WAIT"], gotTimeout)
 	}
 	text := toolResultText(t, results[0])
 	if !strings.HasPrefix(text, "exit 0\n") {
@@ -797,5 +816,416 @@ func TestNeedCritiqueChanges(t *testing.T) {
 	reports := []memberResult{{report: cleanReport(), evidence: []evidence{{Member: "fleet", Act: true, Exit: &exit}}}}
 	if need, why := needCritique(false, false, false, reports, nil); !need || why != "changes" {
 		t.Errorf("a member's successful act call: %v, %q", need, why)
+	}
+}
+
+// TestActRunTimeFor: three minutes for a command, the long time for ansible, a port-forward with
+// --for over two minutes, an exec with --timeout over two minutes and a config wait whose --timeout
+// is over two minutes or missing (tnctl's own default is five).
+func TestActRunTimeFor(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	tt.d.cfg.ResolveCommand = func(args []string) ([]string, error) {
+		if len(args) >= 2 && (args[0] == "config" || args[0] == "wg") {
+			return args[:2], nil
+		}
+		return args[:1], nil
+	}
+	for _, tc := range []struct {
+		args []string
+		want time.Duration
+	}{
+		{[]string{"exec", "dev", "--", "df"}, actRunTime},
+		{[]string{"exec", "--timeout", "5m", "dev", "--", "df"}, actRunTimeLong},
+		{[]string{"exec", "--timeout", "2m", "dev", "--", "df"}, actRunTime},
+		{[]string{"exec", "--timeout=9m", "dev", "--", "df"}, actRunTimeLong},
+		{[]string{"exec", "dev", "--", "sh", "-c", "sleep 9m --timeout 9m"}, actRunTime},
+		{[]string{"exec", "dev", "--timeout", "1m", "--timeout", "9m", "--", "x"}, actRunTimeLong},
+		{[]string{"exec", "--timeout", "nope", "dev", "--", "df"}, actRunTime},
+		{[]string{"logs", "dev", "-f", "--for", "2m"}, actRunTime},
+		{[]string{"ansible", "-m", "ping", "all"}, actRunTimeLong},
+		{[]string{"ansible-playbook", "site.yml"}, actRunTimeLong},
+		{[]string{"port-forward", "x", "svc", "--for", "8m"}, actRunTimeLong},
+		{[]string{"port-forward", "x", "svc", "--for=8m"}, actRunTimeLong},
+		{[]string{"port-forward", "x", "svc", "--", "curl", "--for", "8m"}, actRunTime},
+		{[]string{"port-forward", "x", "svc", "--for", "bad"}, actRunTime},
+		// A config write waits for as long as its --wait may take: five minutes unless it says.
+		{[]string{"config", "set", "robot-1", "k", "v", "--wait=applied"}, actRunTimeLong},
+		{[]string{"config", "set", "robot-1", "k", "v", "--wait", "applied"}, actRunTimeLong},
+		{[]string{"config", "set", "robot-1", "k", "v"}, actRunTime},
+		{[]string{"config", "set", "robot-1", "k", "v", "--wait=applied", "--timeout", "1m"}, actRunTime},
+		{[]string{"config", "wait", "robot-1", "--for", "applied"}, actRunTimeLong},
+		{[]string{"config", "wait", "robot-1", "--for", "applied", "--timeout", "1m"}, actRunTime},
+		{[]string{"config", "get", "robot-1"}, actRunTime},
+		{[]string{"robots", "list"}, actRunTime},
+	} {
+		if got := tt.actRunTimeFor(tc.args); got != tc.want {
+			t.Errorf("actRunTimeFor(%q) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+// TestActTimeoutCapped: the run time and the approval wait together never pass the turn's
+// remaining time less the margin, and the wait never takes the whole timeout: a late OK still has
+// the command's run time left.
+func TestActTimeoutCapped(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	now := tt.d.cfg.Now()
+	for _, tc := range []struct {
+		name                     string
+		args                     []string
+		left, run, wait, timeout time.Duration
+		noTime                   bool
+	}{
+		{"an ansible playbook under an hour", []string{"ansible-playbook", "site.yml"}, time.Hour, 11 * time.Minute, 10 * time.Minute, 21 * time.Minute, false},
+		{"an ansible playbook ten minutes out", []string{"ansible-playbook", "site.yml"}, 10 * time.Minute, 11 * time.Minute, 0, 10 * time.Minute, false},
+		{"a three-minute command eight minutes out", []string{"logs", "dev"}, 8 * time.Minute, 3 * time.Minute, 5 * time.Minute, 8 * time.Minute, false},
+		{"a three-minute command two minutes out", []string{"logs", "dev"}, 2 * time.Minute, 3 * time.Minute, 0, 2 * time.Minute, false},
+		{"nothing left after the margin", []string{"logs", "dev"}, 0, 0, 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// left is the time after the margin: the turn's deadline plus the margin.
+			tt.D = now.Add(tc.left + actApprovalMargin)
+			plan := tt.actTimePlanFor(tc.args)
+			if plan.noTime != tc.noTime {
+				t.Fatalf("noTime = %v, want %v", plan.noTime, tc.noTime)
+			}
+			if tc.noTime {
+				return
+			}
+			if plan.run != tc.run || plan.wait != tc.wait || plan.timeout != tc.timeout {
+				t.Errorf("plan = run %v, wait %v, timeout %v; want %v, %v, %v", plan.run, plan.wait, plan.timeout, tc.run, tc.wait, tc.timeout)
+			}
+			if plan.wait > 0 && plan.wait >= plan.timeout {
+				t.Errorf("wait %v is not under the timeout %v", plan.wait, plan.timeout)
+			}
+		})
+	}
+}
+
+// TestRunTnctlNoTime: a turn without time left runs nothing.
+func TestRunTnctlNoTime(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	tt.D = tt.d.cfg.Now().Add(actApprovalMargin / 2)
+	called := false
+	fakeActExec(t, func(context.Context, string, []string, []string, string, time.Duration) (int, string, bool, error) {
+		called = true
+		return 0, "", false, nil
+	})
+	res := tt.runTnctl(c.lead, json.RawMessage(`{"args":["robots"],"why":"x"}`))
+	if !res.IsError || !strings.Contains(res.Text, "no time left") {
+		t.Errorf("a turn without time gave %q", res.Text)
+	}
+	if called {
+		t.Error("a turn without time ran tnctl")
+	}
+}
+
+// actReportBody is a report body tnctl would write for a device exec.
+func actReportBody(decision, class string) string {
+	return actReportBodyVerb("exec", decision, class)
+}
+
+// actReportBodyVerb is a report body tnctl would write for a device check of verb.
+func actReportBodyVerb(verb, decision, class string) string {
+	return `{"v":1,"verb":"` + verb + `","decision":"` + decision + `","class":"` + class + `","approval":null}`
+}
+
+// TestRunTnctlActReport: a fresh report directory reaches tnctl, what it wrote decides the evidence,
+// and the directory is gone afterwards.
+func TestRunTnctlActReport(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	for _, tc := range []struct {
+		name string
+		body string
+		read bool
+	}{
+		{"allow read", actReportBody("allow", "read"), true},
+		{"allow change", actReportBody("allow", "change"), false},
+		{"confirm read", actReportBody("confirm", "read"), false},
+		{"refuse", actReportBody("refuse", ""), false},
+		{"no report", "", false},
+		{"bad version", `{"v":2,"decision":"allow","class":"read"}`, false},
+		{"bad JSON", `{not json`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reportDir string
+			fakeActExec(t, func(_ context.Context, _ string, _, env []string, _ string, _ time.Duration) (int, string, bool, error) {
+				path := envMap(env)["TNCTL_ACT_REPORT"]
+				if path == "" {
+					t.Error("the tnctl environment has no TNCTL_ACT_REPORT")
+					return 0, "", false, nil
+				}
+				if !filepath.IsAbs(path) || filepath.Base(path) != "report.json" {
+					t.Errorf("TNCTL_ACT_REPORT = %q, want an absolute path to report.json", path)
+				}
+				reportDir = filepath.Dir(path)
+				if info, err := os.Stat(reportDir); err != nil || info.Mode().Perm() != 0o700 {
+					t.Errorf("the report dir: %v, mode %v", err, info.Mode().Perm())
+				}
+				if tc.body != "" {
+					if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+						t.Errorf("write the report: %v", err)
+					}
+				}
+				return 0, "", false, nil
+			})
+			// exec is no read verb: only the report can make the call a read, and only when its
+			// verb is the one of the command the daemon ran.
+			res := tt.runTnctl(c.lead, json.RawMessage(`{"args":["exec","dev","--","df"],"why":"x"}`))
+			if res.IsError {
+				t.Fatalf("run_tnctl: %s", res.Text)
+			}
+			if res.ActRead != tc.read {
+				t.Errorf("ActRead = %v, want %v", res.ActRead, tc.read)
+			}
+			if _, err := os.Stat(reportDir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the report dir %s is still there: %v", reportDir, err)
+			}
+		})
+	}
+}
+
+// TestRunTnctlReportEvidence: the report's read reaches the turn's evidence; a change still needs
+// the Critic.
+func TestRunTnctlReportEvidence(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	class := "read"
+	fakeActExec(t, func(_ context.Context, _ string, _, env []string, _ string, _ time.Duration) (int, string, bool, error) {
+		path := envMap(env)["TNCTL_ACT_REPORT"]
+		_ = os.WriteFile(path, []byte(actReportBody("allow", class)), 0o600)
+		return 0, "", false, nil
+	})
+	blocks := []toolUse{{ID: "tu_1", Name: toolRunTnctl, Input: json.RawMessage(`{"args":["exec","dev","--","df"],"why":"x"}`)}}
+	if _, _, ok := tt.runToolBlocks(context.Background(), c.lead, -1, blocks, nil); !ok {
+		t.Fatal("runToolBlocks stopped")
+	}
+	acts := tt.actEvidence()
+	if len(acts) != 1 || !acts[0].Read || changedByAct(acts[0]) {
+		t.Errorf("an allow-read device call's evidence = %+v, want a read", acts)
+	}
+	class = "change"
+	if _, _, ok := tt.runToolBlocks(context.Background(), c.lead, -1,
+		[]toolUse{{ID: "tu_2", Name: toolRunTnctl, Input: json.RawMessage(`{"args":["exec","dev","--","df"],"why":"x"}`)}}, nil); !ok {
+		t.Fatal("runToolBlocks stopped")
+	}
+	acts = tt.actEvidence()
+	if len(acts) != 2 || acts[1].Read || !changedByAct(acts[1]) {
+		t.Errorf("an allow-change device call's evidence = %+v, want a change", acts)
+	}
+}
+
+// TestActReportVerb: the report is trusted only when its verb is the device verb of the command the
+// daemon ran. A platform write that follows its device check with --wait keeps its own write for the
+// Critic, even when the check's report says read.
+func TestActReportVerb(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	tt.d.cfg.ResolveCommand = func(args []string) ([]string, error) {
+		switch {
+		case len(args) >= 2 && args[0] == "config":
+			return args[:2], nil
+		case len(args) >= 2 && args[0] == "wg":
+			return args[:2], nil
+		case len(args) > 0:
+			return args[:1], nil
+		}
+		return nil, errors.New("no command")
+	}
+	for _, tc := range []struct {
+		name string
+		args string
+		verb string
+		read bool
+		why  string
+	}{
+		{"a config write keeps its write", `["config","set","robot-1","k","v","--wait=applied"]`, "config-wait", false, "a config-wait report never stands in for the write"},
+		{"exec trusts its own verb", `["exec","dev","--","df","-h"]`, "exec", true, "the device check ran exec"},
+		{"exec refuses another verb", `["exec","dev","--","df","-h"]`, "logs", false, "the report is of a different command"},
+		{"logs trusts its own verb", `["logs","dev"]`, "logs", true, "the device check ran logs"},
+		{"wg status trusts wg-status", `["wg","status","dev"]`, "wg-status", true, "the device check ran wg status"},
+		{"a pure config wait trusts config-wait", `["config","wait","robot-1","--for","applied"]`, "config-wait", true, "the device check ran config wait"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeActExec(t, func(_ context.Context, _ string, _, env []string, _ string, _ time.Duration) (int, string, bool, error) {
+				path := envMap(env)["TNCTL_ACT_REPORT"]
+				if err := os.WriteFile(path, []byte(actReportBodyVerb(tc.verb, "allow", "read")), 0o600); err != nil {
+					t.Errorf("write the report: %v", err)
+				}
+				return 0, "", false, nil
+			})
+			before := len(tt.actEvidence())
+			if _, _, ok := tt.runToolBlocks(context.Background(), c.lead, -1,
+				[]toolUse{{ID: "tu_" + tc.name, Name: toolRunTnctl, Input: json.RawMessage(`{"args":` + tc.args + `,"why":"x"}`)}}, nil); !ok {
+				t.Fatal("runToolBlocks stopped")
+			}
+			acts := tt.actEvidence()
+			if len(acts) != before+1 {
+				t.Fatalf("the call's evidence did not reach the turn: %d entries", len(acts)-before)
+			}
+			e := acts[len(acts)-1]
+			if e.Read != tc.read {
+				t.Errorf("Read = %v, want %v (%s)", e.Read, tc.read, tc.why)
+			}
+			if tc.read {
+				if changedByAct(e) {
+					t.Errorf("a read asked for the Critic (%s)", tc.why)
+				}
+			} else if !changedByAct(e) {
+				t.Errorf("changedByAct = false, want the write to reach the Critic (%s); evidence %+v", tc.why, e)
+			}
+		})
+	}
+}
+
+// TestReadActReport: the file's rules; each failure is no report.
+func TestReadActReport(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.json")
+	if err := os.WriteFile(good, []byte(actReportBody("allow", "read")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := readActReport(good); !ok || !actReportRead(r) {
+		t.Errorf("a good report = %+v, %v", r, ok)
+	}
+	if _, ok := readActReport(filepath.Join(dir, "missing.json")); ok {
+		t.Error("a missing file gave a report")
+	}
+	// A file of another mode is no report.
+	open := filepath.Join(dir, "open.json")
+	if err := os.WriteFile(open, []byte(actReportBody("allow", "read")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readActReport(open); ok {
+		t.Error("a 0644 file gave a report")
+	}
+	bad := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(bad, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readActReport(bad); ok {
+		t.Error("bad JSON gave a report")
+	}
+	big := filepath.Join(dir, "big.json")
+	if err := os.WriteFile(big, []byte(strings.Repeat(" ", maxActReport)+`{"v":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readActReport(big); ok {
+		t.Error("an oversized file gave a report")
+	}
+	// A link planted where the report should be is neither followed nor read.
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readActReport(link); ok {
+		t.Error("a link gave a report")
+	}
+	// A directory is not a regular file.
+	if _, ok := readActReport(dir); ok {
+		t.Error("a directory gave a report")
+	}
+}
+
+// TestPassthroughEnvDropsActReport: a value the daemon inherited never reaches another child.
+func TestPassthroughEnvDropsActReport(t *testing.T) {
+	env := coder.PassthroughEnv([]string{"PATH=/bin", "TNCTL_ACT_REPORT=/tmp/x/report.json"})
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "TNCTL_ACT_REPORT=") {
+			t.Errorf("PassthroughEnv kept %q", kv)
+		}
+	}
+}
+
+// TestRunTnctlActReportScript runs a fake tnctl executable that writes the report itself, through
+// the daemon's real exec path: the file's rules and the directory's removal hold end to end.
+func TestRunTnctlActReportScript(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "tnctl")
+	// tnctl writes the report 0600, as the daemon requires.
+	body := "#!/bin/sh\n(umask 077; printf '%s' '" + actReportBody("allow", "read") + "' > \"$TNCTL_ACT_REPORT\")\necho device output\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldExe := actExe
+	actExe = func() (string, error) { return script, nil }
+	t.Cleanup(func() { actExe = oldExe })
+
+	var reportPath string
+	realExec := actExec
+	fakeActExec(t, func(ctx context.Context, exe string, args, env []string, dir string, timeout time.Duration) (int, string, bool, error) {
+		reportPath = envMap(env)["TNCTL_ACT_REPORT"]
+		return realExec(ctx, exe, args, env, dir, timeout)
+	})
+	res := tt.runTnctl(c.lead, json.RawMessage(`{"args":["exec","dev","--","df"],"why":"x"}`))
+	if res.IsError || !res.ActRead {
+		t.Fatalf("the script's report was not read: error %v, ActRead %v, %s", res.IsError, res.ActRead, res.Text)
+	}
+	if !strings.Contains(res.Text, "device output") {
+		t.Errorf("the script's output = %q", res.Text)
+	}
+	if reportPath == "" {
+		t.Fatal("the tnctl environment had no TNCTL_ACT_REPORT")
+	}
+	if _, err := os.Stat(filepath.Dir(reportPath)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the report dir %s is still there: %v", filepath.Dir(reportPath), err)
+	}
+}
+
+// TestRunTnctlReportLinkAndOversized: a link planted at the report's path is not followed, an
+// oversized file is no report and a file of another mode is no report: each leaves the daemon's own
+// rule in charge.
+func TestRunTnctlReportLinkAndOversized(t *testing.T) {
+	c := actCouncil(t, actSnapshot(t, false, toolRunTnctl), "creator")
+	tt := actTurn(t, newWork(kindAsk, "", "q"), c)
+	target := filepath.Join(t.TempDir(), "target.json")
+	if err := os.WriteFile(target, []byte(actReportBody("allow", "read")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		plant func(path string)
+	}{
+		{"symlink", func(path string) {
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"oversized", func(path string) {
+			if err := os.WriteFile(path, []byte(strings.Repeat("x", maxActReport)+actReportBody("allow", "read")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"mode 0644", func(path string) {
+			if err := os.WriteFile(path, []byte(actReportBody("allow", "read")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeActExec(t, func(_ context.Context, _ string, _, env []string, _ string, _ time.Duration) (int, string, bool, error) {
+				tc.plant(envMap(env)["TNCTL_ACT_REPORT"])
+				return 0, "", false, nil
+			})
+			res := tt.runTnctl(c.lead, json.RawMessage(`{"args":["exec","dev","--","df"],"why":"x"}`))
+			if res.IsError {
+				t.Fatalf("run_tnctl: %s", res.Text)
+			}
+			if res.ActRead {
+				t.Errorf("a %s report made the call a read", tc.name)
+			}
+		})
 	}
 }

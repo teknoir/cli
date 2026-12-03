@@ -18,6 +18,12 @@ var (
 // actGrace is how long a stopped group has between SIGTERM and SIGKILL.
 const actGrace = 5 * time.Second
 
+// actNoFollow is O_NOFOLLOW: the act report is refused where a link is planted at its path.
+const actNoFollow = syscall.O_NOFOLLOW
+
+// actNonBlock is O_NONBLOCK: opening the act report never blocks, whatever is planted at its path.
+const actNonBlock = syscall.O_NONBLOCK
+
 // setActProcessGroup puts the command at the head of its own process group, so a stop reaches the
 // shells and programs it started.
 func setActProcessGroup(cmd *exec.Cmd) {

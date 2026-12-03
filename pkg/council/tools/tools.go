@@ -253,6 +253,9 @@ type Result struct {
 	Lead string
 	// Exit is the exit code of a command an act tool ran; nil when no command ran.
 	Exit *int
+	// ActRead reports that the act tool's own report says its command only read (a device command's
+	// class read): the turn's evidence counts the call as a read even when its verb would not.
+	ActRead bool
 }
 
 // Output is the result of a command a council tool ran itself (tnctl, the host agent): text that

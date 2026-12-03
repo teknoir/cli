@@ -69,7 +69,7 @@ func TestSkillBookSkipsUnreadable(t *testing.T) {
 	if got, want := book.names(), []string{"teknoir-platform"}; !equal(got, want) {
 		t.Errorf("names() = %v, want %v", got, want)
 	}
-	if digest := book.digest(book.names()); digest != "teknoir-platform: p" {
+	if digest := book.digest(book.names(), testReadView()); digest != "teknoir-platform: p" {
 		t.Errorf("digest = %q", digest)
 	}
 }
@@ -81,7 +81,7 @@ func TestSkillBookEmpty(t *testing.T) {
 		if got := book.names(); len(got) != 0 {
 			t.Errorf("names() = %v, want none", got)
 		}
-		if digest := book.digest(nil); digest != "" {
+		if digest := book.digest(nil, testReadView()); digest != "" {
 			t.Errorf("digest = %q, want empty", digest)
 		}
 		if _, _, err := book.read("teknoir-platform", 0, testReadView()); err == nil {
@@ -133,15 +133,15 @@ func TestSkillBookMatchesTheEmbeddedKit(t *testing.T) {
 			t.Errorf("%s: a cut page has no [more] line", name)
 		}
 	}
-	if got, want := book.digest(skillNames), strings.Join(lines, "\n"); got != want {
+	if got, want := book.digest(skillNames, testReadView()), strings.Join(lines, "\n"); got != want {
 		t.Errorf("digest = %q, want %q", got, want)
 	}
 	// A subset gives the lines of that subset, in its order.
-	if got, want := book.digest([]string{"teknoir-robots", "teknoir-platform"}), lines[1]+"\n"+lines[0]; got != want {
+	if got, want := book.digest([]string{"teknoir-robots", "teknoir-platform"}, testReadView()), lines[1]+"\n"+lines[0]; got != want {
 		t.Errorf("digest of a subset = %q, want %q", got, want)
 	}
 	// A name the book does not carry gives no line.
-	if got := book.digest([]string{"nope", "teknoir-platform"}); got != lines[0] {
+	if got := book.digest([]string{"nope", "teknoir-platform"}, testReadView()); got != lines[0] {
 		t.Errorf("digest with an unknown name = %q", got)
 	}
 }
@@ -206,7 +206,7 @@ func TestKitFSOverlayPrefersTheDir(t *testing.T) {
 	if got := book.names(); !equal(got, want) {
 		t.Errorf("names() = %v, want %v", got, want)
 	}
-	if got := book.digest([]string{"teknoir-platform"}); got != "teknoir-platform: the platform, as the bot's kit has it" {
+	if got := book.digest([]string{"teknoir-platform"}, testReadView()); got != "teknoir-platform: the platform, as the bot's kit has it" {
 		t.Errorf("the digest = %q, want the dir's guide", got)
 	}
 }
@@ -311,8 +311,8 @@ func TestKitFSUnlistableDirFallsBackEntirely(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	want := newSkillBook(embedkit.FS).digest([]string{"teknoir-platform"})
-	if got := newSkillBook(KitFS(dir)).digest([]string{"teknoir-platform"}); got != want {
+	want := newSkillBook(embedkit.FS).digest([]string{"teknoir-platform"}, testReadView())
+	if got := newSkillBook(KitFS(dir)).digest([]string{"teknoir-platform"}, testReadView()); got != want {
 		t.Errorf("the digest = %q, want the embedded guide's %q", got, want)
 	}
 	data, err := fs.ReadFile(KitFS(dir), "skills/teknoir-platform/SKILL.md")
@@ -389,7 +389,7 @@ func TestKitFSGuideIsAPlainFile(t *testing.T) {
 	if got := book.names(); !equal(got, skillNames) {
 		t.Errorf("names() = %v, want the embedded kit's %v", got, skillNames)
 	}
-	if got := book.digest([]string{"teknoir-platform"}); got == "" {
+	if got := book.digest([]string{"teknoir-platform"}, testReadView()); got == "" {
 		t.Error("the platform guide has no digest")
 	}
 }
@@ -413,7 +413,7 @@ func TestSkillBookFollowsSymlinkedDir(t *testing.T) {
 	if got := b.names(); len(got) != len(skillNames) || got[0] != "teknoir-platform" {
 		t.Fatalf("names = %v", got)
 	}
-	if got := b.digest([]string{"teknoir-platform"}); got != "teknoir-platform: LINKED" {
+	if got := b.digest([]string{"teknoir-platform"}, testReadView()); got != "teknoir-platform: LINKED" {
 		t.Fatalf("digest = %q", got)
 	}
 }
@@ -560,7 +560,7 @@ func TestReadSkillServesANamedExtraGuide(t *testing.T) {
 	if res.IsError || res.Text != "z" {
 		t.Fatalf("read_skill = %+v, want the extra guide's body", res)
 	}
-	if got, want := d.book.digest(r.Skills), "zeta-extra: the guide zeta-extra"; got != want {
+	if got, want := d.book.digest(r.Skills, testReadView()), "zeta-extra: the guide zeta-extra"; got != want {
 		t.Errorf("digest = %q, want %q", got, want)
 	}
 	if enum := stringEnum(t, readSkillTool(r.Skills), "name"); !equal(enum, []string{"zeta-extra"}) {
@@ -577,7 +577,7 @@ func TestReadSkillServesANamedExtraGuide(t *testing.T) {
 	if enum := stringEnum(t, readSkillTool(other.Skills), "name"); !equal(enum, []string{"teknoir-platform"}) {
 		t.Errorf("a role without the extra has the enum %v", enum)
 	}
-	if digest := d.book.digest(other.Skills); strings.Contains(digest, "zeta-extra") {
+	if digest := d.book.digest(other.Skills, testReadView()); strings.Contains(digest, "zeta-extra") {
 		t.Errorf("a role without the extra has it in its digest: %q", digest)
 	}
 	if res := runReadSkill(tr, other, json.RawMessage(`{"name":"zeta-extra","offset":0}`)); !res.IsError {
@@ -796,17 +796,28 @@ func TestSkillBookBrokenTags(t *testing.T) {
 	}
 }
 
-// TestKitViewFor: the daemon's view is a bot's at the role's level, with the snapshot's host access,
-// and device access is off until the later task that reads it.
+// TestKitViewFor: the daemon's view is a bot's at the role's level, with the snapshot's host and
+// device access; device access is meaningful at creator only.
 func TestKitViewFor(t *testing.T) {
 	for level, want := range map[string]string{
 		"none": "none", "read": "read", "creator": "creator", "": "none", "other": "none",
 	} {
-		if got := kitViewFor(level, false); got.Level != want || got.Person || got.Device || got.Host {
-			t.Errorf("kitViewFor(%q, false) = %+v", level, got)
+		if got := kitViewFor(level, false, false); got.Level != want || got.Person || got.Device || got.Host {
+			t.Errorf("kitViewFor(%q, false, false) = %+v", level, got)
 		}
 	}
-	if got := kitViewFor("creator", true); !got.Host {
-		t.Errorf("kitViewFor(creator, true) = %+v, want Host", got)
+	for _, tc := range []struct{ level, wantLevel string }{
+		{"none", "none"}, {"read", "read"}, {"creator", "creator"}, {"", "none"}, {"other", "none"},
+	} {
+		got := kitViewFor(tc.level, false, true)
+		if got.Level != tc.wantLevel || got.Person || got.Host {
+			t.Errorf("kitViewFor(%q, false, true) = %+v", tc.level, got)
+		}
+		if wantDevice := tc.wantLevel == "creator"; got.Device != wantDevice {
+			t.Errorf("kitViewFor(%q, false, true).Device = %v, want %v", tc.level, got.Device, wantDevice)
+		}
+	}
+	if got := kitViewFor("creator", true, true); !got.Host || !got.Device {
+		t.Errorf("kitViewFor(creator, true, true) = %+v, want Host and Device", got)
 	}
 }

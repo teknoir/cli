@@ -36,14 +36,14 @@ func TestKitFSSkipsAFIFO(t *testing.T) {
 	done := make(chan result, 1)
 	go func() {
 		b := newSkillBook(KitFS(dir))
-		done <- result{b.names(), b.digest([]string{"teknoir-platform"})}
+		done <- result{b.names(), b.digest([]string{"teknoir-platform"}, testReadView())}
 	}()
 	select {
 	case r := <-done:
 		if !equal(r.names, skillNames) {
 			t.Errorf("names() = %v, want the embedded kit's %v", r.names, skillNames)
 		}
-		if want := newSkillBook(KitFS("")).digest([]string{"teknoir-platform"}); r.digest != want {
+		if want := newSkillBook(KitFS("")).digest([]string{"teknoir-platform"}, testReadView()); r.digest != want {
 			t.Errorf("digest = %q, want the embedded guide's %q", r.digest, want)
 		}
 	case <-time.After(2 * time.Second):
@@ -83,7 +83,7 @@ func TestKitFSFollowsASymlinkedGuideFile(t *testing.T) {
 	if err := os.Symlink(target, file); err != nil {
 		t.Skip(err)
 	}
-	if got := newSkillBook(KitFS(dir)).digest([]string{"teknoir-platform"}); got != "teknoir-platform: LINKED FILE" {
+	if got := newSkillBook(KitFS(dir)).digest([]string{"teknoir-platform"}, testReadView()); got != "teknoir-platform: LINKED FILE" {
 		t.Errorf("digest = %q, want the linked file's", got)
 	}
 }
@@ -95,7 +95,7 @@ func TestSkillBookCutsALongDescription(t *testing.T) {
 	if err := os.WriteFile(file, []byte("---\nname: teknoir-platform\ndescription: "+long+"\n---\nbody\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := newSkillBook(KitFS(dir)).digest([]string{"teknoir-platform"})
+	got := newSkillBook(KitFS(dir)).digest([]string{"teknoir-platform"}, testReadView())
 	if max := len("teknoir-platform") + len(": ") + maxSkillDescription + len("…"); len(got) > max {
 		t.Errorf("the digest line is %d bytes, want at most %d", len(got), max)
 	}

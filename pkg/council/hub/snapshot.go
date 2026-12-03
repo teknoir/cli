@@ -25,6 +25,9 @@ type Snapshot struct {
 	// acts as its creator, and the creator is a teamspace admin). An older hub sends neither it nor
 	// MayChange, and false is what the daemon assumes.
 	HostAccess bool `json:"hostAccess"`
+	// DeviceAccess: the hub lets this bot run device commands as its creator for this turn. An older
+	// hub sends none: false.
+	DeviceAccess bool `json:"deviceAccess"`
 	// MayChange is a routine that may make changes: it runs at the bot's level rather than read.
 	MayChange bool `json:"mayChange"`
 	// Budget lowers the turn's token cap; nil on a member turn.

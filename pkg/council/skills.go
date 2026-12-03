@@ -121,16 +121,25 @@ func (b *skillBook) names() []string {
 	return append(out, b.extra...)
 }
 
-// digest is one line per named guide: "<name>: <description>" from its frontmatter. A name the book
-// does not carry, and a guide without a description, gives no line.
-func (b *skillBook) digest(names []string) string {
+// digest is one line per named guide: "<name>: <description>" from its frontmatter, rendered for the
+// reader's view. A name the book does not carry, and a guide without a description, gives no line;
+// neither does a description the view removes whole (one written for another audience only). A
+// description whose tags are broken gives that line as it is: read_skill reports the guide's error.
+func (b *skillBook) digest(names []string, v agentkit.View) string {
 	lines := make([]string, 0, len(names))
 	for _, name := range names {
 		s, ok := b.skills[name]
 		if !ok || s.description == "" {
 			continue
 		}
-		lines = append(lines, name+": "+s.description)
+		desc := s.description
+		if out, err := agentkit.RenderBody([]byte(desc), v); err == nil {
+			desc = string(out)
+		}
+		if strings.TrimSpace(desc) == "" {
+			continue
+		}
+		lines = append(lines, name+": "+desc)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -210,11 +219,11 @@ func viewKey(v agentkit.View) string {
 }
 
 // kitViewFor is the view of the kit a role running at level reads, on a bot whose computer may or
-// may not be its own: a bot view, never a person's.
-func kitViewFor(level string, hostAccess bool) agentkit.View {
-	// The snapshot's device-access flag is not read yet: Device is false until the later task that
-	// adds it, so a creator reader gets the nodevice text.
-	return agentkit.View{Level: levelOrNone(level), Device: false, Host: hostAccess}
+// may not be its own and whose hub may or may not give it device access: a bot view, never a
+// person's. Device access is meaningful at creator only.
+func kitViewFor(level string, hostAccess, deviceAccess bool) agentkit.View {
+	level = levelOrNone(level)
+	return agentkit.View{Level: level, Device: level == "creator" && deviceAccess, Host: hostAccess}
 }
 
 // KitFS is the guides of a bot's computer: the kit directory dir first, and the kit embedded in

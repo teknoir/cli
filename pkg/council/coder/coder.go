@@ -179,6 +179,10 @@ type Task struct {
 	ApprovalWait string
 	// Prompt is the coder task, 1 to MaxPromptBytes bytes of UTF-8.
 	Prompt string
+	// ConfigVariant picks OpenCode's config file beside Config.ConfigFile: "none", "read", "creator"
+	// or "creator-device" reads opencode-<variant>.json from the same directory. Empty, a variant
+	// whose file is missing or not a regular file, uses Config.ConfigFile itself.
+	ConfigVariant string
 	// Effort is "low", "medium" or "high"; anything else means "high".
 	Effort string
 	// OnUpdate gets the progress updates, in order, from one goroutine. It must not block.
@@ -280,7 +284,8 @@ var passSet = func() map[string]bool {
 
 // PassthroughEnv is those variables of environ that a child of the daemon inherits, in environ's
 // order, each name once: the environment of another child the daemon runs itself, tnctl through the
-// council's run_tnctl.
+// council's run_tnctl. The allowlist also drops TNCTL_ACT_REPORT, which only the daemon sets, for
+// one run_tnctl call.
 func PassthroughEnv(environ []string) []string {
 	out := make([]string, 0, len(passthrough))
 	seen := make(map[string]bool, len(passthrough))
@@ -300,9 +305,10 @@ type Runner struct {
 	cfg Config
 	// sem is the lock: a buffered channel, so waiting for it can select on the turn's context.
 	sem chan struct{}
-	// mu guards the once-only log of a statfs that fails.
+	// mu guards the once-only logs: a statfs that fails, and a missing config variant.
 	mu            sync.Mutex
 	diskErrLogged bool
+	variantLogged map[string]bool
 }
 
 // New returns the coder runner of a daemon. Zero Config fields take the defaults.
@@ -392,14 +398,15 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 
 	// A wrong image must fail here, saying which path is missing, not later with OpenCode's own
 	// error for a config it could not read or a directory it could not write.
-	if err := r.checkOpenCode(); err != nil {
+	configFile := r.configFile(task)
+	if err := r.checkOpenCode(configFile); err != nil {
 		rep.Reason = ReasonStart
 		rep.Error = cutTotal(sanitize(err.Error()), MaxErrorBytes)
 		r.cfg.Logf("coder: turn %s: %v", turn, err)
 		return rep
 	}
 
-	env := r.environment(task)
+	env := r.environment(task, configFile)
 	dir, err := r.workDir(thread)
 	if err != nil {
 		rep.Reason = ReasonStart
@@ -769,22 +776,45 @@ func gitCommand(git, dir string, env []string, args ...string) (*exec.Cmd, conte
 	return cmd, cancel
 }
 
+// configFile is the OpenCode config file of a task: the variant's own beside Config.ConfigFile when
+// the variant names one the image has, and Config.ConfigFile otherwise. A missing variant is how an
+// image from before the variants looks, so it is logged once and not refused.
+func (r *Runner) configFile(task Task) string {
+	if task.ConfigVariant == "" {
+		return r.cfg.ConfigFile
+	}
+	p := filepath.Join(filepath.Dir(r.cfg.ConfigFile), "opencode-"+task.ConfigVariant+".json")
+	if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+		return p
+	}
+	r.mu.Lock()
+	if !r.variantLogged[p] {
+		if r.variantLogged == nil {
+			r.variantLogged = map[string]bool{}
+		}
+		r.variantLogged[p] = true
+		r.cfg.Logf("coder: config variant %s is missing, using %s", p, r.cfg.ConfigFile)
+	}
+	r.mu.Unlock()
+	return r.cfg.ConfigFile
+}
+
 // checkOpenCode refuses a run whose OpenCode configuration is not where the image puts it: the
 // config file must be a readable regular file, and the config home must hold OpenCode's own
 // directory. Either being wrong is a wrong image, and OpenCode's own error for it is the less
 // clear one.
-func (r *Runner) checkOpenCode() error {
-	f, err := os.Open(r.cfg.ConfigFile)
+func (r *Runner) checkOpenCode(configFile string) error {
+	f, err := os.Open(configFile)
 	if err != nil {
-		return fmt.Errorf("council coder: OpenCode's config file %s is not readable: %w", r.cfg.ConfigFile, err)
+		return fmt.Errorf("council coder: OpenCode's config file %s is not readable: %w", configFile, err)
 	}
 	info, err := f.Stat()
 	_ = f.Close()
 	if err != nil {
-		return fmt.Errorf("council coder: OpenCode's config file %s: %w", r.cfg.ConfigFile, err)
+		return fmt.Errorf("council coder: OpenCode's config file %s: %w", configFile, err)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("council coder: OpenCode's config file %s is not a regular file", r.cfg.ConfigFile)
+		return fmt.Errorf("council coder: OpenCode's config file %s is not a regular file", configFile)
 	}
 	dir := filepath.Join(r.cfg.ConfigHome, "opencode")
 	di, err := os.Stat(dir)
@@ -848,7 +878,7 @@ func effortOf(effort string) string {
 // directories, and the coder's own, and nothing else. OpenCode reads only the image's config: a
 // project config in the work directory would let the coder change where its key is sent, and the
 // skills come from that config's own paths instead of the work directory.
-func (r *Runner) environment(task Task) []string {
+func (r *Runner) environment(task Task, configFile string) []string {
 	env := make([]string, 0, len(passthrough)+12)
 	seen := make(map[string]bool, len(passthrough))
 	for _, kv := range r.cfg.Environ() {
@@ -866,7 +896,7 @@ func (r *Runner) environment(task Task) []string {
 		"XDG_STATE_HOME="+filepath.Join(home, ".local", "state"),
 		"XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
 		"XDG_CONFIG_HOME="+r.cfg.ConfigHome,
-		"OPENCODE_CONFIG="+r.cfg.ConfigFile,
+		"OPENCODE_CONFIG="+configFile,
 		"OPENCODE_DISABLE_PROJECT_CONFIG=1",
 		"TEKNOIRBOT_TURN="+task.TurnID,
 		"TEKNOIRBOT_CLAIM="+task.Claim,
@@ -893,8 +923,19 @@ func validateTask(task Task) error {
 		return fmt.Errorf("the prompt is %d bytes, not at most %d", len(task.Prompt), MaxPromptBytes)
 	case !utf8.ValidString(task.Prompt):
 		return errors.New("the prompt is not valid UTF-8")
+	case !validVariant(task.ConfigVariant):
+		return fmt.Errorf("the config variant %q is not none, read, creator or creator-device", task.ConfigVariant)
 	}
 	return nil
+}
+
+// validVariant reports whether v names a config variant the image may carry.
+func validVariant(v string) bool {
+	switch v {
+	case "", "none", "read", "creator", "creator-device":
+		return true
+	}
+	return false
 }
 
 // lookPath finds name in the PATH of env, the environment the child gets, not this process's.
