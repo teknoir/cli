@@ -465,6 +465,9 @@ const ansibleExtraVarFileMax = 1 << 20
 // botExtraVarsUsage is what every refusal of a -e value in bot mode tells the person to use.
 const botExtraVarsUsage = "use -e key=value, -e '{...}' or -e @file"
 
+// botExtraVarsYAMLUsage is the tail of a refusal of YAML constructs ansible's loader acts on.
+const botExtraVarsYAMLUsage = botExtraVarsUsage + " without YAML tags, anchors or merge keys"
+
 // botExtraVarsUsageErr is a refusal of a -e value with the accepted forms appended.
 func botExtraVarsUsageErr(format string, args ...any) error {
 	return usageErr("%s: %s", fmt.Sprintf(format, args...), botExtraVarsUsage)
@@ -506,6 +509,9 @@ func checkBotExtraVars(value string) error {
 	case '[':
 		return botExtraVarsUsageErr("--extra-vars %s: a top-level list is not a map of variables", value)
 	case '{':
+		if what := botYAMLRefusal([]byte(value)); what != "" {
+			return usageErr("--extra-vars %s: %s: %s", value, what, botExtraVarsYAMLUsage)
+		}
 		m, ok := botExtraVarsMap([]byte(value))
 		if !ok {
 			return botExtraVarsUsageErr("--extra-vars %s: inline variables must be a map", value)
@@ -539,6 +545,9 @@ func botExtraVarsFile(value string) ([]byte, error) {
 	if len(b) > ansibleExtraVarFileMax {
 		return nil, usageErr("--extra-vars %s: the file is too large", value)
 	}
+	if what := botYAMLRefusal(b); what != "" {
+		return nil, usageErr("--extra-vars %s: %s: %s", value, what, botExtraVarsYAMLUsage)
+	}
 	m, ok := botExtraVarsMap(b)
 	if !ok {
 		return nil, usageErr("--extra-vars %s: the file is not a map of variables", value)
@@ -547,6 +556,46 @@ func botExtraVarsFile(value string) ([]byte, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// botYAMLRefusal returns what in b ansible's YAML loader would act on but tnctl's reading of the
+// text would not, or "" when there is nothing (or b is not YAML at all). ansible's loader merges a
+// YAML merge key and honours a tag: `{!!merge x: {ansible_become: true}}` sets ansible_become while
+// a plain map read sees only the key x, and an anchored alias repeats a value's text under another
+// key. JSON has none of these constructs, so a value only JSON parses (a YAML error) is fine.
+func botYAMLRefusal(b []byte) string {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return ""
+	}
+	return botYAMLRefusalNode(&doc)
+}
+
+// botYAMLRefusalNode walks n for an alias, an anchored value, an explicit tag or a merge key.
+func botYAMLRefusalNode(n *yaml.Node) string {
+	if n.Kind == yaml.AliasNode {
+		return "a YAML alias (*) is not accepted in bot mode"
+	}
+	if n.Anchor != "" {
+		return "a YAML anchor (&) is not accepted in bot mode"
+	}
+	if n.Style&yaml.TaggedStyle != 0 {
+		return fmt.Sprintf("the YAML tag %s is not accepted in bot mode", n.Tag)
+	}
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			// A merge key is `<<`, plain or quoted, or any key ansible's loader resolves to !!merge.
+			if k := n.Content[i]; k.Value == "<<" || k.Tag == "!!merge" {
+				return "a YAML merge key (<<) is not accepted in bot mode"
+			}
+		}
+	}
+	for _, c := range n.Content {
+		if what := botYAMLRefusalNode(c); what != "" {
+			return what
+		}
+	}
+	return ""
 }
 
 // botExtraVarsMap parses JSON or YAML into a map, as ansible's loader does: JSON first (a duplicate
@@ -799,19 +848,147 @@ const (
 func botAnsiblePinPath(dir string) string     { return filepath.Join(dir, "pin.json") }
 func botAnsibleListPinPath(dir string) string { return filepath.Join(dir, "pin-list.json") }
 
-// botAnsiblePinStatic are the connection keys every bot ansible run pins: the transport, the ssh
-// binary, empty ssh extra arguments, sudo as the become method and no private key file.
-func botAnsiblePinStatic() map[string]any {
-	return map[string]any{
-		"ansible_connection":       "ssh",
-		"ansible_ssh_executable":   "ssh",
-		"ansible_ssh_common_args":  "",
-		"ansible_ssh_extra_args":   "",
-		"ansible_scp_extra_args":   "",
-		"ansible_sftp_extra_args":  "",
-		"ansible_become_method":    "sudo",
-		"ansible_private_key_file": "",
+// botAnsiblePinVar is one variable of the pin with a fixed value.
+type botAnsiblePinVar struct {
+	name  string
+	value any
+}
+
+// botAnsiblePinVars is every name ansible's connection/ssh and become/sudo options read, each pinned
+// to a fixed value: the union of their vars: lists in ansible-core 2.18.20 (the council image) and
+// 2.21.5 (the dev host), with the values resolved against both by their own config manager. Pinning
+// one name of an option is not enough: ConfigManager._loop_entries walks the vars: list in order and
+// keeps the LAST name the variables define, whatever its precedence, so a host_vars/group_vars entry
+// for a later alias (`ansible_ssh_user`, `ansible_ssh_private_key_file`, `ansible_sftp_executable`)
+// beats a pin of the first one. Every alias therefore gets the same value. The per-host templates
+// (host, remote_user, ssh_args, become_pass) are in botAnsiblePinTemplated; this table is the rest.
+//
+// option                 vars                                                              pin
+// connection/ssh:
+//
+//	control_path           ansible_control_path                                               ""
+//	control_path_dir       ansible_control_path_dir                                           "~/.ansible/cp"
+//	host                   inventory_hostname                                                 unpinned: the magic name ansible always defines; it comes first in the vars: list, so the pinned aliases after it win
+//	                       ansible_host, ansible_ssh_host,                                    host template
+//	                       delegated_vars['ansible_host'], delegated_vars['ansible_ssh_host']  host template (2.18.20 lists these two names too)
+//	host_key_checking      ansible_host_key_checking, ansible_ssh_host_key_checking           true
+//	password               ansible_password, ansible_ssh_pass, ansible_ssh_password            "" (the platform's login uses the key, never a password)
+//	password_mechanism     ansible_ssh_password_mechanism (2.21.5 only)                       "ssh_askpass"
+//	pipelining             ansible_pipelining, ansible_ssh_pipelining                         false
+//	pkcs11_provider        ansible_ssh_pkcs11_provider                                        ""
+//	port                   ansible_port, ansible_ssh_port                                     22
+//	private_key            ansible_private_key, ansible_ssh_private_key                      "" (2.21.5 only)
+//	private_key_file       ansible_private_key_file, ansible_ssh_private_key_file              ""
+//	private_key_passphrase ansible_private_key_passphrase, ansible_ssh_private_key_passphrase  ""
+//	reconnection_retries   ansible_ssh_retries                                                0
+//	remote_user            ansible_user, ansible_ssh_user                                     user template
+//	scp_executable         ansible_scp_executable                                             "scp"
+//	scp_extra_args         ansible_scp_extra_args                                             ""
+//	sftp_batch_mode        ansible_sftp_batch_mode                                            true
+//	sftp_executable        ansible_sftp_executable                                            "sftp"
+//	sftp_extra_args        ansible_sftp_extra_args                                            ""
+//	ssh_args               ansible_ssh_args                                                   ssh args template
+//	ssh_common_args        ansible_ssh_common_args                                            ""
+//	ssh_executable         ansible_ssh_executable                                             "ssh"
+//	ssh_extra_args         ansible_ssh_extra_args                                             ""
+//	ssh_transfer_method    ansible_ssh_transfer_method                                         "smart"
+//	sshpass_prompt         ansible_sshpass_prompt                                             ""
+//	timeout                ansible_ssh_timeout                                                10
+//	use_tty                ansible_ssh_use_tty                                                 true
+//	verbosity              ansible_ssh_verbosity                                               0
+//
+// become/sudo (ansible_become_method itself is pinned to "sudo" below):
+//
+//	become_exe             ansible_become_exe, ansible_sudo_exe                              "sudo"
+//	become_flags           ansible_become_flags, ansible_sudo_flags                          "-H -S -n"
+//	become_pass            ansible_become_pass, ansible_become_password, ansible_sudo_pass     "" (the host's login password only for a root grant, as a template)
+//	become_user            ansible_become_user, ansible_sudo_user                            unpinned: it is the user the person asked to become, and root detection already covers it
+//	sudo_chdir             ansible_sudo_chdir (2.21.5 only)                                   unpinned: it changes only the remote working directory, not the target, the user, the credential or the executable
+//
+// ssh_args carries ControlPath, so control_path and control_path_dir are never used; they are
+// pinned anyway. Regenerate this table (and the test's copy) if the council image's ansible-core
+// changes.
+var botAnsiblePinVars = []botAnsiblePinVar{
+	// connection/ssh
+	{"ansible_control_path", ""},
+	{"ansible_control_path_dir", "~/.ansible/cp"},
+	{"ansible_host_key_checking", true},
+	{"ansible_ssh_host_key_checking", true},
+	{"ansible_password", ""},
+	{"ansible_ssh_pass", ""},
+	{"ansible_ssh_password", ""},
+	{"ansible_ssh_password_mechanism", "ssh_askpass"},
+	{"ansible_pipelining", false},
+	{"ansible_ssh_pipelining", false},
+	{"ansible_ssh_pkcs11_provider", ""},
+	{"ansible_port", 22},
+	{"ansible_ssh_port", 22},
+	{"ansible_private_key", ""},
+	{"ansible_ssh_private_key", ""},
+	{"ansible_private_key_file", ""},
+	{"ansible_ssh_private_key_file", ""},
+	{"ansible_private_key_passphrase", ""},
+	{"ansible_ssh_private_key_passphrase", ""},
+	{"ansible_ssh_retries", 0},
+	{"ansible_scp_executable", "scp"},
+	{"ansible_scp_extra_args", ""},
+	{"ansible_sftp_batch_mode", true},
+	{"ansible_sftp_executable", "sftp"},
+	{"ansible_sftp_extra_args", ""},
+	{"ansible_ssh_common_args", ""},
+	{"ansible_ssh_executable", "ssh"},
+	{"ansible_ssh_extra_args", ""},
+	{"ansible_ssh_transfer_method", "smart"},
+	{"ansible_sshpass_prompt", ""},
+	{"ansible_ssh_timeout", 10},
+	{"ansible_ssh_use_tty", true},
+	{"ansible_ssh_verbosity", 0},
+	// become/sudo
+	{"ansible_become_exe", "sudo"},
+	{"ansible_sudo_exe", "sudo"},
+	{"ansible_become_flags", "-H -S -n"},
+	{"ansible_sudo_flags", "-H -S -n"},
+	{"ansible_become_pass", ""},
+	{"ansible_become_password", ""},
+	{"ansible_sudo_pass", ""},
+}
+
+// botAnsiblePinTemplated are the pin's per-host variables: every alias of host, remote_user and
+// ssh_args, as templates over tnctl_hosts, so one pin serves every host and delegating to another
+// fleet host keeps that host's login.
+func botAnsiblePinTemplated() map[string]string {
+	return map[string]string{
+		"ansible_host":                       botAnsiblePinHostTemplate,
+		"ansible_ssh_host":                   botAnsiblePinHostTemplate,
+		"delegated_vars['ansible_host']":     botAnsiblePinHostTemplate,
+		"delegated_vars['ansible_ssh_host']": botAnsiblePinHostTemplate,
+		"ansible_user":                       botAnsiblePinUserTemplate,
+		"ansible_ssh_user":                   botAnsiblePinUserTemplate,
+		"ansible_ssh_args":                   botAnsiblePinSSHArgsTemplate,
 	}
+}
+
+// botAnsiblePinBecomeTemplated are the pin's names for the become password, all templates over
+// tnctl_hosts, set only for a root grant.
+var botAnsiblePinBecomeTemplated = []string{
+	"ansible_become_pass",
+	"ansible_become_password",
+	"ansible_sudo_pass",
+}
+
+// botAnsiblePinStatic are the connection keys every bot ansible run pins: the transport, sudo as the
+// become method, and every variable of every connection/ssh and become/sudo option, aliases
+// included, each to a value that cannot change the target, the user, the credential, the executable
+// or run a local command (see the table above). The per-host values are added by
+// writeBotAnsiblePin.
+func botAnsiblePinStatic() map[string]any {
+	pin := make(map[string]any, len(botAnsiblePinVars)+len(botAnsiblePinTemplated())+1)
+	for _, v := range botAnsiblePinVars {
+		pin[v.name] = v.value
+	}
+	pin["ansible_connection"] = "ssh"
+	pin["ansible_become_method"] = "sudo"
+	return pin
 }
 
 // writeBotAnsibleListPin writes the listing run's pin: the connection keys only.
@@ -851,11 +1028,13 @@ func writeBotAnsiblePin(in botAnsibleRunInput, logins []botAnsibleLogin) error {
 	}
 	pin := botAnsiblePinStatic()
 	pin["tnctl_hosts"] = hosts
-	pin["ansible_host"] = botAnsiblePinHostTemplate
-	pin["ansible_user"] = botAnsiblePinUserTemplate
-	pin["ansible_ssh_args"] = botAnsiblePinSSHArgsTemplate
+	for name, tmpl := range botAnsiblePinTemplated() {
+		pin[name] = tmpl
+	}
 	if becomePass {
-		pin["ansible_become_pass"] = botAnsiblePinBecomePassTemplate
+		for _, name := range botAnsiblePinBecomeTemplated {
+			pin[name] = botAnsiblePinBecomePassTemplate
+		}
 	}
 	body, err := json.MarshalIndent(pin, "", "  ")
 	if err != nil {

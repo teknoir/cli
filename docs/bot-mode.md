@@ -103,12 +103,17 @@ the platform to sign each SSH login (`tnctl wg status` shows whether the tunnel 
   `-e/--extra-vars` that sets a top-level `ansible_*` variable. A bot's `-e` is read strictly: only `key=value`
   words (plain names, no backslash or line break, no leading whitespace), inline JSON/YAML whose first byte is `{`
   and which is a map, and `@file` (copied into the run's directory and run from there) are accepted; anything else
-  is exit 2 with `use -e key=value, -e '{...}' or -e @file`. In bot mode every long option is spelled in full: a
+  is exit 2 with `use -e key=value, -e '{...}' or -e @file`. YAML tags, anchors and merge keys are refused too,
+  inline and in an `@file` (`use -e key=value, -e '{...}' or -e @file without YAML tags, anchors or merge keys`):
+  ansible's loader acts on `{!!merge x: {ansible_become: true}}`, `{<<: {a: 1}}`, `{a: &x 1, b: *x}` and the like
+  even when a plain map read does not. In bot mode every long option is spelled in full: a
   prefix (`--priv`, `--extra`) or an unknown option (`--foo`) is refused with exit 2, `-e=VALUE` is read as argparse
   reads it, and `--` is refused. tnctl's pins win over files and vars: it appends its own `-e @<run dir>/pin.json`
-  as the last arguments, so `ansible_connection`, the ssh executable and extra arguments, the become method and the
-  private key file, and each host's login and ssh args, are tnctl's whatever the inventory, a
-  `host_vars/`/`group_vars/` file or the argv says. ansible's configuration is pinned too: every inherited
+  as the last arguments, so `ansible_connection`, every variable of every ssh connection option and its aliases
+  (`ansible_user` and `ansible_ssh_user`, `ansible_host` and `ansible_ssh_host`, `ansible_private_key_file` and
+  `ansible_ssh_private_key_file`, the ssh/sftp/scp executables, every extra-args and password variable), the become
+  method with `sudo` and its executable and flags, and each host's login and ssh args, are tnctl's whatever the
+  inventory, a `host_vars/`/`group_vars/` file or the argv says. ansible's configuration is pinned too: every inherited
   `ANSIBLE_*` variable is dropped except a few benign ones, and `ANSIBLE_CONFIG` is the run's own `[defaults]`-only
   file. An argv that selects no device exits 3
   (`no device matches`), and so does a device with no usable login. `ansible` exiting 8 (a host was unreachable

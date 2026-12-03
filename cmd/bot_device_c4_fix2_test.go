@@ -208,8 +208,11 @@ exit 0
 			t.Errorf("the pin %s = %v, want %q", k, pin[k], want)
 		}
 	}
-	if _, ok := pin["ansible_become_pass"]; ok {
-		t.Error("a read grant's pin carries a become password")
+	// Every become-password name is pinned to empty for a read grant, never to the template.
+	for _, name := range botAnsiblePinBecomeTemplated {
+		if pin[name] != "" {
+			t.Errorf("a read grant's pin %s = %v, want an empty pin", name, pin[name])
+		}
 	}
 	hosts, _ := pin["tnctl_hosts"].(map[string]any)
 	scout, _ := hosts["scout"].(map[string]any)
@@ -270,7 +273,7 @@ exit 0
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(b), "root-pass") || strings.Contains(string(b), "ansible_become_pass") {
+	if strings.Contains(string(b), "root-pass") || strings.Contains(string(b), botAnsiblePinBecomePassTemplate) {
 		t.Errorf("the password survived the tool: %s", b)
 	}
 	if !strings.Contains(string(b), botAnsiblePinUserTemplate) {

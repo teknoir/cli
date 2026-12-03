@@ -128,15 +128,31 @@ refusal):
 - `@file`: the file must be a map with no top-level `ansible_` key (any case). tnctl copies the file's bytes into
   the run's directory (`ev-<n>.yml`, `0600`) and runs that copy, so a change to the original after the check cannot
   reach the run.
+- No YAML tags, anchors or merge keys, inline or in an `@file` (`use -e key=value, -e '{...}' or -e @file without
+  YAML tags, anchors or merge keys`). ansible's loader acts on a tag or a merge key even when tnctl's map read does
+  not: `{!!merge x: {ansible_become: true}}`, `{!!merge : {a: 1}}`, `{? !!merge x : {a: 1}}`, `{<<: {a: 1}}`,
+  `{"<<": {a: 1}}`, `{a: !!str 1}` and `{a: !unsafe x}` are refused, as are an anchor and its alias
+  (`{a: &x 1, b: *x}`). JSON has none of these, so ordinary JSON passes.
 
 **tnctl's pins win over files and vars.** After the argv tnctl appends its own `-e @<run dir>/pin.json` as the last
 arguments of both the listing and the run, so it beats every inventory variable, every `host_vars/`/`group_vars/`
-file next to the playbook or the inventory, and every play var. The pin sets `ansible_connection: ssh`,
-`ansible_ssh_executable: ssh`, empty `ansible_ssh_common_args`, `ansible_ssh_extra_args`, `ansible_scp_extra_args`
-and `ansible_sftp_extra_args`, `ansible_become_method: sudo` and an empty `ansible_private_key_file`; `ansible_host`,
-`ansible_user` and `ansible_ssh_args` come from a tnctl-owned `tnctl_hosts` map in the same file, and a root grant's
-`ansible_become_pass` too. The become password is removed from both the inventory and the pin as soon as the tool
-exits. A `--` is refused: everything after it is positional, and tnctl's `-e` would be too.
+file next to the playbook or the inventory, and every play var. The pin sets **every variable of every
+connection/ssh option, aliases included** (the union of ansible-core 2.18.20 and 2.21.5), plus the sudo become
+options' executable and flags, because ansible keeps the last name of an option's `vars:` list that is defined,
+whatever its precedence: pinning `ansible_user` alone would leave `ansible_ssh_user` free, and
+`ansible_private_key_file` would leave `ansible_ssh_private_key_file`, `ansible_ssh_pass`,
+`ansible_sftp_executable` and the rest free. The only vars it leaves alone are `inventory_hostname` (the magic name
+ansible always defines, first in the host option's list), `ansible_become_user` (the user the person asked to
+become; root detection already covers it) and `ansible_sudo_chdir` (only the remote working directory). So
+`ansible_host`/`ansible_ssh_host` (and `delegated_vars['ansible_host']`), `ansible_user`/`ansible_ssh_user` and
+`ansible_ssh_args` all come from a tnctl-owned `tnctl_hosts` map in the same file; every other variable
+(`ansible_port`/`ansible_ssh_port` 22, `ansible_ssh_executable`/`ansible_sftp_executable`/`ansible_scp_executable`,
+all `*_extra_args` and `*_common_args`, every password, private-key, pkcs11 and passphrase variable, the pipelining,
+timeout, retry, transfer-method and verbosity variables) is pinned to a safe fixed or empty value, and the become
+method set to `ansible_become_method: sudo` with `ansible_become_exe`/`ansible_sudo_exe` `sudo` and
+`ansible_become_flags`/`ansible_sudo_flags` `-H -S -n`. A root grant's `ansible_become_pass`, `ansible_become_password`
+and `ansible_sudo_pass` are the only values that carry a secret; they are removed from both the inventory and the
+pin as soon as the tool exits. A `--` is refused: everything after it is positional, and tnctl's `-e` would be too.
 
 ansible's configuration is pinned for the run: tnctl drops every inherited `ANSIBLE_*` variable except
 `ANSIBLE_HOME`, `ANSIBLE_LOCAL_TEMP`, `ANSIBLE_HOST_KEY_CHECKING`, `ANSIBLE_RETRY_FILES_ENABLED`,
