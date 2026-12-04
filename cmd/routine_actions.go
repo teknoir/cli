@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -25,6 +26,7 @@ const defaultRoutineStartTimeout = 11 * time.Minute
 
 func newRoutineRunCmd(e *cliEnv) *cobra.Command {
 	var bot string
+	var problem string
 	var wait bool
 	var timeout time.Duration
 	c := &cobra.Command{
@@ -35,11 +37,16 @@ it first waits for the run to start (the hub queues the run and a later tick dis
 bot is online), then follows the turn as tnctl chat does, prints the answer, and exits 0 when the run
 succeeded and 1 when it failed, was skipped or was cancelled.
 
+--problem <id> tries a problem routine with one of the problems that are open now: the run carries
+that problem as if it had just opened. The platform refuses one that is not open, or that the
+routine does not watch.
+
 --timeout bounds the wait for the run to start (11m by default): exit 4 when it runs out, and the run
 goes on. The platform refuses a run that is too soon after the last one, while another run is open,
 while the routine is paused, or when the bot's run limits are used up (exit 5, with the hub's words).`,
 		Example: "  tnctl routine run morning-fleet-digest --bot scout --wait\n" +
-			"  tnctl routine run morning-fleet-digest --bot scout",
+			"  tnctl routine run morning-fleet-digest --bot scout\n" +
+			"  tnctl routine run crash-watch --bot scout --problem 3fa9c2d1",
 		SilenceUsage: true,
 		Args:         argsRange(1, 1, "routine run needs one routine's name, for example: tnctl routine run morning-fleet-digest --bot scout"),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -50,11 +57,14 @@ while the routine is paused, or when the bot's run limits are used up (exit 5, w
 			if err := routineCheckName(name); err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("problem") && problem == "" {
+				return usageErr("--problem is a problem's id, such as 3fa9c2d1")
+			}
 			fl, _, _, err := e.targetClient()
 			if err != nil {
 				return err
 			}
-			run, _, err := fl.RunRoutine(cmd.Context(), bot, name)
+			run, _, err := fl.RunRoutineWithProblem(cmd.Context(), bot, name, problem)
 			if err != nil {
 				return routineError(err)
 			}
@@ -82,6 +92,7 @@ while the routine is paused, or when the bot's run limits are used up (exit 5, w
 		},
 	}
 	c.Flags().StringVar(&bot, "bot", "", "the TeknoirBot whose routine to run")
+	c.Flags().StringVar(&problem, "problem", "", "try a problem routine with this open problem's id")
 	c.Flags().BoolVar(&wait, "wait", false, "wait for the run to start, follow its turn, print its answer and exit by its outcome")
 	c.Flags().DurationVar(&timeout, "timeout", defaultRoutineStartTimeout, "how long --wait waits for the run to start (exit code 4 when it runs out)")
 	return c
@@ -636,7 +647,7 @@ the cursor for the older page.`,
 				return nil
 			}
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			_, _ = fmt.Fprintf(tw, "WHEN\tTRIGGER\tSTATE\tREASON\tTOKENS\tDURATION\tTURN\n")
+			_, _ = fmt.Fprintf(tw, "WHEN\tTRIGGER\tPROBLEMS\tSTATE\tREASON\tTOKENS\tDURATION\tTURN\n")
 			for i := range page.Runs {
 				r := &page.Runs[i]
 				at := r.CreatedAt
@@ -647,8 +658,12 @@ the cursor for the older page.`,
 				if r.TurnID != nil && *r.TurnID != "" {
 					turn = councilCell(*r.TurnID)
 				}
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", councilTime(at), councilCell(r.Trigger),
-					councilCell(routineRunState(r)), councilCell(routineRunReason(r)), routineTokenText(r.Tokens),
+				problems := "0"
+				if r.Trigger == "problem" || len(r.Problems) > 0 {
+					problems = strconv.Itoa(len(r.Problems))
+				}
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", councilTime(at), councilCell(r.Trigger),
+					problems, councilCell(routineRunState(r)), councilCell(routineRunReason(r)), routineTokenText(r.Tokens),
 					routineRunDuration(r.DurationMs), turn)
 			}
 			if err := tw.Flush(); err != nil {

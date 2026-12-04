@@ -222,3 +222,61 @@ func TestMCPCouncilRoutinesOff(t *testing.T) {
 		t.Errorf("%d requests, want 1", n)
 	}
 }
+
+// A problem routine carries its schedule in words, and a problem run how many problems started it.
+func TestMCPCouncilRoutinesProblem(t *testing.T) {
+	p := newChatAPI(t)
+	view := `{"id":"rtn_crash","name":"crash-watch","displayName":"Crash watch","state":"active","pausedReason":null,
+"pausedDetail":null,"owner":{"email":"anna@example.com","displayName":"Anna"},
+"schedule":{"kind":"problem","kinds":["crash-loop","image-pull"],"minSeverity":"warning","robots":[],
+"openForMinutes":10,"quietMinutes":30,"text":"When a problem opens (2 kinds, after 10 min)"},
+"council":{"roster":null,"members":null},"nextRunAt":null,"lastRun":null,"consecutiveFailures":0,"consecutiveRunCaps":0,
+"tokens":{"lastRun":12,"avg10":10,"today":30},"budget":{"maxTokens":250000,"hardCap":400000},"expiresAt":2000,
+"notify":"always","mayChange":false,"mayChangeActive":{"on":false,"reason":null},
+"watch":{"status":"watching","checkedAt":1500,"open":2,"beforeArmed":0,"droppedToday":1},
+"unread":0,"version":1,"canEdit":{"ok":true}}`
+	p.on("GET", "/bots/scout/routines", 200, mcpRoutinesList([]string{view},
+		`{"active":1,"activeLimit":5,"runsLastHour":0,"runsPerHourLimit":10,`+
+			`"pool":{"tokensToday":0,"perDay":100000,"heldUntil":null},"nextRunAt":null,"attention":0}`))
+	run := `{"id":"run_9","trigger":"problem","slotAt":null,"missedBefore":0,"attempt":1,"retryOf":null,
+"retryRunId":null,"state":"succeeded","turnState":"done","reason":null,"class":null,"partial":false,"error":null,
+"turnId":"trn_9","tokens":9000,"calls":2,"createdAt":1000,"dispatchedAt":null,"settledAt":null,"durationMs":1500,
+"requestedBy":null,"waitGate":null,"roles":[],
+"problems":[{"ref":"3fa9c2d1","kind":"crash-loop","severity":"critical","robot":"vision-station-01"},
+{"ref":"aa11bb22","kind":"image-pull","severity":"warning","robot":"vision-station-02"}]}`
+	p.on("GET", "/bots/scout/routines/crash-watch/runs", 200, mcpRoutineRuns([]string{run}))
+	cs := councilHarness(t, p)
+
+	got := mcpMap(t, mcpCall(t, cs, "council_routines", map[string]any{"bot": "scout"}))
+	routines, _ := got["routines"].([]any)
+	if len(routines) != 1 {
+		t.Fatalf("%d routines, want 1", len(routines))
+	}
+	r, _ := routines[0].(map[string]any)
+	schedule, _ := r["schedule"].(map[string]any)
+	if schedule["kind"] != "problem" || schedule["text"] != "When a problem opens (2 kinds, after 10 min)" {
+		t.Errorf("schedule %v", r["schedule"])
+	}
+	if schedule["openForMinutes"] != float64(10) || schedule["quietMinutes"] != float64(30) {
+		t.Errorf("schedule %v", schedule)
+	}
+	if watch, _ := r["watch"].(map[string]any); watch == nil || watch["status"] != "watching" || watch["open"] != float64(2) {
+		t.Errorf("watch %v", r["watch"])
+	}
+	runs, _ := r["runs"].([]any)
+	if len(runs) != 1 {
+		t.Fatalf("%d runs, want 1", len(runs))
+	}
+	first, _ := runs[0].(map[string]any)
+	if first["trigger"] != "problem" {
+		t.Errorf("trigger %v", first["trigger"])
+	}
+	problems, _ := first["problems"].([]any)
+	if len(problems) != 2 {
+		t.Fatalf("%d problems, want 2", len(problems))
+	}
+	if prob, _ := problems[0].(map[string]any); prob["ref"] != "3fa9c2d1" || prob["severity"] != "critical" ||
+		prob["robot"] != "vision-station-01" {
+		t.Errorf("problem %v", problems[0])
+	}
+}

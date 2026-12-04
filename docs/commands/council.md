@@ -22,8 +22,8 @@ tnctl council apply -f <file|->
 tnctl council serve [--max-turns 1|2] [--work-dir /work]
 ```
 
-A bot's routines — questions its council answers on a schedule — are `tnctl routine`
-([routine.md](routine.md)).
+A bot's routines — questions its council answers on a schedule, or when a fleet problem opens — are
+`tnctl routine` ([routine.md](routine.md)).
 
 `serve` is hidden: it is not among the commands `tnctl council --help` lists. It runs only in bot mode;
 anywhere else it is a usage error (exit 2): `tnctl council serve runs only inside a TeknoirBot`. Inside a bot,

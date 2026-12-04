@@ -140,6 +140,10 @@ var councilErrorCode = map[string]int{
 	// A routine that makes changes needs the bot at Act as me (the hub answers 422).
 	"needs_creator": codeRejected,
 	"routines_off":  codeNotFound,
+	// A problem routine only reads (422), and the platform's problem triggers may be off (409).
+	"problem_read_only":    codeRejected,
+	"problem_triggers_off": codeNotFound,
+	"problem_closed":       codeRejected,
 
 	"not_admin":                codeAuth,
 	"council_edit_not_allowed": codeAuth,

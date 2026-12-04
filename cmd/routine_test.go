@@ -613,8 +613,8 @@ func TestRoutineRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, errs)
 	}
-	want := "WHEN                  TRIGGER  STATE                REASON   TOKENS  DURATION  TURN\n" +
-		"2030-01-01 10:00 UTC  cron     succeeded (partial)  run_cap  41k     1m58s     trn_1\n"
+	want := "WHEN                  TRIGGER  PROBLEMS  STATE                REASON   TOKENS  DURATION  TURN\n" +
+		"2030-01-01 10:00 UTC  cron     0         succeeded (partial)  run_cap  41k     1m58s     trn_1\n"
 	if out != want {
 		t.Errorf("stdout:\n%q\nwant:\n%q", out, want)
 	}
@@ -799,5 +799,495 @@ func TestRoutineRunWithoutWait(t *testing.T) {
 	}
 	if len(p.reqs) != 1 {
 		t.Errorf("requests sent: %+v", p.reqs)
+	}
+}
+
+// ---------- problem routines ----------
+
+// routineProblemView is one problem routine as the list answers it.
+func routineProblemView(extra string) string {
+	return `{"id":"rout_2","name":"crash-watch","displayName":"Crash watch","state":"active",
+"pausedReason":null,"pausedDetail":null,"owner":{"email":"a@x","displayName":"a"},
+"schedule":{"kind":"problem","kinds":["crash-loop","image-pull"],"minSeverity":"warning","robots":[],
+"openForMinutes":5,"quietMinutes":30,"text":"When a problem opens (2 kinds, after 5 min)"},
+"council":{"roster":null,"members":null},"nextRunAt":null,"lastRun":null,"consecutiveFailures":0,
+"consecutiveRunCaps":0,"tokens":{"lastRun":null,"avg10":null,"today":0},"budget":{"maxTokens":250000,"hardCap":266000},
+"expiresAt":1896084000000,"notify":"always","mayChange":false,"mayChangeActive":{"on":false,"reason":null},` + extra + `
+"unread":0,"version":1,"canEdit":{"ok":true}}`
+}
+
+// routineProblemDraft is a draft answer for a problem routine.
+const routineProblemDraftBody = `{"name":"crash-watch","spec":{"displayName":"Crash watch","prompt":"Triage it.",
+"schedule":{"kind":"problem","kinds":["crash-loop","image-pull"],"minSeverity":"warning","robots":[],
+"openForMinutes":5,"quietMinutes":30},"budget":{"maxTokens":250000},"notify":"always","expiresInDays":90,
+"council":{"rosterId":null,"members":null},"templateRef":null},"nextRuns":[],"dstNote":null,
+"estimate":{"tokensPerRun":250000,"perDay":250000,"poolShare":0.2,"source":"budget"},"warnings":[],"fields":[]}`
+
+// A problem create sends exactly the schedule its flags give, with no cron, zone or catch-up key.
+func TestRoutineCreateProblem(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/draft", 200, routineProblemDraftBody)
+	out, errs, err := routineArgs(t, p.env(t), "create", "crash-watch", "--bot", "scout", "--prompt", "Triage it.",
+		"--on-problem", "--kinds", "crash-loop,image-pull", "--min-severity", "warning",
+		"--robot", "vision-station-01", "--open-for", "5m", "--quiet", "30m", "--dry-run")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if want := "schedule:   crash-loop, image-pull, at least warning, all robots, open for 5 min, quiet 30 min\n"; !strings.Contains(out, want) {
+		t.Errorf("the draft does not hold %q:\n%s", want, out)
+	}
+	req := p.seen("POST", "/bots/scout/routines/draft")[0]
+	want := `"schedule":{"kind":"problem",` +
+		`"kinds":["crash-loop","image-pull"],"minSeverity":"warning","robots":["vision-station-01"],` +
+		`"openForMinutes":5,"quietMinutes":30}`
+	if !strings.Contains(req.Body, want) {
+		t.Errorf("body %s\nwant it to hold %s", req.Body, want)
+	}
+	wantReqs(t, p, "POST /bots/scout/routines/draft")
+}
+
+// --on-problem alone sends the kind and nothing else: the hub's defaults stand.
+func TestRoutineCreateProblemMinimal(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/draft", 200, routineProblemDraftBody)
+	_, errs, err := routineArgs(t, p.env(t), "create", "crash-watch", "--bot", "scout", "--prompt", "Triage it.",
+		"--on-problem", "--dry-run")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	req := p.seen("POST", "/bots/scout/routines/draft")[0]
+	if !strings.Contains(req.Body, `"schedule":{"kind":"problem"}`) {
+		t.Errorf("body %s", req.Body)
+	}
+	for _, key := range []string{"cron", "timeZone", "catchUp", "kinds", "minSeverity", "robots", "openForMinutes", "quietMinutes"} {
+		if strings.Contains(req.Body, key) {
+			t.Errorf("body sends %s: %s", key, req.Body)
+		}
+	}
+	if !strings.Contains(req.Body, `"prompt":"Triage it."`) {
+		t.Errorf("body %s", req.Body)
+	}
+}
+
+// The problem flags without --on-problem, and without a template whose kind is problem, are usage
+// errors before anything is sent.
+func TestRoutineCreateProblemFlagsNeedOnProblem(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	_, _, err := routineArgs(t, p.env(t), "create", "crash-watch", "--bot", "scout", "--prompt", "Triage it.",
+		"--kinds", "crash-loop", "--dry-run")
+	if err == nil {
+		t.Fatal("--kinds without --on-problem was accepted")
+	}
+	if code := exitCodeOf(err); code != codeUsage {
+		t.Errorf("exit %d, want %d: %v", code, codeUsage, err)
+	}
+	if !strings.Contains(err.Error(), "add --on-problem") {
+		t.Errorf("error %q", err)
+	}
+	if len(p.reqs) != 0 {
+		t.Errorf("requests sent: %+v", p.reqs)
+	}
+}
+
+// A problem flag with --template and --cron or --manual is dropped otherwise: each is the same usage
+// error as without --on-problem, and nothing is sent.
+func TestRoutineCreateProblemFlagsWithCronOrManual(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"cron", []string{"--template", "fleet-digest", "--cron", "0 6 * * 1-5"}},
+		{"manual", []string{"--template", "fleet-digest", "--manual"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			noBotMode(t)
+			p := newChatAPI(t)
+			args := append([]string{"create", "crash-watch", "--bot", "scout", "--kinds", "crash-loop", "--dry-run"}, tc.args...)
+			_, _, err := routineArgs(t, p.env(t), args...)
+			if err == nil {
+				t.Fatalf("%v was accepted", tc.args)
+			}
+			if code := exitCodeOf(err); code != codeUsage {
+				t.Errorf("exit %d, want %d: %v", code, codeUsage, err)
+			}
+			if !strings.Contains(err.Error(), "add --on-problem") {
+				t.Errorf("error %q", err)
+			}
+			if len(p.reqs) != 0 {
+				t.Errorf("requests sent: %+v", p.reqs)
+			}
+		})
+	}
+}
+
+// Problem flags on a cron template with no schedule flag are refused before any draft: the
+// template's cron schedule would drop them.
+func TestRoutineCreateProblemFlagsOnCronTemplate(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("GET", "/bots/scout/routines", 200, `{"routines":[],"summary":{"active":0,"activeLimit":10,"runsLastHour":0,
+"runsPerHourLimit":12,"pool":{"tokensToday":0,"perDay":0,"heldUntil":null},"nextRunAt":null,"attention":0},
+"templates":[{"name":"fleet-digest","displayName":"Fleet digest","description":"d","schedule":{"kind":"cron",
+"cron":"0 6 * * 1-5","catchUp":"latest"},"estimate":200000,"budget":250000}],"canCreate":{"ok":true}}`)
+	_, _, err := routineArgs(t, p.env(t), "create", "crash-watch", "--bot", "scout",
+		"--template", "fleet-digest", "--kinds", "crash-loop", "--dry-run")
+	if err == nil {
+		t.Fatal("problem flags on a cron template were accepted")
+	}
+	if code := exitCodeOf(err); code != codeUsage {
+		t.Errorf("exit %d, want %d: %v", code, codeUsage, err)
+	}
+	if !strings.Contains(err.Error(), "add --on-problem") {
+		t.Errorf("error %q", err)
+	}
+	for _, r := range p.reqs {
+		if strings.Contains(r.Path, "draft") {
+			t.Errorf("a draft was requested: %+v", r)
+		}
+	}
+}
+
+// A create with no schedule names --on-problem among the ways to give one.
+func TestRoutineCreateNeedsScheduleNamesProblem(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	_, _, err := routineArgs(t, p.env(t), "create", "crash-watch", "--bot", "scout", "--prompt", "Triage it.")
+	if err == nil {
+		t.Fatal("a create with no schedule was accepted")
+	}
+	if code := exitCodeOf(err); code != codeUsage {
+		t.Errorf("exit %d, want %d", code, codeUsage)
+	}
+	if !strings.Contains(err.Error(), "--on-problem") {
+		t.Errorf("error %q", err)
+	}
+	if len(p.reqs) != 0 {
+		t.Errorf("requests sent: %+v", p.reqs)
+	}
+}
+
+// --tz and --may-change make no sense on a problem routine: each is a usage error.
+func TestRoutineCreateProblemRefusedFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"tz", []string{"--on-problem", "--tz", "Europe/Stockholm"}, "--tz is for a cron schedule"},
+		{"may-change", []string{"--on-problem", "--may-change"}, "routines started by a problem only read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			noBotMode(t)
+			p := newChatAPI(t)
+			args := append([]string{"create", "crash-watch", "--bot", "scout", "--prompt", "Triage it.", "--dry-run"}, tc.args...)
+			_, _, err := routineArgs(t, p.env(t), args...)
+			if err == nil {
+				t.Fatalf("%v was accepted", tc.args)
+			}
+			if code := exitCodeOf(err); code != codeUsage {
+				t.Errorf("exit %d, want %d: %v", code, codeUsage, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q, want it to hold %q", err, tc.want)
+			}
+			if len(p.reqs) != 0 {
+				t.Errorf("requests sent: %+v", p.reqs)
+			}
+		})
+	}
+}
+
+// Every problem flag is checked before anything is sent.
+func TestRoutineCreateProblemBadValues(t *testing.T) {
+	var manyRobots []string
+	for i := 0; i < 21; i++ {
+		manyRobots = append(manyRobots, "--robot", "robot-"+string(rune('a'+i)))
+	}
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"kind", []string{"--kinds", "reboot"}, `"reboot" is not a problem kind`},
+		{"severity", []string{"--min-severity", "info"}, "--min-severity is warning or critical"},
+		{"open-for short", []string{"--open-for", "1m"}, "--open-for is a whole number of minutes from 2 to 240"},
+		{"open-for seconds", []string{"--open-for", "90s"}, "--open-for is a whole number of minutes from 2 to 240"},
+		{"quiet short", []string{"--quiet", "10m"}, "--quiet is a whole number of minutes from 15 to 1440"},
+		{"quiet long", []string{"--quiet", "25h"}, "--quiet is a whole number of minutes from 15 to 1440"},
+		{"robot name", []string{"--robot", "Bad_Name"}, `"Bad_Name" is not a robot name`},
+		{"too many robots", manyRobots, "--robot takes at most 20 robots"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			noBotMode(t)
+			p := newChatAPI(t)
+			args := append([]string{"create", "crash-watch", "--bot", "scout", "--prompt", "Triage it.",
+				"--on-problem", "--dry-run"}, tc.args...)
+			_, _, err := routineArgs(t, p.env(t), args...)
+			if err == nil {
+				t.Fatalf("%v was accepted", tc.args)
+			}
+			if code := exitCodeOf(err); code != codeUsage {
+				t.Errorf("exit %d, want %d: %v", code, codeUsage, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q, want it to hold %q", err, tc.want)
+			}
+			if len(p.reqs) != 0 {
+				t.Errorf("requests sent: %+v", p.reqs)
+			}
+		})
+	}
+}
+
+// A problem template brings the schedule; problem flags without --on-problem narrow it.
+func TestRoutineCreateProblemTemplate(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("GET", "/bots/scout/routines", 200, `{"routines":[],"summary":{"active":0,"activeLimit":10,"runsLastHour":0,
+"runsPerHourLimit":12,"pool":{"tokensToday":0,"perDay":0,"heldUntil":null},"nextRunAt":null,"attention":0},
+"templates":[{"name":"triage-problem","displayName":"Triage a sick robot","description":"d","schedule":{"kind":"problem",
+"kinds":["crash-loop","image-pull"],"minSeverity":"warning","robots":[],"openForMinutes":10,"quietMinutes":30,
+"text":"When a problem opens (2 kinds, after 10 min)"},"estimate":250000,"budget":250000}],"canCreate":{"ok":true}}`)
+	p.on("POST", "/bots/scout/routines/draft", 200, routineProblemDraftBody)
+	_, errs, err := routineArgs(t, p.env(t), "create", "triage", "--bot", "scout", "--template", "triage-problem",
+		"--kinds", "crash-loop", "--dry-run")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	req := p.seen("POST", "/bots/scout/routines/draft")[0]
+	want := `"schedule":{"kind":"problem","kinds":["crash-loop"]}`
+	if !strings.Contains(req.Body, want) {
+		t.Errorf("body %s\nwant it to hold %s", req.Body, want)
+	}
+	wantReqs(t, p, "GET /bots/scout/routines", "POST /bots/scout/routines/draft")
+}
+
+// A problem template's own schedule is kept when no problem flag narrows it.
+func TestRoutineCreateProblemTemplateKeepsSchedule(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("GET", "/bots/scout/routines", 200, `{"routines":[],"summary":{"active":0,"activeLimit":10,"runsLastHour":0,
+"runsPerHourLimit":12,"pool":{"tokensToday":0,"perDay":0,"heldUntil":null},"nextRunAt":null,"attention":0},
+"templates":[{"name":"triage-problem","displayName":"Triage a sick robot","description":"d","schedule":{"kind":"problem",
+"kinds":["crash-loop"],"minSeverity":"warning","robots":[],"openForMinutes":10,"quietMinutes":30,
+"text":"When a problem opens"},"estimate":250000,"budget":250000}],"canCreate":{"ok":true}}`)
+	p.on("POST", "/bots/scout/routines/draft", 200, routineProblemDraftBody)
+	_, errs, err := routineArgs(t, p.env(t), "create", "triage", "--bot", "scout", "--template", "triage-problem", "--dry-run")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	req := p.seen("POST", "/bots/scout/routines/draft")[0]
+	if strings.Contains(req.Body, `"schedule"`) {
+		t.Errorf("body %s sends a schedule; the template's is kept", req.Body)
+	}
+}
+
+// routineProblemDetail is a problem routine as routine get answers it, with its watch.
+func routineProblemDetail(watch string) string {
+	extra := ""
+	if watch != "" {
+		extra = `"watch":` + watch + `,`
+	}
+	return `{"routine":` + strings.Replace(`{"id":"rout_2","name":"crash-watch","displayName":"Crash watch","state":"active",
+"pausedReason":null,"pausedDetail":null,"owner":{"email":"a@x","displayName":"a"},
+"schedule":{"kind":"problem","kinds":["crash-loop","image-pull"],"minSeverity":"critical","robots":["vision-station-01"],
+"openForMinutes":5,"quietMinutes":45,"text":"When a problem opens (2 kinds, after 5 min)"},
+"council":{"roster":null,"members":null},"nextRunAt":null,"lastRun":null,"consecutiveFailures":0,
+"consecutiveRunCaps":0,"tokens":{"lastRun":null,"avg10":null,"today":0},"budget":{"maxTokens":250000,"hardCap":266000},
+"expiresAt":1896084000000,"notify":"always","mayChange":false,"mayChangeActive":{"on":false,"reason":null},`+extra+`
+"unread":0,"version":1,"canEdit":{"ok":true}},"prompt":null,"threadId":"","nextRuns":[],"dstNote":null,"versions":[],
+"createdBy":"a@x","updatedBy":"a@x","updatedAt":2,"templateRef":null,"warnings":[]}`, "@@WATCH@@", extra, 1)
+}
+
+// routine get shows a problem routine's schedule in the hub's words, the fields it watches, and the
+// watch's status and last check.
+func TestRoutineGetProblem(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("GET", "/bots/scout/routines/crash-watch", 200,
+		routineProblemDetail(`{"status":"watching","checkedAt":1794400000000,"open":2,"beforeArmed":0,"droppedToday":1}`))
+	e := p.env(t)
+	e.now = func() time.Time { return time.UnixMilli(1794400000000).Add(20 * time.Second) }
+	out, errs, err := routineArgs(t, e, "get", "crash-watch", "--bot", "scout")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	for _, want := range []string{
+		"schedule:   When a problem opens (2 kinds, after 5 min)\n",
+		"Watches:    crash-loop, image-pull, at least critical, vision-station-01, open for 5 min, quiet 45 min\n",
+		"Watching:   watching, checked 20 s ago\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout does not hold %q:\n%s", want, out)
+		}
+	}
+	noTrailingSpaces(t, out)
+	wantReqs(t, p, "GET /bots/scout/routines/crash-watch")
+}
+
+// A problem get without a watch shows only the schedule's words; a watch without a check says none.
+func TestRoutineGetProblemWithoutWatch(t *testing.T) {
+	for _, tc := range []struct{ name, watch, want string }{
+		{"no watch", "", ""},
+		{"not checked", `{"status":"watching","checkedAt":null,"open":0,"beforeArmed":0,"droppedToday":0}`,
+			"Watching:   watching, not checked yet\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			noBotMode(t)
+			p := newChatAPI(t)
+			p.on("GET", "/bots/scout/routines/crash-watch", 200, routineProblemDetail(tc.watch))
+			out, errs, err := routineArgs(t, p.env(t), "get", "crash-watch", "--bot", "scout")
+			if err != nil {
+				t.Fatalf("%v\n%s", err, errs)
+			}
+			if !strings.Contains(out, "Watches:    crash-loop, image-pull, at least critical, vision-station-01, open for 5 min, quiet 45 min\n") {
+				t.Errorf("stdout:\n%s", out)
+			}
+			if tc.want == "" {
+				if strings.Contains(out, "Watching:") {
+					t.Errorf("stdout shows a watch the hub did not send:\n%s", out)
+				}
+			} else if !strings.Contains(out, tc.want) {
+				t.Errorf("stdout does not hold %q:\n%s", tc.want, out)
+			}
+			noTrailingSpaces(t, out)
+		})
+	}
+}
+
+// A problem routine's list row is the hub's own schedule text.
+func TestRoutineListProblem(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("GET", "/bots/scout/routines", 200, `{"routines":[`+routineProblemView("")+`],"summary":{"active":1,"activeLimit":10,
+"runsLastHour":0,"runsPerHourLimit":12,"pool":{"tokensToday":0,"perDay":0,"heldUntil":null},"nextRunAt":null,"attention":0},
+"templates":[],"canCreate":{"ok":true}}`)
+	out, errs, err := routineArgs(t, p.env(t), "list", "--bot", "scout")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[1], "crash-watch") {
+		t.Fatalf("stdout:\n%s", out)
+	}
+	if fields := strings.Fields(lines[1]); len(fields) < 3 || fields[2] != "When" {
+		t.Errorf("the SCHEDULE cell is not the hub's words: %q", lines[1])
+	}
+	if !strings.Contains(lines[1], "When a problem opens (2 kinds, after 5 min)") {
+		t.Errorf("stdout:\n%s", out)
+	}
+	noTrailingSpaces(t, out)
+}
+
+// routine runs shows a problem run's trigger and how many problems started it.
+func TestRoutineRunsProblem(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("GET", "/bots/scout/routines/crash-watch/runs", 200, `{"runs":[{"id":"run_9","trigger":"problem","slotAt":null,
+"missedBefore":0,"attempt":1,"retryOf":null,"retryRunId":null,"state":"succeeded","turnState":null,"reason":null,"class":null,
+"partial":false,"error":null,"turnId":"trn_9","tokens":12000,"calls":3,"createdAt":1893492000000,"dispatchedAt":1,"settledAt":2,
+"durationMs":60000,"requestedBy":null,"waitGate":null,"roles":[],
+"problems":[{"ref":"3fa9c2d1","kind":"crash-loop","severity":"critical","robot":"vision-station-01","app":"local-llm",
+"since":"2026-12-03T10:29:41Z"},{"ref":"aa11bb22","kind":"image-pull","severity":"warning","robot":"vision-station-02"}]}],
+"next":null}`)
+	out, errs, err := routineArgs(t, p.env(t), "runs", "crash-watch", "--bot", "scout", "--limit", "10")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	want := "WHEN                  TRIGGER  PROBLEMS  STATE      REASON  TOKENS  DURATION  TURN\n" +
+		"2030-01-01 10:00 UTC  problem  2         succeeded  -       12k     1m0s      trn_9\n"
+	if out != want {
+		t.Errorf("stdout:\n%q\nwant:\n%q", out, want)
+	}
+	noTrailingSpaces(t, out)
+	wantReqs(t, p, "GET /bots/scout/routines/crash-watch/runs?limit=10")
+}
+
+// routine run --problem sends the problem in the body; without it, no body is sent.
+func TestRoutineRunProblem(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/crash-watch/run", 202, `{"run":`+routineRunJSON("run_9", "pending", "", "", "")+`}`)
+	_, errs, err := routineArgs(t, p.env(t), "run", "crash-watch", "--bot", "scout", "--problem", "3fa9c2d1")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if body := p.seen("POST", "/bots/scout/routines/crash-watch/run")[0].Body; body != `{"problem":"3fa9c2d1"}` {
+		t.Errorf("body %s", body)
+	}
+	p.on("POST", "/bots/scout/routines/fleet-digest/run", 202, `{"run":`+routineRunJSON("run_1", "pending", "", "", "")+`}`)
+	if _, _, err := routineArgs(t, p.env(t), "run", "fleet-digest", "--bot", "scout"); err != nil {
+		t.Fatal(err)
+	}
+	if body := p.seen("POST", "/bots/scout/routines/fleet-digest/run")[0].Body; body != "" {
+		t.Errorf("body %s, want none", body)
+	}
+}
+
+// A problem the routine does not watch is refused with its plain sentence, exit 5.
+func TestRoutineRunProblemClosed(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	p.on("POST", "/bots/scout/routines/crash-watch/run", 409, `{"code":"problem_closed","message":"That problem is not open."}`)
+	_, _, err := routineArgs(t, p.env(t), "run", "crash-watch", "--bot", "scout", "--problem", "nope")
+	if err == nil {
+		t.Fatal("the problem_closed refusal was accepted")
+	}
+	if code := exitCodeOf(err); code != codeRejected {
+		t.Errorf("exit %d, want %d: %v", code, codeRejected, err)
+	}
+	if want := "That problem is not open, or this routine does not watch it."; err.Error() != want {
+		t.Errorf("error %q, want %q", err.Error(), want)
+	}
+}
+
+// --problem without an id is a usage error before anything is sent.
+func TestRoutineRunProblemNeedsID(t *testing.T) {
+	noBotMode(t)
+	p := newChatAPI(t)
+	_, _, err := routineArgs(t, p.env(t), "run", "crash-watch", "--bot", "scout", "--problem", "")
+	if err == nil {
+		t.Fatal("--problem with no id ran")
+	}
+	if code := exitCodeOf(err); code != codeUsage {
+		t.Errorf("exit %d, want %d: %v", code, codeUsage, err)
+	}
+	if len(p.reqs) != 0 {
+		t.Errorf("requests sent: %+v", p.reqs)
+	}
+}
+
+// The platform's problem switch off, and a problem routine that asks to make changes, are plain
+// messages.
+func TestRoutineProblemHubRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, want string
+		status, exit     int
+	}{
+		{"triggers off on save", "problem_triggers_off", "problem triggers are off on this hub", 409, codeNotFound},
+		{"read only on save", "problem_read_only", "Routines started by a problem only read.", 422, codeRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			noBotMode(t)
+			p := newChatAPI(t)
+			p.on("POST", "/bots/scout/routines/draft", 200, routineProblemDraftBody)
+			p.on("PUT", "/bots/scout/routines/crash-watch", tc.status, `{"code":"`+tc.code+`","message":"`+
+				strings.ReplaceAll(tc.want, `"`, `\"`)+`"}`)
+			_, _, err := routineArgs(t, p.env(t), "create", "crash-watch", "--bot", "scout", "--prompt", "Triage it.",
+				"--on-problem")
+			if err == nil {
+				t.Fatalf("%s was accepted", tc.code)
+			}
+			if code := exitCodeOf(err); code != tc.exit {
+				t.Errorf("exit %d, want %d: %v", code, tc.exit, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q, want it to hold %q", err, tc.want)
+			}
+		})
 	}
 }
