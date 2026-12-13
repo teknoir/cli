@@ -98,6 +98,9 @@ type WorkTurn struct {
 	LeaseSeconds int `json:"leaseSeconds"`
 	// Deadline is when the turn must be finished, in epoch milliseconds.
 	Deadline int64 `json:"deadline"`
+	// WantTitle asks the daemon to run one tiny parallel title call on the person's first prompt
+	// and emit a single `title` event (W3-A / W3-C). Older hubs omit it; unattended turns ignore it.
+	WantTitle bool `json:"wantTitle,omitempty"`
 	// Council is the council of this turn, when the platform sent one (proto 2). nil is an older
 	// platform, a bot that announced no capabilities, or a council that could not be read (then
 	// CouncilErr says why).
@@ -191,6 +194,7 @@ const (
 	EventBudget      = "budget"
 	EventUsage       = "usage"
 	EventError       = "error"
+	EventTitle       = "title"
 )
 
 var eventTypes = map[string]bool{
@@ -206,6 +210,7 @@ var eventTypes = map[string]bool{
 	EventBudget:      true,
 	EventUsage:       true,
 	EventError:       true,
+	EventTitle:       true,
 }
 
 // The reasons a Poster reports a turn dropped, through onClosed.

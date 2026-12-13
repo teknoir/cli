@@ -599,3 +599,31 @@ func TestNextKeepsAMistypedCouncil(t *testing.T) {
 		t.Errorf("council = %+v, CouncilErr = %v", turn.Council, turn.CouncilErr)
 	}
 }
+
+func TestCapsFeaturesHeader(t *testing.T) {
+	// Empty features omits X-Teknoir-Council-Features.
+	h, err := headersOf(Caps{Proto: 2, Kit: "1.0.0", Tools: []string{"fleet_list"}})
+	if err != nil {
+		t.Fatalf("headersOf empty features: %v", err)
+	}
+	if got := h.Get(HeaderFeatures); got != "" {
+		t.Errorf("HeaderFeatures = %q, want omitted", got)
+	}
+
+	// Features are validated and sorted.
+	h, err = headersOf(Caps{Proto: 2, Kit: "1.0.0", Tools: []string{"fleet_list"}, Features: []string{"titles", "files"}})
+	if err != nil {
+		t.Fatalf("headersOf features: %v", err)
+	}
+	if got := h.Get(HeaderFeatures); got != "files,titles" {
+		t.Errorf("HeaderFeatures = %q, want %q", got, "files,titles")
+	}
+
+	// Duplicates and bad names fail validation.
+	if _, err := headersOf(Caps{Proto: 2, Kit: "1.0.0", Tools: []string{"fleet_list"}, Features: []string{"files", "files"}}); err == nil {
+		t.Error("expected duplicate feature error")
+	}
+	if _, err := headersOf(Caps{Proto: 2, Kit: "1.0.0", Tools: []string{"fleet_list"}, Features: []string{"BadFeature"}}); err == nil {
+		t.Error("expected invalid feature error")
+	}
+}
