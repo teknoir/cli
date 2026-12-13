@@ -193,15 +193,12 @@ func (t *turn) startTitle() func() {
 	var modelName, roleWire string
 	switch {
 	case t.council.lead != nil:
-		modelName = t.council.lead.Model
+		modelName = modelID(t.council.lead)
 		roleWire = memberCaptain
 	case len(t.council.members) > 0:
-		modelName = t.council.members[0].Model
+		modelName = modelID(t.council.members[0])
 		roleWire = t.council.members[0].wire
 	default:
-		return func() {}
-	}
-	if modelName == "" {
 		return func() {}
 	}
 

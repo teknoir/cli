@@ -85,6 +85,9 @@ func TestWantTitleEmitsParallelLowEffortTitleChargedToTurn(t *testing.T) {
 	if titleReq == nil {
 		t.Fatal("title request was not captured")
 	}
+	if titleReq.Model != model.ModelSonnet {
+		t.Errorf("title model = %q, want %q", titleReq.Model, model.ModelSonnet)
+	}
 	if titleReq.Effort != "low" {
 		t.Errorf("title effort = %q, want low", titleReq.Effort)
 	}
@@ -296,5 +299,37 @@ func TestWantTitleNeverStarvesSingleSlotOrStallsTurn(t *testing.T) {
 	}
 	if elapsed > 3*time.Second {
 		t.Errorf("stuck title stalled finish for %v (want <= 3s)", elapsed)
+	}
+}
+
+func TestWantTitleMemberTurnUsesFullHaikuModelID(t *testing.T) {
+	w := newWork(kindMember, "fleet", "Check why bay-4 robots stopped streaming telemetry overnight and summarize.")
+	w.WantTitle = true
+	h := newHarness(t, w)
+	h.model.push("fleet", textStep("Bay-4 robots are online.", "end_turn"))
+	h.model.push(roleTitle, textStep("Bay-4 telemetry check", "end_turn"))
+	h.start(t)
+	p := h.waitFinish(t)
+	h.stop(t)
+
+	if res := p.result(); res.State != stateDone {
+		t.Fatalf("unexpected finish: %+v", res)
+	}
+	titleEvents := p.ofType(hub.EventTitle)
+	if len(titleEvents) != 1 || dataOf(t, titleEvents[0])["title"] != "Bay-4 telemetry check" {
+		t.Fatalf("title events = %v", titleEvents)
+	}
+	var titleReq *model.Request
+	for i := range h.model.reqs {
+		if roleOf(h.model.reqs[i]) == roleTitle {
+			titleReq = &h.model.reqs[i]
+			break
+		}
+	}
+	if titleReq == nil {
+		t.Fatal("title request was not captured")
+	}
+	if titleReq.Model != model.ModelHaiku {
+		t.Errorf("member title model = %q, want %q", titleReq.Model, model.ModelHaiku)
 	}
 }

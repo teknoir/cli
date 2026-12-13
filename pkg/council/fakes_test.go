@@ -163,6 +163,9 @@ func apiMessage(content []map[string]any, stop string) string {
 }
 
 func (m *fakeModel) Stream(ctx context.Context, req model.Request, onText func(string)) (*anthropic.Message, model.Usage, error) {
+	if req.Model != model.ModelSonnet && req.Model != model.ModelHaiku {
+		return nil, model.Usage{}, fmt.Errorf("council model: %q is not a model the council may use (use %s or %s)", req.Model, model.ModelSonnet, model.ModelHaiku)
+	}
 	role := roleOf(req)
 	m.checkToolResults(role, req.Messages)
 	m.mu.Lock()
