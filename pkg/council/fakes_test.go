@@ -655,6 +655,8 @@ type fakeHub struct {
 	downloads []string
 	// uploads records artifacts uploaded via UploadArtifact.
 	uploads []uploadedArtifact
+	// uploadAttempts counts all UploadArtifact calls, including failed ones.
+	uploadAttempts int
 	// uploadErr overrides UploadArtifact to return an error.
 	uploadErr error
 }
@@ -725,6 +727,7 @@ func (h *fakeHub) DownloadFile(_ context.Context, _, _, fileID string) ([]byte, 
 func (h *fakeHub) UploadArtifact(_ context.Context, turnID, claimID, name string, data []byte) (*hub.UploadedFile, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.uploadAttempts++
 	if h.uploadErr != nil {
 		return nil, h.uploadErr
 	}

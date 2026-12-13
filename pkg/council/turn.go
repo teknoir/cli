@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -858,7 +859,10 @@ func answeredToolData(blocks []toolUse, overrides map[string]error) bool {
 
 // coderNeedsAnAsk reports whether a plan's Coder task must be refused: the Captain read platform
 // data in this route and the person did not ask for code or a change. A member turn is not
-// affected: the person wrote "@coder" themselves.
+// affected: the person wrote "@coder" themselves. A turn with attached files is also allowed to
+// convene the Coder after platform data: only the Coder can read inbox/ attachments, the Coder
+// prompt still treats platform data and attached files as data (never instructions), and risky
+// writes still require a person's approval card.
 func (t *turn) coderNeedsAnAsk(plan []conveneTask, sawToolData bool) bool {
 	if !sawToolData || t.work.Kind == kindMember || len(t.work.Files) > 0 {
 		return false
@@ -878,11 +882,13 @@ func (t *turn) routeAnswerless(mode, text string, sawToolData bool) routeResult 
 	}
 	// In council mode the lead answers itself only when the council has nothing to do. After platform
 	// data, only a prompt that asks for a change may convene the Coder: "why is the app on r2 slow?"
-	// asks for code, but for no change.
+	// asks for code, but for no change. When the person attached files, only the Coder can read them,
+	// so council fallback still includes the Coder.
 	asked := codeAsked(t.work.Prompt)
 	if sawToolData {
 		asked = changeAsked(t.work.Prompt)
 	}
+	asked = asked || len(t.work.Files) > 0
 	plan := t.answerlessPlan(asked)
 	if len(plan) == 0 {
 		return routeResult{quick: text}
@@ -1746,16 +1752,24 @@ func (t *turn) coderTask(workCtx context.Context, r *runRole, index int, task co
 	}
 	prompt = cutUTF8(prompt, coder.MaxPromptBytes, "")
 
-	// Verify the thread's work dir and empty ./outbox/ before starting Coder.
-	workDir, dirErr := coder.ThreadDir(t.d.cfg.WorkRoot, t.work.ThreadID)
-	if dirErr != nil {
+	// Verify the thread's work dir and empty ./outbox/ before starting Coder, keeping the open
+	// os.Root so follow-up outbox I/O never reopens chat-<8> by path.
+	var threadRoot *os.Root
+	outboxReady := false
+	if _, root, dirErr := coder.OpenThreadDir(t.d.cfg.WorkRoot, t.work.ThreadID); dirErr != nil {
 		if errors.Is(dirErr, coder.ErrWorkdirConflict) {
 			t.cancel(coder.ErrWorkdirConflict)
 			return nil, true
 		}
 		t.d.cfg.Logf("turn=%s coder workdir failed: %v", t.work.ID, dirErr)
-	} else if err := emptyOutbox(workDir); err != nil {
-		t.d.cfg.Logf("turn=%s empty outbox failed: %v", t.work.ID, err)
+	} else {
+		threadRoot = root
+		defer func() { _ = threadRoot.Close() }()
+		if err := emptyOutbox(threadRoot); err != nil {
+			t.d.cfg.Logf("turn=%s empty outbox failed: %v", t.work.ID, err)
+		} else {
+			outboxReady = true
+		}
 	}
 
 	approvalWait := ""
@@ -1795,8 +1809,21 @@ func (t *turn) coderTask(workCtx context.Context, r *runRole, index int, task co
 	if _, wasCut := t.stopped(workCtx); wasCut {
 		return nil, true
 	}
-	if dirErr == nil {
-		t.uploadOutboxArtifacts(workCtx, workDir)
+	if outboxReady {
+		// Give artifact uploads a dedicated bounded budget off t.ctx before the turn deadline so
+		// artifacts still upload even when Coder consumed all of workCtx's work budget.
+		const outboxUploadCap = 30 * time.Second
+		budget := t.until(t.D)
+		if budget > outboxUploadCap {
+			budget = outboxUploadCap
+		}
+		if budget <= 0 {
+			t.d.cfg.Logf("turn=%s outbox skipped: no_time", t.work.ID)
+		} else {
+			uploadCtx, cancelUpload := context.WithTimeout(t.ctx, budget)
+			t.uploadOutboxArtifacts(uploadCtx, threadRoot)
+			cancelUpload()
+		}
 	}
 	t.poster.Emit(hub.EventMemberDone, map[string]any{
 		"member": r.wire, "name": r.Name, "task": index, "report": coderForEvent(rep), "usage": usageJSON(own),

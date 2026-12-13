@@ -3,18 +3,18 @@
 package coder
 
 import (
-	"fmt"
+	"errors"
 	"os"
 )
 
-// OpenNoFollow opens name within root read-only after checking Lstat is not a symlink.
+// OpenNoFollow opens name within root read-only after checking Lstat is a regular non-symlink file.
 func OpenNoFollow(root *os.Root, name string) (*os.File, error) {
 	st, err := root.Lstat(name)
 	if err != nil {
 		return nil, err
 	}
-	if st.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s: symlink not allowed", name)
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
 	}
 	return root.Open(name)
 }

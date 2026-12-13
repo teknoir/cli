@@ -409,7 +409,7 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 	}
 
 	env := r.environment(task, configFile)
-	dir, err := r.workDir(thread)
+	dir, threadRoot, err := r.workDir(thread)
 	if err != nil {
 		if errors.Is(err, ErrWorkdirConflict) {
 			rep.Reason = ReasonWorkdirConflict
@@ -420,7 +420,8 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 		r.cfg.Logf("coder: turn %s: %v", turn, err)
 		return rep
 	}
-	r.gitInit(dir, env)
+	defer func() { _ = threadRoot.Close() }()
+	r.gitInit(dir, threadRoot, env)
 
 	// A thread's session keeps the effort it was started with: OpenCode, resumed at another, sends
 	// a mid-conversation system message the platform's model proxy does not allow.
@@ -722,20 +723,20 @@ func failureText(what, tail string) string {
 	return what + sep + cutTail(tail, budget)
 }
 
-// workDir returns the thread's verified work directory via the shared ThreadDir helper.
-func (r *Runner) workDir(thread string) (string, error) {
-	dir, err := ThreadDir(r.cfg.WorkRoot, thread)
+// workDir returns the thread's verified work directory and open os.Root via OpenThreadDir.
+func (r *Runner) workDir(thread string) (string, *os.Root, error) {
+	dir, root, err := OpenThreadDir(r.cfg.WorkRoot, thread)
 	if err != nil {
-		return "", fmt.Errorf("council coder: %w", err)
+		return "", nil, fmt.Errorf("council coder: %w", err)
 	}
-	return dir, nil
+	return dir, root, nil
 }
 
 // gitInit starts a repository in the work directory on first use, so Changed has something to
 // report. A missing git is not an error. Daemon-managed paths (.thread, inbox/, outbox/) are added
 // to .git/info/exclude so git status --porcelain reports only the Coder's own workspace changes.
-func (r *Runner) gitInit(dir string, env []string) {
-	if _, err := os.Lstat(filepath.Join(dir, ".git")); err != nil {
+func (r *Runner) gitInit(dir string, threadRoot *os.Root, env []string) {
+	if _, err := threadRoot.Lstat(".git"); err != nil {
 		git, err := lookPath("git", env)
 		if err != nil {
 			return
@@ -747,23 +748,26 @@ func (r *Runner) gitInit(dir string, env []string) {
 			return
 		}
 	}
-	ensureGitExcludes(dir)
+	ensureGitExcludes(threadRoot)
 }
 
-// ensureGitExcludes appends daemon-managed paths to .git/info/exclude inside dir via os.Root,
-// refusing symlinks so the Coder cannot redirect the write outside the work directory.
-func ensureGitExcludes(dir string) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
+const maxExcludeBytes = 64 << 10
+
+// ensureGitExcludes appends daemon-managed paths to .git/info/exclude inside root via os.Root,
+// refusing symlinks, hardlinks, FIFOs, and oversized files, and writing atomically via temp+rename.
+func ensureGitExcludes(root *os.Root) {
+	if st, err := root.Lstat(".git"); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 		return
 	}
-	defer func() { _ = root.Close() }()
 	gitRoot, err := root.OpenRoot(".git")
 	if err != nil {
 		return
 	}
 	defer func() { _ = gitRoot.Close() }()
 	_ = gitRoot.Mkdir("info", 0o700)
+	if st, err := gitRoot.Lstat("info"); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return
+	}
 	infoRoot, err := gitRoot.OpenRoot("info")
 	if err != nil {
 		return
@@ -772,15 +776,17 @@ func ensureGitExcludes(dir string) {
 
 	var existing string
 	if rf, err := OpenNoFollow(infoRoot, "exclude"); err == nil {
-		if fi, serr := rf.Stat(); serr == nil && fi.Mode().IsRegular() && IsSingleLink(fi) {
-			if raw, rerr := io.ReadAll(io.LimitReader(rf, 64<<10)); rerr == nil {
-				existing = string(raw)
-			}
-		} else {
+		fi, serr := rf.Stat()
+		if serr != nil || !fi.Mode().IsRegular() || !IsSingleLink(fi) {
 			_ = rf.Close()
 			return
 		}
+		raw, rerr := io.ReadAll(io.LimitReader(rf, maxExcludeBytes+1))
 		_ = rf.Close()
+		if rerr != nil || len(raw) > maxExcludeBytes {
+			return
+		}
+		existing = string(raw)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return
 	}
@@ -807,12 +813,7 @@ func ensureGitExcludes(dir string) {
 		b.WriteString(pattern)
 		b.WriteByte('\n')
 	}
-	wf, err := infoRoot.OpenFile("exclude", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return
-	}
-	_, _ = io.WriteString(wf, b.String())
-	_ = wf.Close()
+	_ = WriteFileAtomicRoot(infoRoot, "exclude", []byte(b.String()))
 }
 
 // gitEnv is the environment of a git command: the child's, with git's own user and system

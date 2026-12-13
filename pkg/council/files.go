@@ -2,12 +2,12 @@ package council
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"regexp"
 	"sort"
@@ -113,10 +113,27 @@ func validateWorkFiles(files []hub.WorkFile) error {
 	return nil
 }
 
+// safeOSErr strips paths and filenames from *os.PathError / *os.LinkError so attachment
+// or artifact names never reach daemon logs.
+func safeOSErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return pe.Err.Error()
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) && le.Err != nil {
+		return le.Err.Error()
+	}
+	return "io_error"
+}
+
 // prepareInboxFiles validates and materializes all bound attachments into `<threadDir>/inbox/`
 // via os.Root before any model call. Existing files matching size and sha256 are reused (Retry).
 // Returns nil on success, or an error wrapping coder.ErrWorkdirConflict (workdir_conflict) or
-// another error (files_failed).
+// another error (files_failed). Errors never contain attachment filenames.
 func (t *turn) prepareInboxFiles() error {
 	if len(t.work.Files) == 0 {
 		return nil
@@ -124,18 +141,14 @@ func (t *turn) prepareInboxFiles() error {
 	if err := validateWorkFiles(t.work.Files); err != nil {
 		return err
 	}
-	dir, err := coder.ThreadDir(t.d.cfg.WorkRoot, t.work.ThreadID)
+	_, threadRoot, err := coder.OpenThreadDir(t.d.cfg.WorkRoot, t.work.ThreadID)
 	if err != nil {
 		return err
-	}
-	threadRoot, err := os.OpenRoot(dir)
-	if err != nil {
-		return fmt.Errorf("open thread dir: %w", err)
 	}
 	defer func() { _ = threadRoot.Close() }()
 
 	if err := threadRoot.Mkdir(inboxDirName, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("make inbox: %w", err)
+		return fmt.Errorf("make inbox: %s", safeOSErr(err))
 	}
 	info, err := threadRoot.Lstat(inboxDirName)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -143,7 +156,7 @@ func (t *turn) prepareInboxFiles() error {
 	}
 	inboxRoot, err := threadRoot.OpenRoot(inboxDirName)
 	if err != nil {
-		return fmt.Errorf("open inbox: %w", err)
+		return fmt.Errorf("open inbox: %s", safeOSErr(err))
 	}
 	defer func() { _ = inboxRoot.Close() }()
 
@@ -151,13 +164,13 @@ func (t *turn) prepareInboxFiles() error {
 		if existingMatches(inboxRoot, f) {
 			continue
 		}
-		// Never overwrite a directory or symlink planted at inbox/<name>.
+		// Never overwrite a directory, symlink, FIFO, or other non-regular file planted at inbox/<name>.
 		if st, err := inboxRoot.Lstat(f.Name); err == nil {
 			if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-				return errors.New("inbox target is not a regular file")
+				return fmt.Errorf("attachment %s: inbox target is not a regular file", f.ID)
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect inbox target: %w", err)
+			return fmt.Errorf("inspect inbox target %s: %s", f.ID, safeOSErr(err))
 		}
 
 		data, err := t.d.cfg.Hub.DownloadFile(t.ctx, t.work.ID, t.work.ClaimID, f.ID)
@@ -171,8 +184,8 @@ func (t *turn) prepareInboxFiles() error {
 		if hex.EncodeToString(sum[:]) != f.SHA256 {
 			return fmt.Errorf("attachment %s sha256 mismatch", f.ID)
 		}
-		if err := writeFileAtomicRoot(inboxRoot, f.Name, data); err != nil {
-			return fmt.Errorf("write attachment %s: %w", f.ID, err)
+		if err := coder.WriteFileAtomicRoot(inboxRoot, f.Name, data); err != nil {
+			return fmt.Errorf("write attachment %s: %s", f.ID, safeOSErr(err))
 		}
 		t.d.cfg.Logf("turn=%s attachment fetched file=%s bytes=%d", t.work.ID, f.ID, len(data))
 	}
@@ -199,49 +212,18 @@ func existingMatches(inboxRoot *os.Root, f hub.WorkFile) bool {
 	return hex.EncodeToString(h.Sum(nil)) == f.SHA256
 }
 
-// writeFileAtomicRoot writes data to a fresh temporary file inside root and renames it to name.
-func writeFileAtomicRoot(root *os.Root, name string, data []byte) error {
-	var suffix [8]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		return err
-	}
-	tmp := ".tmp-" + hex.EncodeToString(suffix[:])
-	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	_, werr := f.Write(data)
-	cerr := f.Close()
-	if werr != nil {
-		_ = root.Remove(tmp)
-		return werr
-	}
-	if cerr != nil {
-		_ = root.Remove(tmp)
-		return cerr
-	}
-	if err := root.Rename(tmp, name); err != nil {
-		_ = root.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// emptyOutbox ensures `<dir>/outbox/` exists as a real directory and removes every entry inside it
-// through os.Root at the start of a Coder task.
-func emptyOutbox(dir string) error {
-	threadRoot, err := os.OpenRoot(dir)
-	if err != nil {
-		return fmt.Errorf("open thread dir: %w", err)
-	}
-	defer func() { _ = threadRoot.Close() }()
-
+// emptyOutbox ensures `outbox/` exists as a real directory inside threadRoot and removes every
+// entry inside it through os.Root at the start of a Coder task. Errors never include filenames.
+func emptyOutbox(threadRoot *os.Root) error {
 	st, err := threadRoot.Lstat(outboxDirName)
 	if errors.Is(err, os.ErrNotExist) {
-		return threadRoot.Mkdir(outboxDirName, 0o700)
+		if err := threadRoot.Mkdir(outboxDirName, 0o700); err != nil {
+			return fmt.Errorf("make outbox: %s", safeOSErr(err))
+		}
+		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("inspect outbox: %w", err)
+		return fmt.Errorf("inspect outbox: %s", safeOSErr(err))
 	}
 	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 		return errors.New("outbox is not a directory")
@@ -249,42 +231,36 @@ func emptyOutbox(dir string) error {
 
 	outboxRoot, err := threadRoot.OpenRoot(outboxDirName)
 	if err != nil {
-		return fmt.Errorf("open outbox: %w", err)
+		return fmt.Errorf("open outbox: %s", safeOSErr(err))
 	}
 	defer func() { _ = outboxRoot.Close() }()
 
 	dirFile, err := outboxRoot.Open(".")
 	if err != nil {
-		return fmt.Errorf("list outbox: %w", err)
+		return fmt.Errorf("list outbox: %s", safeOSErr(err))
 	}
 	entries, rerr := dirFile.ReadDir(-1)
 	_ = dirFile.Close()
 	if rerr != nil {
-		return fmt.Errorf("read outbox: %w", rerr)
+		return fmt.Errorf("read outbox: %s", safeOSErr(rerr))
 	}
 	for _, entry := range entries {
 		if err := outboxRoot.RemoveAll(entry.Name()); err != nil {
-			return fmt.Errorf("clear outbox: %w", err)
+			return fmt.Errorf("clear outbox: %s", safeOSErr(err))
 		}
 	}
 	return nil
 }
 
-// uploadOutboxArtifacts reads regular single-link files from `<dir>/outbox/` via os.Root, rejects
-// symlinks, hardlinks, directories, invalid names, >10 MB files, and `tbk1.` bot keys, and uploads
-// up to 5 files / 25 MB total to the hub. Logs ids, counts and sizes only (never file names).
-func (t *turn) uploadOutboxArtifacts(ctx context.Context, dir string) {
-	threadRoot, err := os.OpenRoot(dir)
-	if err != nil {
-		t.d.cfg.Logf("turn=%s outbox open thread dir failed: %v", t.work.ID, err)
-		return
-	}
-	defer func() { _ = threadRoot.Close() }()
-
+// uploadOutboxArtifacts reads regular single-link files from `outbox/` inside threadRoot via
+// os.Root, rejects symlinks, hardlinks, FIFOs, directories, invalid names, >10 MB files, and
+// `tbk1.` bot keys, and uploads up to 5 files / 25 MB total to the hub. Logs ids, counts and sizes
+// only (never file names).
+func (t *turn) uploadOutboxArtifacts(ctx context.Context, threadRoot *os.Root) {
 	st, err := threadRoot.Lstat(outboxDirName)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			t.d.cfg.Logf("turn=%s outbox inspect failed: %v", t.work.ID, err)
+			t.d.cfg.Logf("turn=%s outbox inspect failed: %s", t.work.ID, safeOSErr(err))
 		}
 		return
 	}
@@ -295,20 +271,20 @@ func (t *turn) uploadOutboxArtifacts(ctx context.Context, dir string) {
 
 	outboxRoot, err := threadRoot.OpenRoot(outboxDirName)
 	if err != nil {
-		t.d.cfg.Logf("turn=%s outbox open failed: %v", t.work.ID, err)
+		t.d.cfg.Logf("turn=%s outbox open failed: %s", t.work.ID, safeOSErr(err))
 		return
 	}
 	defer func() { _ = outboxRoot.Close() }()
 
 	dirFile, err := outboxRoot.Open(".")
 	if err != nil {
-		t.d.cfg.Logf("turn=%s outbox list failed: %v", t.work.ID, err)
+		t.d.cfg.Logf("turn=%s outbox list failed: %s", t.work.ID, safeOSErr(err))
 		return
 	}
 	entries, rerr := dirFile.ReadDir(-1)
 	_ = dirFile.Close()
 	if rerr != nil {
-		t.d.cfg.Logf("turn=%s outbox read failed: %v", t.work.ID, rerr)
+		t.d.cfg.Logf("turn=%s outbox read failed: %s", t.work.ID, safeOSErr(rerr))
 		return
 	}
 	names := make([]string, 0, len(entries))
@@ -321,6 +297,9 @@ func (t *turn) uploadOutboxArtifacts(ctx context.Context, dir string) {
 	var totalBytes int64
 	for _, name := range names {
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.d.cfg.Logf("turn=%s outbox skipped: no_time", t.work.ID)
+			}
 			return
 		}
 		if uploaded >= maxArtifactsPerTurn {
@@ -362,7 +341,11 @@ func (t *turn) uploadOutboxArtifacts(ctx context.Context, dir string) {
 		}
 		up, uerr := t.d.cfg.Hub.UploadArtifact(ctx, t.work.ID, t.work.ClaimID, name, data)
 		if uerr != nil {
-			t.d.cfg.Logf("turn=%s outbox upload failed bytes=%d status=%d", t.work.ID, len(data), hub.StatusOf(uerr))
+			status := hub.StatusOf(uerr)
+			t.d.cfg.Logf("turn=%s outbox upload failed bytes=%d status=%d", t.work.ID, len(data), status)
+			if status == http.StatusConflict {
+				return
+			}
 			continue
 		}
 		uploaded++
