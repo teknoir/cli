@@ -112,8 +112,9 @@ type Request struct {
 	ToolChoiceNone bool
 	// MaxTokens is the cap on the answer, 1 to MaxTokensLimit.
 	MaxTokens int64
-	// NoThinking omits the `thinking` parameter so tiny calls (such as lead-written titles with
-	// MaxTokens 24) do not spend their output limit on adaptive thinking tokens.
+	// NoThinking turns thinking off so tiny calls (such as lead-written titles with MaxTokens 24)
+	// do not spend their output limit on adaptive thinking tokens: Haiku gets `disabled` and
+	// Sonnet gets `between_tools` (which runs no thinking when there are no tools).
 	NoThinking bool
 	// Format is an optional JSON schema the answer must follow.
 	Format map[string]any
@@ -289,8 +290,14 @@ func params(req Request) (anthropic.MessageNewParams, error) {
 		// tool: the rounds of a tool loop then read it back instead of resending it.
 		CacheControl: ephem(),
 	}
-	if !req.NoThinking {
+	switch {
+	case !req.NoThinking:
 		p.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{}}
+	case req.Model == ModelHaiku:
+		p.Thinking = anthropic.ThinkingConfigParamUnion{OfDisabled: &anthropic.ThinkingConfigDisabledParam{}}
+	default:
+		// ModelSonnet disables thinking via `between_tools` (with no tools, no thinking runs).
+		p.Thinking = anthropic.ThinkingConfigParamUnion{OfBetweenTools: &anthropic.ThinkingConfigBetweenToolsParam{}}
 	}
 	if req.System != "" {
 		// The system prompt is the stable head of every request of a member, so it is the cache

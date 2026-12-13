@@ -648,25 +648,39 @@ func TestUsageAdd(t *testing.T) {
 	}
 }
 
-func TestNoThinkingOmitsThinkingField(t *testing.T) {
+func TestNoThinkingSelectsModelOffSwitch(t *testing.T) {
 	p := newProxy(t, nil)
 	c, err := New(Config{APIBase: p.base(), KeyFile: keyFile(t, "tbk1.test")})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	req := simple()
-	req.Effort = "low"
-	req.MaxTokens = 24
-	req.NoThinking = true
-	if _, _, err := c.Stream(context.Background(), req, nil); err != nil {
-		t.Fatalf("Stream NoThinking: %v", err)
+	for _, tc := range []struct {
+		model string
+		want  string
+	}{
+		{ModelHaiku, "disabled"},
+		{ModelSonnet, "between_tools"},
+	} {
+		req := simple()
+		req.Model = tc.model
+		req.Effort = "low"
+		req.MaxTokens = 24
+		req.NoThinking = true
+		if _, _, err := c.Stream(context.Background(), req, nil); err != nil {
+			t.Fatalf("Stream NoThinking (%s): %v", tc.model, err)
+		}
 	}
 	reqs := p.requests()
-	if len(reqs) != 1 {
-		t.Fatalf("got %d requests, want 1", len(reqs))
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2", len(reqs))
 	}
-	if _, exists := reqs[0].body["thinking"]; exists {
-		t.Errorf("NoThinking request still sent thinking field: %v", reqs[0].body["thinking"])
+	gotHaiku, _ := reqs[0].body["thinking"].(map[string]any)
+	if gotHaiku["type"] != "disabled" || len(gotHaiku) != 1 {
+		t.Errorf("Haiku NoThinking thinking = %v, want {type:disabled}", gotHaiku)
+	}
+	gotSonnet, _ := reqs[1].body["thinking"].(map[string]any)
+	if gotSonnet["type"] != "between_tools" || len(gotSonnet) != 1 {
+		t.Errorf("Sonnet NoThinking thinking = %v, want {type:between_tools}", gotSonnet)
 	}
 	if got := reqs[0].body["max_tokens"]; got != float64(24) {
 		t.Errorf("max_tokens = %v, want 24", got)

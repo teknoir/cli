@@ -61,14 +61,16 @@ func trimHeadingPrefix(s string) string {
 func cleanLeadTitle(raw string) string {
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	raw = strings.ReplaceAll(raw, "\r", "\n")
-	var line string
 	for _, candidate := range strings.Split(raw, "\n") {
-		trimmed := strings.TrimSpace(candidate)
-		if trimmed != "" {
-			line = trimmed
-			break
+		if cleaned := cleanTitleLine(candidate); cleaned != "" {
+			return cleaned
 		}
 	}
+	return ""
+}
+
+func cleanTitleLine(line string) string {
+	line = strings.TrimSpace(line)
 	if line == "" {
 		return ""
 	}
@@ -91,7 +93,7 @@ func cleanLeadTitle(raw string) string {
 		prevSpace = false
 	}
 	cleaned := strings.TrimSpace(b.String())
-	// Strip optional "Title:" prefix, matching quotes/backticks/markdown emphasis, and heading markers.
+	// Strip optional "Title:" prefix, matching outer quotes/backticks/emphasis, and heading markers.
 	for {
 		prev := cleaned
 		if len(cleaned) >= 6 && strings.EqualFold(cleaned[:6], "title:") {
@@ -99,10 +101,16 @@ func cleanLeadTitle(raw string) string {
 		}
 		cleaned = trimHeadingPrefix(cleaned)
 		if strings.HasPrefix(cleaned, "**") && strings.HasSuffix(cleaned, "**") && len(cleaned) >= 4 {
-			cleaned = strings.TrimSpace(cleaned[2 : len(cleaned)-2])
+			inner := cleaned[2 : len(cleaned)-2]
+			if !strings.Contains(inner, "**") {
+				cleaned = strings.TrimSpace(inner)
+			}
 		}
 		if strings.HasPrefix(cleaned, "__") && strings.HasSuffix(cleaned, "__") && len(cleaned) >= 4 {
-			cleaned = strings.TrimSpace(cleaned[2 : len(cleaned)-2])
+			inner := cleaned[2 : len(cleaned)-2]
+			if !strings.Contains(inner, "__") {
+				cleaned = strings.TrimSpace(inner)
+			}
 		}
 		if len(cleaned) >= 2 {
 			first, last := cleaned[0], cleaned[len(cleaned)-1]
@@ -111,7 +119,10 @@ func cleanLeadTitle(raw string) string {
 				(first == '`' && last == '`') ||
 				(first == '*' && last == '*') ||
 				(first == '_' && last == '_') {
-				cleaned = strings.TrimSpace(cleaned[1 : len(cleaned)-1])
+				inner := cleaned[1 : len(cleaned)-1]
+				if !strings.ContainsRune(inner, rune(first)) {
+					cleaned = strings.TrimSpace(inner)
+				}
 			}
 		}
 		// Strip curly quotes (“…”, ‘…’).

@@ -21,6 +21,8 @@ func TestCleanLeadTitle(t *testing.T) {
 		{"multiline_takes_first", "\n\n  \"Check k3s node memory\"\nExtra line ignored", "Check k3s node memory"},
 		{"strips_quotes_and_markdown", "  **# `Fix Wi-Fi drops`**  ", "Fix Wi-Fi drops"},
 		{"strips_title_prefix_curly_quotes_and_emphasis", "Title: “_Check GPU temp_”", "Check GPU temp"},
+		{"title_prefix_on_own_line", "Title:\nInspect Wi-Fi drops", "Inspect Wi-Fi drops"},
+		{"preserves_paired_inner_quotes", "'a' vs 'b'", "'a' vs 'b'"},
 		{"keeps_issue_hash", "#42 build failure on arm64", "#42 build failure on arm64"},
 		{"strips_controls_bidi_and_collapses_spaces", "A\x00\x07\u202e\u200b  b\t\tc", "A b c"},
 		{"cuts_at_60_runes", strings.Repeat("å", 75), strings.Repeat("å", 60)},
