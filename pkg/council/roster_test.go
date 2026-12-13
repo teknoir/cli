@@ -939,8 +939,9 @@ func TestCoderMemberTurnPromptHasNoRosterText(t *testing.T) {
 		t.Fatalf("the turn finished %q %q %q", res.State, res.ErrCode, res.ErrMsg)
 	}
 	tasks := h.coder.started()
-	if len(tasks) != 1 || tasks[0].Prompt != work.Prompt {
-		t.Fatalf("the Coder tasks are %+v, want one with the prompt %q", tasks, work.Prompt)
+	wantPrompt := work.Prompt + coderMemberFilesBlock(nil)
+	if len(tasks) != 1 || tasks[0].Prompt != wantPrompt {
+		t.Fatalf("the Coder tasks are %+v, want one with the prompt %q", tasks, wantPrompt)
 	}
 	for _, m := range d10Markers {
 		if strings.Contains(tasks[0].Prompt, m) {

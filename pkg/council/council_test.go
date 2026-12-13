@@ -333,6 +333,14 @@ func (h *scriptHub) NewPoster(turn *hub.WorkTurn, deadline time.Time, onClosed f
 	return p
 }
 
+func (h *scriptHub) DownloadFile(context.Context, string, string, string) ([]byte, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (h *scriptHub) UploadArtifact(context.Context, string, string, string, []byte) (*hub.UploadedFile, error) {
+	return nil, errors.New("not implemented")
+}
+
 // A restart's 503s do not hide the 404s that follow them: the 404 line comes at the first 404 after
 // them, not ten failures later, and then at every tenth 404.
 func TestPollNoCouncilAPICountsTheFourOhFours(t *testing.T) {

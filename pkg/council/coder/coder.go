@@ -119,6 +119,8 @@ const (
 	// ReasonDisk is a disk with too little free space: nothing was started, or the run was
 	// stopped before the disk filled.
 	ReasonDisk = "disk"
+	// ReasonWorkdirConflict is a chat-<8> directory whose .thread marker belongs to another thread.
+	ReasonWorkdirConflict = "workdir_conflict"
 )
 
 // The Coder's disk messages.
@@ -409,7 +411,11 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 	env := r.environment(task, configFile)
 	dir, err := r.workDir(thread)
 	if err != nil {
-		rep.Reason = ReasonStart
+		if errors.Is(err, ErrWorkdirConflict) {
+			rep.Reason = ReasonWorkdirConflict
+		} else {
+			rep.Reason = ReasonStart
+		}
 		rep.Error = cutTotal(sanitize(err.Error()), MaxErrorBytes)
 		r.cfg.Logf("coder: turn %s: %v", turn, err)
 		return rep
@@ -716,38 +722,97 @@ func failureText(what, tail string) string {
 	return what + sep + cutTail(tail, budget)
 }
 
-// workDir makes the thread's work directory. A link planted where it should be is refused: another
-// thread's work dir must not be reached through it.
+// workDir returns the thread's verified work directory via the shared ThreadDir helper.
 func (r *Runner) workDir(thread string) (string, error) {
-	dir := filepath.Join(r.cfg.WorkRoot, "chat-"+thread[len("thr_"):len("thr_")+8])
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("council coder: make the work dir: %w", err)
-	}
-	info, err := os.Lstat(dir)
+	dir, err := ThreadDir(r.cfg.WorkRoot, thread)
 	if err != nil {
-		return "", fmt.Errorf("council coder: inspect the work dir: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", errors.New("council coder: work dir is not a directory")
+		return "", fmt.Errorf("council coder: %w", err)
 	}
 	return dir, nil
 }
 
 // gitInit starts a repository in the work directory on first use, so Changed has something to
-// report. A missing git is not an error.
+// report. A missing git is not an error. Daemon-managed paths (.thread, inbox/, outbox/) are added
+// to .git/info/exclude so git status --porcelain reports only the Coder's own workspace changes.
 func (r *Runner) gitInit(dir string, env []string) {
-	if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-		return
+	if _, err := os.Lstat(filepath.Join(dir, ".git")); err != nil {
+		git, err := lookPath("git", env)
+		if err != nil {
+			return
+		}
+		cmd, cancel := gitCommand(git, dir, env, "init", "-q")
+		defer cancel()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			r.cfg.Logf("coder: git init in the work dir failed: %v (%d bytes of output)", err, len(out))
+			return
+		}
 	}
-	git, err := lookPath("git", env)
+	ensureGitExcludes(dir)
+}
+
+// ensureGitExcludes appends daemon-managed paths to .git/info/exclude inside dir via os.Root,
+// refusing symlinks so the Coder cannot redirect the write outside the work directory.
+func ensureGitExcludes(dir string) {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return
 	}
-	cmd, cancel := gitCommand(git, dir, env, "init", "-q")
-	defer cancel()
-	if out, err := cmd.CombinedOutput(); err != nil {
-		r.cfg.Logf("coder: git init in the work dir failed: %v (%d bytes of output)", err, len(out))
+	defer func() { _ = root.Close() }()
+	gitRoot, err := root.OpenRoot(".git")
+	if err != nil {
+		return
 	}
+	defer func() { _ = gitRoot.Close() }()
+	_ = gitRoot.Mkdir("info", 0o700)
+	infoRoot, err := gitRoot.OpenRoot("info")
+	if err != nil {
+		return
+	}
+	defer func() { _ = infoRoot.Close() }()
+
+	var existing string
+	if rf, err := OpenNoFollow(infoRoot, "exclude"); err == nil {
+		if fi, serr := rf.Stat(); serr == nil && fi.Mode().IsRegular() && IsSingleLink(fi) {
+			if raw, rerr := io.ReadAll(io.LimitReader(rf, 64<<10)); rerr == nil {
+				existing = string(raw)
+			}
+		} else {
+			_ = rf.Close()
+			return
+		}
+		_ = rf.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+
+	have := map[string]bool{}
+	for _, line := range strings.Split(existing, "\n") {
+		have[strings.TrimSpace(line)] = true
+	}
+	var add []string
+	for _, pattern := range []string{".thread", "inbox/", "outbox/"} {
+		if !have[pattern] {
+			add = append(add, pattern)
+		}
+	}
+	if len(add) == 0 {
+		return
+	}
+	var b strings.Builder
+	b.WriteString(existing)
+	if existing != "" && !strings.HasSuffix(existing, "\n") {
+		b.WriteByte('\n')
+	}
+	for _, pattern := range add {
+		b.WriteString(pattern)
+		b.WriteByte('\n')
+	}
+	wf, err := infoRoot.OpenFile("exclude", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = io.WriteString(wf, b.String())
+	_ = wf.Close()
 }
 
 // gitEnv is the environment of a git command: the child's, with git's own user and system
@@ -841,7 +906,7 @@ func (r *Runner) changed(dir string, env []string) []string {
 		return changed
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if strings.TrimSpace(line) == "" {
+		if strings.TrimSpace(line) == "" || strings.TrimSpace(line) == "?? .thread" {
 			continue
 		}
 		changed = append(changed, cutBytes(line, MaxChangedLine))
