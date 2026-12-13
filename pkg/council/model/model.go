@@ -112,6 +112,9 @@ type Request struct {
 	ToolChoiceNone bool
 	// MaxTokens is the cap on the answer, 1 to MaxTokensLimit.
 	MaxTokens int64
+	// NoThinking omits the `thinking` parameter so tiny calls (such as lead-written titles with
+	// MaxTokens 24) do not spend their output limit on adaptive thinking tokens.
+	NoThinking bool
 	// Format is an optional JSON schema the answer must follow.
 	Format map[string]any
 }
@@ -279,13 +282,15 @@ func params(req Request) (anthropic.MessageNewParams, error) {
 		Model:     anthropic.Model(req.Model),
 		MaxTokens: req.MaxTokens,
 		Messages:  req.Messages,
-		Thinking:  anthropic.ThinkingConfigParamUnion{OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{}},
 		OutputConfig: anthropic.OutputConfigParam{
 			Effort: anthropic.OutputConfigEffort(req.Effort),
 		},
 		// The conversation tail is the third cache breakpoint, beside the system block and the last
 		// tool: the rounds of a tool loop then read it back instead of resending it.
 		CacheControl: ephem(),
+	}
+	if !req.NoThinking {
+		p.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{}}
 	}
 	if req.System != "" {
 		// The system prompt is the stable head of every request of a member, so it is the cache

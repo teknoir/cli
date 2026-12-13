@@ -647,3 +647,28 @@ func TestUsageAdd(t *testing.T) {
 		t.Errorf("usage = %+v", u)
 	}
 }
+
+func TestNoThinkingOmitsThinkingField(t *testing.T) {
+	p := newProxy(t, nil)
+	c, err := New(Config{APIBase: p.base(), KeyFile: keyFile(t, "tbk1.test")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	req := simple()
+	req.Effort = "low"
+	req.MaxTokens = 24
+	req.NoThinking = true
+	if _, _, err := c.Stream(context.Background(), req, nil); err != nil {
+		t.Fatalf("Stream NoThinking: %v", err)
+	}
+	reqs := p.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("got %d requests, want 1", len(reqs))
+	}
+	if _, exists := reqs[0].body["thinking"]; exists {
+		t.Errorf("NoThinking request still sent thinking field: %v", reqs[0].body["thinking"])
+	}
+	if got := reqs[0].body["max_tokens"]; got != float64(24) {
+		t.Errorf("max_tokens = %v, want 24", got)
+	}
+}

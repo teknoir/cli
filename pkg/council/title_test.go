@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/teknoir/cli/pkg/council/hub"
@@ -19,7 +20,9 @@ func TestCleanLeadTitle(t *testing.T) {
 		{"plain", "Inspect camera drift on bay-4", "Inspect camera drift on bay-4"},
 		{"multiline_takes_first", "\n\n  \"Check k3s node memory\"\nExtra line ignored", "Check k3s node memory"},
 		{"strips_quotes_and_markdown", "  **# `Fix Wi-Fi drops`**  ", "Fix Wi-Fi drops"},
-		{"strips_controls_collapses_spaces", "A\x00\x07  b\t\tc", "A b c"},
+		{"strips_title_prefix_curly_quotes_and_emphasis", "Title: “_Check GPU temp_”", "Check GPU temp"},
+		{"keeps_issue_hash", "#42 build failure on arm64", "#42 build failure on arm64"},
+		{"strips_controls_bidi_and_collapses_spaces", "A\x00\x07\u202e\u200b  b\t\tc", "A b c"},
 		{"cuts_at_60_runes", strings.Repeat("å", 75), strings.Repeat("å", 60)},
 		{"empty_only_noise", "  \n\"\"  \n", ""},
 	}
@@ -69,7 +72,7 @@ func TestWantTitleEmitsParallelLowEffortTitleChargedToTurn(t *testing.T) {
 		t.Errorf("usage.Limit = %q, want empty", res.Usage.Limit)
 	}
 
-	// Verify title request constraints: lead model, low effort, MaxTokens 24, <= 2000 runes, no history/tools.
+	// Verify title request constraints: lead model, low effort, MaxTokens 24, NoThinking, <= 2000 runes, no history/tools.
 	var titleReq *model.Request
 	for i := range h.model.reqs {
 		if roleOf(h.model.reqs[i]) == roleTitle {
@@ -86,6 +89,9 @@ func TestWantTitleEmitsParallelLowEffortTitleChargedToTurn(t *testing.T) {
 	if titleReq.MaxTokens != 24 {
 		t.Errorf("title MaxTokens = %d, want 24", titleReq.MaxTokens)
 	}
+	if !titleReq.NoThinking {
+		t.Error("title request did not set NoThinking")
+	}
 	if len(titleReq.Tools) != 0 {
 		t.Errorf("title request carried %d tools, want 0", len(titleReq.Tools))
 	}
@@ -101,7 +107,27 @@ func TestWantTitleEmitsParallelLowEffortTitleChargedToTurn(t *testing.T) {
 	}
 }
 
-func TestWantTitleErrorIsSilentAndDoesNotFailTurn(t *testing.T) {
+func TestWantTitleDropsTruncatedMaxTokensTitle(t *testing.T) {
+	w := newWork(kindAsk, "", "Please check why bay-4 robots dropped offline overnight.")
+	w.WantTitle = true
+
+	h := newHarness(t, w)
+	h.model.push(roleRoute, textStep("All robots are back.", "end_turn"))
+	h.model.push(roleTitle, textStep("Diagnosing overnight offline drops of bay-4 robots and", "max_tokens"))
+	h.start(t)
+	p := h.waitFinish(t)
+	h.stop(t)
+
+	if res := p.result(); res.State != stateDone {
+		t.Fatalf("finish = %+v", res)
+	}
+	if n := len(p.ofType(hub.EventTitle)); n != 0 {
+		t.Errorf("got %d title events for max_tokens stop reason, want 0", n)
+	}
+}
+
+func TestWantTitleErrorAndBudgetRefusalAreSilent(t *testing.T) {
+	// Model error on title call fails silently and never taints the turn.
 	w := newWork(kindAsk, "", "Please check why bay-4 robots dropped offline overnight.")
 	w.WantTitle = true
 
@@ -122,6 +148,73 @@ func TestWantTitleErrorIsSilentAndDoesNotFailTurn(t *testing.T) {
 	if res.Usage.Limit != "" || res.Usage.Degraded != "" {
 		t.Errorf("usage tainted by title error: %+v", res.Usage)
 	}
+
+	// Budget refusal in callOptional: title is skipped silently, slot is released, and usage.Limit stays empty.
+	w2 := newWork(kindAsk, "", "Please check why bay-4 robots dropped offline overnight.")
+	w2.WantTitle = true
+	w2.Council = stdSnapshot(t, "read")
+	w2.Council.Budget = &hub.RosterBudget{MaxTokens: 10_000}
+	h2 := newHarness(t, w2)
+	h2.cfg.ModelSlots = 2
+	d, err := New(h2.cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	trn := d.newTurn(w2)
+	trn.budget.limitTokens(10_000)
+	// Spend past cap - reserve (10_000 - 2_500 = 7_500) so beginOptional refuses on tokens.
+	trn.budget.add(model.Usage{Calls: 1, Input: 8_000, Output: 100})
+	msg, err := trn.callOptional(trn.ctx, model.Request{
+		Role:       memberCaptain,
+		Call:       model.CallPhase,
+		Model:      model.ModelSonnet,
+		Effort:     "low",
+		System:     titleSystemPrompt,
+		MaxTokens:  titleMaxTokens,
+		NoThinking: true,
+	})
+	if err != nil || msg != nil {
+		t.Fatalf("callOptional under exhausted budget = (%v, %v), want (nil, nil)", msg, err)
+	}
+	if len(h2.model.reqs) != 0 {
+		t.Errorf("expected 0 model calls when budget refused, got %d", len(h2.model.reqs))
+	}
+	if got := trn.budget.limitKind(); got != "" {
+		t.Errorf("limitKind = %q after callOptional budget refusal, want empty", got)
+	}
+	if got := len(d.slots); got != 0 {
+		t.Errorf("d.slots still holds %d tokens after callOptional refusal, want 0", got)
+	}
+}
+
+func TestWantTitleMemberTurnUsesMemberModelAndRole(t *testing.T) {
+	w := newWork(kindMember, slugFleet, "List every robot in bay-4 whose telemetry is stale.")
+	w.WantTitle = true
+
+	h := newHarness(t, w)
+	h.model.push(roleFleet, textStep(reportJSON("Bay-4 telemetry is healthy."), "end_turn"))
+	h.model.push(roleTitle, textStep("Bay-4 stale telemetry check", "end_turn"))
+	h.start(t)
+	p := h.waitFinish(t)
+	h.stop(t)
+
+	if res := p.result(); res.State != stateDone {
+		t.Fatalf("member turn finish = %+v", res)
+	}
+	titleEvents := p.ofType(hub.EventTitle)
+	if len(titleEvents) != 1 || dataOf(t, titleEvents[0])["title"] != "Bay-4 stale telemetry check" {
+		t.Fatalf("titleEvents = %v", titleEvents)
+	}
+	var titleReq *model.Request
+	for i := range h.model.reqs {
+		if roleOf(h.model.reqs[i]) == roleTitle {
+			titleReq = &h.model.reqs[i]
+			break
+		}
+	}
+	if titleReq == nil || titleReq.Role != slugFleet {
+		t.Fatalf("member titleReq = %+v, want role %q", titleReq, slugFleet)
+	}
 }
 
 func TestWantTitleSkippedWhenFalseOrUnattended(t *testing.T) {
@@ -139,5 +232,67 @@ func TestWantTitleSkippedWhenFalseOrUnattended(t *testing.T) {
 		if roleOf(req) == roleTitle {
 			t.Errorf("unexpected title model call when WantTitle=false")
 		}
+	}
+
+	// Unattended (routine) turn with WantTitle=true -> zero title requests.
+	w2 := newWork(kindAsk, "", "Run nightly health sweep on all bay-4 robots and alert on errors.")
+	w2.Options.Mode = modeCouncil
+	w2.WantTitle = true
+	w2.Council = unattendedSnapshot(t)
+	h2 := newHarness(t, w2)
+	h2.model.push(roleRoute, textStep("Sweep ok.", "end_turn"))
+	h2.start(t)
+	p2 := h2.waitFinish(t)
+	h2.stop(t)
+	if len(p2.ofType(hub.EventTitle)) != 0 {
+		t.Errorf("unexpected title event on unattended turn")
+	}
+	for _, req := range h2.model.reqs {
+		if roleOf(req) == roleTitle {
+			t.Errorf("unexpected title model call on unattended turn")
+		}
+	}
+}
+
+func TestWantTitleNeverStarvesSingleSlotOrStallsTurn(t *testing.T) {
+	// With ModelSlots=1 and a title call that would never return, the title call is skipped
+	// and the turn finishes immediately with the real answer (never degraded).
+	w := newWork(kindAsk, "", "Check why bay-4 robots stopped streaming telemetry overnight.")
+	w.WantTitle = true
+	h := newHarness(t, w)
+	h.cfg.ModelSlots = 1
+	h.model.push(roleRoute, textStep("Single-slot answer.", "end_turn"))
+	h.model.push(roleTitle, &scriptStep{block: make(chan struct{})})
+	h.start(t)
+	p := h.waitFinish(t)
+	h.stop(t)
+
+	res := p.result()
+	if res.State != stateDone || res.Final != "Single-slot answer." || res.Usage.Degraded != "" {
+		t.Fatalf("single-slot finish = %+v", res)
+	}
+	if len(p.ofType(hub.EventTitle)) != 0 {
+		t.Errorf("expected no title event with ModelSlots=1")
+	}
+
+	// With ModelSlots=2 and a stuck title call, waitTitle cancels it after titleWaitGrace (~500ms)
+	// and the turn finishes cleanly with the real answer without hanging.
+	w2 := newWork(kindAsk, "", "Check why bay-4 robots stopped streaming telemetry overnight.")
+	w2.WantTitle = true
+	h2 := newHarness(t, w2)
+	h2.cfg.ModelSlots = 2
+	h2.model.push(roleRoute, textStep("Two-slot answer.", "end_turn"))
+	h2.model.push(roleTitle, &scriptStep{block: make(chan struct{})})
+	started := time.Now()
+	h2.start(t)
+	p2 := h2.waitFinish(t)
+	h2.stop(t)
+	elapsed := time.Since(started)
+	res2 := p2.result()
+	if res2.State != stateDone || res2.Final != "Two-slot answer." || res2.Usage.Degraded != "" {
+		t.Fatalf("two-slot stuck-title finish = %+v", res2)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("stuck title stalled finish for %v (want <= 3s)", elapsed)
 	}
 }

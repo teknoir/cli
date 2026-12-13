@@ -46,6 +46,17 @@ func newBudget(c caps) *budget {
 	return &budget{c: c}
 }
 
+// checkPhaseLocked reports whether one more phase call fits in the turn's caps without recording a refusal.
+func (b *budget) checkPhaseLocked() (ok bool, what string) {
+	if b.calls >= b.c.calls-1 {
+		return false, "calls"
+	}
+	if b.spent >= b.c.tokens-b.reserveLocked() {
+		return false, "tokens"
+	}
+	return true, ""
+}
+
 // begin asks for one orchestrator model call. A phase call (answer false) is allowed while
 // calls < c.calls-1 and tokens < c.tokens minus the reserve (20 000, or a quarter of the cap when
 // that is less); the answer call (answer true) while calls < c.calls (tokens are not checked for
@@ -60,13 +71,9 @@ func (b *budget) begin(answer bool) (ok bool, what string) {
 			return false, "calls"
 		}
 	} else {
-		if b.calls >= b.c.calls-1 {
-			b.refusedLocked("calls")
-			return false, "calls"
-		}
-		if b.spent >= b.c.tokens-b.reserveLocked() {
-			b.refusedLocked("tokens")
-			return false, "tokens"
+		if ok, what := b.checkPhaseLocked(); !ok {
+			b.refusedLocked(what)
+			return false, what
 		}
 	}
 	b.calls++
@@ -95,11 +102,8 @@ func (b *budget) beginCritique() (ok bool, what string) {
 func (b *budget) beginOptional() (ok bool, what string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.calls >= b.c.calls-1 {
-		return false, "calls"
-	}
-	if b.spent >= b.c.tokens-b.reserveLocked() {
-		return false, "tokens"
+	if ok, what := b.checkPhaseLocked(); !ok {
+		return false, what
 	}
 	b.calls++
 	return true, ""
