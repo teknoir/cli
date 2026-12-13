@@ -647,6 +647,25 @@ type fakeHub struct {
 	// holdUntilDone makes Next wait for its context before it hands out a queued turn: a turn the
 	// server claims as the bot stops.
 	holdUntilDone bool
+	// files maps fileID -> payload for DownloadFile in tests.
+	files map[string][]byte
+	// downloadErr overrides DownloadFile to return an error.
+	downloadErr error
+	// downloads records fileIDs fetched via DownloadFile.
+	downloads []string
+	// uploads records artifacts uploaded via UploadArtifact.
+	uploads []uploadedArtifact
+	// uploadAttempts counts all UploadArtifact calls, including failed ones.
+	uploadAttempts int
+	// uploadErr overrides UploadArtifact to return an error.
+	uploadErr error
+}
+
+type uploadedArtifact struct {
+	TurnID  string
+	ClaimID string
+	Name    string
+	Data    []byte
 }
 
 func (h *fakeHub) Next(ctx context.Context, free int) (*hub.WorkTurn, error) {
@@ -689,6 +708,40 @@ func (h *fakeHub) NewPoster(turn *hub.WorkTurn, deadline time.Time, onClosed fun
 	h.posters = append(h.posters, p)
 	h.mu.Unlock()
 	return p
+}
+
+func (h *fakeHub) DownloadFile(_ context.Context, _, _, fileID string) ([]byte, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.downloads = append(h.downloads, fileID)
+	if h.downloadErr != nil {
+		return nil, h.downloadErr
+	}
+	data, ok := h.files[fileID]
+	if !ok {
+		return nil, &hub.Error{Method: "GET", URL: "/files/" + fileID, Status: 404, Code: "not_found"}
+	}
+	return append([]byte(nil), data...), nil
+}
+
+func (h *fakeHub) UploadArtifact(_ context.Context, turnID, claimID, name string, data []byte) (*hub.UploadedFile, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.uploadAttempts++
+	if h.uploadErr != nil {
+		return nil, h.uploadErr
+	}
+	h.uploads = append(h.uploads, uploadedArtifact{
+		TurnID:  turnID,
+		ClaimID: claimID,
+		Name:    name,
+		Data:    append([]byte(nil), data...),
+	})
+	return &hub.UploadedFile{
+		ID:   fmt.Sprintf("fil_out_%d", len(h.uploads)),
+		Name: name,
+		Size: int64(len(data)),
+	}, nil
 }
 
 func (h *fakeHub) posterList() []*fakePoster {
@@ -782,11 +835,12 @@ func newHarness(t *testing.T, work *hub.WorkTurn) *testHarness {
 	}
 	h.cfg = Config{
 		Hub: h.hub, Model: h.model, Tools: h.tools, Coder: h.coder,
-		Whoami: func(ctx context.Context) (string, json.RawMessage, error) { return h.whoami(ctx) },
-		Logf:   h.logs.logf,
-		Sleep:  func(context.Context, time.Duration) error { return nil },
-		Now:    time.Now,
-		Skills: embedkit.FS,
+		Whoami:   func(ctx context.Context) (string, json.RawMessage, error) { return h.whoami(ctx) },
+		Logf:     h.logs.logf,
+		Sleep:    func(context.Context, time.Duration) error { return nil },
+		Now:      time.Now,
+		Skills:   embedkit.FS,
+		WorkRoot: t.TempDir(),
 
 		MergeEvery:  2 * time.Millisecond,
 		MergeBytes:  1 << 20,

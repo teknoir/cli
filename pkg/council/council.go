@@ -47,16 +47,20 @@ const (
 	codeModelBudget      = "model_budget"
 	codeModelBusy        = "model_busy"
 	codeModelRejected    = "model_rejected"
+	codeFilesFailed      = "files_failed"
+	codeWorkdirConflict  = "workdir_conflict"
 )
 
 // The messages of the outcomes that are not spelled out at their site.
 const (
-	msgBadTurn        = "The bot could not read this turn."
-	msgTurnClosed     = "The turn was closed."
-	msgEventsLost     = "The bot could not deliver this turn's progress."
-	msgEventsRejected = "The platform refused this turn's progress."
-	msgRestarting     = "The bot restarted during this turn."
-	msgPlatformDown   = "The bot could not read who it is on the platform."
+	msgBadTurn         = "The bot could not read this turn."
+	msgTurnClosed      = "The turn was closed."
+	msgEventsLost      = "The bot could not deliver this turn's progress."
+	msgEventsRejected  = "The platform refused this turn's progress."
+	msgRestarting      = "The bot restarted during this turn."
+	msgPlatformDown    = "The bot could not read who it is on the platform."
+	msgFilesFailed     = "Attached files could not be delivered to the bot."
+	msgWorkdirConflict = "This conversation's working directory conflicts with another conversation."
 	// msgBadCouncil is the turn's failure when the council it was sent cannot run; the reason follows.
 	msgBadCouncil = "The council for this turn is not valid: "
 	// msgNoAccess is the member turn's failure at access level none: the role's name follows.
@@ -103,6 +107,10 @@ type Hub interface {
 	// NewPoster is the poster of one turn. deadline is when the turn's finish must be posted: no
 	// resend goes out at or after it.
 	NewPoster(turn *hub.WorkTurn, deadline time.Time, onClosed func(reason string)) Poster
+	// DownloadFile fetches one bound attachment for a running turn (W3-C).
+	DownloadFile(ctx context.Context, turnID, claimID, fileID string) ([]byte, error)
+	// UploadArtifact uploads one regular file from outbox/ for a running turn (W3-C).
+	UploadArtifact(ctx context.Context, turnID, claimID, name string, data []byte) (*hub.UploadedFile, error)
 }
 
 // Whoami says who the bot is now: its access level (none, read or creator; "" counts as none) and
@@ -121,6 +129,14 @@ func (h hubClient) Next(ctx context.Context, free int) (*hub.WorkTurn, error) {
 
 func (h hubClient) NewPoster(turn *hub.WorkTurn, deadline time.Time, onClosed func(reason string)) Poster {
 	return h.c.PosterWith(turn, onClosed, hub.PosterOptions{Deadline: deadline})
+}
+
+func (h hubClient) DownloadFile(ctx context.Context, turnID, claimID, fileID string) ([]byte, error) {
+	return h.c.DownloadFile(ctx, turnID, claimID, fileID)
+}
+
+func (h hubClient) UploadArtifact(ctx context.Context, turnID, claimID, name string, data []byte) (*hub.UploadedFile, error) {
+	return h.c.UploadArtifact(ctx, turnID, claimID, name, data)
 }
 
 // Config is what a daemon is built from.

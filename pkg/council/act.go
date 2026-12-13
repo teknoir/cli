@@ -500,23 +500,10 @@ func (t *turn) actApprovalWait() time.Duration {
 	return left
 }
 
-// actWorkDir is the turn's work directory: the thread's directory under the Coder's work root, made
-// when it is missing. A link where the directory should be is refused, as the Coder refuses it.
+// actWorkDir is the turn's work directory: the thread's verified directory under the Coder's work
+// root via the shared coder.ThreadDir helper.
 func (t *turn) actWorkDir() (string, error) {
-	const prefix = "thr_"
-	thread := t.work.ThreadID
-	if len(thread) < len(prefix)+8 {
-		return "", errors.New("the turn has no thread to work in")
-	}
-	dir := filepath.Join(t.d.cfg.WorkRoot, "chat-"+thread[len(prefix):len(prefix)+8])
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("the work directory cannot be made: %v", err)
-	}
-	info, err := os.Lstat(dir)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", errors.New("the work directory is not a directory")
-	}
-	return dir, nil
+	return coder.ThreadDir(t.d.cfg.WorkRoot, t.work.ThreadID)
 }
 
 // timeoutExit is the exit code of an act command the daemon stopped: 124, the code timeout(1) uses.
@@ -640,6 +627,9 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 	}
 	dir, err := t.actWorkDir()
 	if err != nil {
+		if errors.Is(err, coder.ErrWorkdirConflict) {
+			t.cancel(coder.ErrWorkdirConflict)
+		}
 		return actError(err.Error())
 	}
 	exe, err := actExe()

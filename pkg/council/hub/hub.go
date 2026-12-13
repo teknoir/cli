@@ -101,6 +101,9 @@ type WorkTurn struct {
 	// WantTitle asks the daemon to run one tiny parallel title call on the person's first prompt
 	// and emit a single `title` event (W3-A / W3-C). Older hubs omit it; unattended turns ignore it.
 	WantTitle bool `json:"wantTitle,omitempty"`
+	// Files are the person-uploaded attachments bound to this turn, downloaded into inbox/ before
+	// any model call (W3-C). Older hubs omit it.
+	Files []WorkFile `json:"files,omitempty"`
 	// Council is the council of this turn, when the platform sent one (proto 2). nil is an older
 	// platform, a bot that announced no capabilities, or a council that could not be read (then
 	// CouncilErr says why).
@@ -138,6 +141,14 @@ func (w *WorkTurn) UnmarshalJSON(b []byte) error {
 	}
 	w.Council = &s
 	return nil
+}
+
+// WorkFile is one attachment listed on WorkTurn.Files (W3-C).
+type WorkFile struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
 }
 
 // Options are the settings of a turn.

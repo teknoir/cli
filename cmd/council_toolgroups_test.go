@@ -132,6 +132,15 @@ func TestCouncilCapsAreValid(t *testing.T) {
 	if got := len(caps.Skills); got != 7 {
 		t.Errorf("the caps announce %d guides, want the embedded kit's seven", got)
 	}
+	foundFiles := false
+	for _, f := range caps.Features {
+		if f == "files" {
+			foundFiles = true
+		}
+	}
+	if !foundFiles {
+		t.Errorf("the caps features %v do not announce files", caps.Features)
+	}
 	if err := new(hub.Client).SetCaps(caps); err != nil {
 		t.Fatalf("the daemon's own caps are refused, so every bot would run proto 1: %v", err)
 	}
@@ -143,6 +152,14 @@ type stubHub struct{}
 func (stubHub) Next(context.Context, int) (*hub.WorkTurn, error) { return nil, nil }
 
 func (stubHub) NewPoster(*hub.WorkTurn, time.Time, func(string)) council.Poster { return nil }
+
+func (stubHub) DownloadFile(context.Context, string, string, string) ([]byte, error) {
+	return nil, nil
+}
+
+func (stubHub) UploadArtifact(context.Context, string, string, string, []byte) (*hub.UploadedFile, error) {
+	return nil, nil
+}
 
 type stubModel struct{}
 

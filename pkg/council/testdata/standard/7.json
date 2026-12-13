@@ -2,7 +2,7 @@
   "requests": [],
   "coderTasks": [
     {
-      "prompt": "write a script that prints hello",
+      "prompt": "write a script that prints hello\n\nPut files the person should download in ./outbox/.",
       "effort": "high",
       "variant": "read"
     }
