@@ -1469,6 +1469,35 @@ func TestChatREPLCancelCancelsANewTurn(t *testing.T) {
 	}
 }
 
+// The REPL's /cancel cancels the active running turn (lowest-index open turn), not a queued follow-up behind it.
+func TestChatREPLCancelCancelsActiveTurnBeforeQueuedFollower(t *testing.T) {
+	noBotMode(t)
+	setTTY(t, true, true)
+	p := newChatAPI(t)
+	p.on("GET", "/bots/scout/chat", 200, chatInfoBody)
+	p.onSeq("GET", "/bots/scout/chat/threads/thr_a",
+		chatReply{200, chatThreadDetail("thr_a", 4, chatTurnAt("trn_done", "thr_a", 1, "done", "ok"))},
+		chatReply{200, chatThreadDetail("thr_a", 8,
+			chatTurnAt("trn_done", "thr_a", 1, "done", "ok"),
+			chatTurnAt("trn_active", "thr_a", 2, "running", ""),
+			chatTurnAt("trn_queued", "thr_a", 3, "queued", ""))})
+	p.on("POST", "/bots/scout/chat/threads/thr_a/turns/trn_active/cancel", 202, chatTurnBody)
+	p.on("POST", "/bots/scout/chat/threads/thr_a/turns/trn_queued/cancel", 202, chatTurnBody)
+	old := cliStdin
+	cliStdin = strings.NewReader("/cancel\n/quit\n")
+	t.Cleanup(func() { cliStdin = old })
+	_, errs, err := runCLI(t, p.env(t), "chat", "scout", "--thread", "thr_a")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errs)
+	}
+	if n := len(p.seen("POST", "/bots/scout/chat/threads/thr_a/turns/trn_active/cancel")); n != 1 {
+		t.Errorf("%d cancels of active turn, want 1\n%s", n, errs)
+	}
+	if n := len(p.seen("POST", "/bots/scout/chat/threads/thr_a/turns/trn_queued/cancel")); n != 0 {
+		t.Errorf("%d cancels of queued follower, want 0", n)
+	}
+}
+
 // A conversation opened on a thread whose last turn has ended opens no stream: it shows the prompt.
 func TestChatREPLOnAFinishedThreadOpensNoStream(t *testing.T) {
 	noBotMode(t)

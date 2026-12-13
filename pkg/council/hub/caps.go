@@ -21,28 +21,34 @@ const (
 	// HeaderSkills is the comma-separated names of the guides the computer has, kit order first. An
 	// empty value means none.
 	HeaderSkills = "X-Teknoir-Council-Skills"
+	// HeaderFeatures is the comma-separated, sorted optional features this daemon supports
+	// (e.g. "files"). Omitted when empty.
+	HeaderFeatures = "X-Teknoir-Council-Features"
 )
 
 // The limits of the capability headers.
 const (
 	// proto2 is the only protocol a bot with capabilities announces.
 	proto2 = 2
-	// maxToolNames and maxSkillNames are how many names a header may carry.
-	maxToolNames  = 128
-	maxSkillNames = 64
-	// maxToolsHeader and maxSkillsHeader are the most bytes each joined header may take.
-	maxToolsHeader  = 4096
-	maxSkillsHeader = 2048
+	// maxToolNames, maxSkillNames and maxFeatureNames are how many names a header may carry.
+	maxToolNames    = 128
+	maxSkillNames   = 64
+	maxFeatureNames = 32
+	// maxToolsHeader, maxSkillsHeader and maxFeaturesHeader are the most bytes each joined header may take.
+	maxToolsHeader    = 4096
+	maxSkillsHeader   = 2048
+	maxFeaturesHeader = 1024
 )
 
 var (
-	kitName   = regexp.MustCompile(`^[0-9A-Za-z.+-]{1,40}$`)
-	toolName  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
-	skillName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+	kitName     = regexp.MustCompile(`^[0-9A-Za-z.+-]{1,40}$`)
+	toolName    = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	skillName   = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+	featureName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 )
 
 // Caps are what a bot's computer can do: the protocol, the kit it installed, the tools its MCP
-// server offers and the guides it carries.
+// server offers, the guides it carries, and any optional features it supports.
 type Caps struct {
 	// Proto is the handshake protocol: 2.
 	Proto int
@@ -53,6 +59,9 @@ type Caps struct {
 	// Skills are the guides the computer has, in the order the kit lists them. They are sent as
 	// given, and an empty list sends an empty header.
 	Skills []string
+	// Features are optional daemon features (such as "files"). They are sent sorted; an empty list
+	// omits HeaderFeatures.
+	Features []string
 }
 
 // SetCaps validates caps and stores them for every later Next. It returns an error, and stores
@@ -85,11 +94,18 @@ func headersOf(caps Caps) (http.Header, error) {
 	if err != nil {
 		return nil, err
 	}
+	features, err := featureNames(caps.Features)
+	if err != nil {
+		return nil, err
+	}
 	h := http.Header{}
 	h.Set(HeaderProto, strconv.Itoa(caps.Proto))
 	h.Set(HeaderKit, caps.Kit)
 	h.Set(HeaderTools, strings.Join(tools, ","))
 	h.Set(HeaderSkills, strings.Join(skills, ","))
+	if len(features) > 0 {
+		h.Set(HeaderFeatures, strings.Join(features, ","))
+	}
 	return h, nil
 }
 
@@ -136,6 +152,33 @@ func skillNames(names []string) ([]string, error) {
 	}
 	if n := len(strings.Join(out, ",")); n > maxSkillsHeader {
 		return nil, fmt.Errorf("the skills make a %d-byte header, and the protocol takes at most %d bytes", n, maxSkillsHeader)
+	}
+	return out, nil
+}
+
+// featureNames validates optional feature tokens and returns them sorted.
+func featureNames(names []string) ([]string, error) {
+	if len(names) > maxFeatureNames {
+		return nil, fmt.Errorf("%d feature names, and the protocol takes at most %d", len(names), maxFeatureNames)
+	}
+	if len(names) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if !featureName.MatchString(name) {
+			return nil, fmt.Errorf("the feature %q is not a feature name (a lower-case letter, then lower-case letters, digits, '_' and '-')", cutCapsText(name))
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("the feature %q is named twice", cutCapsText(name))
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	if n := len(strings.Join(out, ",")); n > maxFeaturesHeader {
+		return nil, fmt.Errorf("the features make a %d-byte header, and the protocol takes at most %d bytes", n, maxFeaturesHeader)
 	}
 	return out, nil
 }

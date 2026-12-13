@@ -958,7 +958,9 @@ func chatCancelOpenTurn(ctx context.Context, errw io.Writer, fl *api.Fleet, bot,
 	if err != nil {
 		return councilError(err)
 	}
-	for i := len(d.Turns) - 1; i >= 0; i-- {
+	// Cancel the lowest-index open turn (the active running turn, or the head-of-line queued turn)
+	// rather than a newer queued follow-up behind it.
+	for i := 0; i < len(d.Turns); i++ {
 		t := d.Turns[i]
 		if t.State != "queued" && t.State != "running" {
 			continue

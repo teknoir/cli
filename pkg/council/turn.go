@@ -518,6 +518,8 @@ func (t *turn) orchestrate() outcome {
 		}
 	}
 	t.poster.Emit(hub.EventTurnStart, data)
+	waitTitle := t.startTitle()
+	defer waitTitle()
 	if w.Kind == kindMember {
 		return t.memberTurn(level, facts)
 	}

@@ -259,3 +259,18 @@ func TestBudgetOnce(t *testing.T) {
 		t.Error("the first once(tokens) was false: each kind is separate")
 	}
 }
+
+func TestBudgetBeginOptionalDoesNotRecordLimit(t *testing.T) {
+	b := newBudget(caps{calls: 2, tokens: 100_000})
+	// Exhaust phase calls (calls-1 = 1) using beginOptional.
+	if ok, _ := b.beginOptional(); !ok {
+		t.Fatal("first optional call should be allowed")
+	}
+	// Second optional call exceeds phase cap: must refuse WITHOUT recording limitKind.
+	if ok, what := b.beginOptional(); ok || what != "calls" {
+		t.Fatalf("second optional call = (%v, %q), want (false, calls)", ok, what)
+	}
+	if got := b.limitKind(); got != "" {
+		t.Errorf("limitKind = %q after optional refusal, want empty", got)
+	}
+}

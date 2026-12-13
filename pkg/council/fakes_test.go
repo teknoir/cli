@@ -36,6 +36,7 @@ const (
 	roleAnswer  = "captain-answer"
 	roleFleet   = "fleet"
 	roleCritic  = "critic"
+	roleTitle   = "title"
 	roleUnknown = "unknown"
 )
 
@@ -52,6 +53,8 @@ const (
 // its prompt starts with, so a council of the test's own is scripted by its own slugs.
 func roleOf(req model.Request) string {
 	switch {
+	case req.System == titleSystemPrompt:
+		return roleTitle
 	case strings.HasPrefix(req.System, "You are Fleet, "):
 		return roleFleet
 	case strings.HasPrefix(req.System, "You are the Critic of "):

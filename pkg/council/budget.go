@@ -88,6 +88,23 @@ func (b *budget) beginCritique() (ok bool, what string) {
 	return true, ""
 }
 
+// beginOptional asks for an optional best-effort phase call (such as a lead-written thread title).
+// When admitted, it is charged to the turn's call count and token budget just like any other phase
+// call; when refused, it leaves the turn's `limit` untouched so a skipped optional call never marks
+// the turn as budget-limited.
+func (b *budget) beginOptional() (ok bool, what string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.calls >= b.c.calls-1 {
+		return false, "calls"
+	}
+	if b.spent >= b.c.tokens-b.reserveLocked() {
+		return false, "tokens"
+	}
+	b.calls++
+	return true, ""
+}
+
 // refusedLocked records what refused a call of the turn, the first refusal: K3 reports it as
 // "limit".
 func (b *budget) refusedLocked(what string) {
