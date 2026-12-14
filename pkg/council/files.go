@@ -12,10 +12,12 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/hub"
 	"github.com/teknoir/cli/pkg/council/internal/textsafe"
+	"github.com/teknoir/cli/pkg/desktop"
 )
 
 const (
@@ -26,6 +28,16 @@ const (
 	inboxDirName             = "inbox"
 	outboxDirName            = "outbox"
 	outboxInstruction        = "Put files the person should download in ./outbox/."
+
+	deskOutboxShBinary = "/bin/sh"
+	deskOutboxTimeout  = 10 * time.Second
+	// deskOutboxScript clears ./outbox/ as uid 1000 when uid 1001 hits EACCES on a subdirectory
+	// created by OpenCode or the person with default 0755 permissions. Uses fixed literals only,
+	// refuses a symlinked outbox, and relies on POSIX find (-P default) never following symlinks.
+	deskOutboxScript = `set -e
+[ -d outbox ] && [ ! -L outbox ] || exit 1
+find outbox -mindepth 1 -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+find outbox -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`
 )
 
 var (
@@ -244,10 +256,61 @@ func emptyOutbox(threadRoot *os.Root) error {
 	if rerr != nil {
 		return fmt.Errorf("read outbox: %s", safeOSErr(rerr))
 	}
+	var permErr error
 	for _, entry := range entries {
 		if err := outboxRoot.RemoveAll(entry.Name()); err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				if permErr == nil {
+					permErr = err
+				}
+				continue
+			}
 			return fmt.Errorf("clear outbox: %s", safeOSErr(err))
 		}
+	}
+	if permErr != nil {
+		return fmt.Errorf("clear outbox: %w: %s", os.ErrPermission, safeOSErr(permErr))
+	}
+	return nil
+}
+
+// emptyOutbox empties ./outbox/ via os.Root, falling back to the desk agent (uid 1000) in
+// shared-desktop mode when a uid-1000 subdirectory (e.g. mode 0755) causes a permission error,
+// then re-verifies outbox/ is a real empty directory via os.Root.
+func (t *turn) emptyOutbox(ctx context.Context, threadDir string, threadRoot *os.Root) error {
+	err := emptyOutbox(threadRoot)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrPermission) || t.d.cfg.Desk == nil || threadDir == "" {
+		return err
+	}
+	if derr := t.clearOutboxViaDesk(ctx, threadDir); derr != nil {
+		return fmt.Errorf("clear outbox via desk: %w", derr)
+	}
+	return emptyOutbox(threadRoot)
+}
+
+func (t *turn) clearOutboxViaDesk(ctx context.Context, threadDir string) error {
+	execCtx, cancel := context.WithTimeout(ctx, deskOutboxTimeout)
+	defer cancel()
+	exitCode, err := t.d.cfg.Desk.Exec(execCtx, desktop.ExecRequest{
+		Argv:     []string{deskOutboxShBinary, "-c", deskOutboxScript},
+		Dir:      threadDir,
+		LoginEnv: false,
+		Env: map[string]string{
+			"TNCTL_BOT_KEY_FILE": "",
+			"TEKNOIRBOT_API":     "",
+			"TEKNOIRBOT_CLAIM":   "",
+			"TNCTL_PROFILE":      "",
+		},
+		TimeoutSec: int(deskOutboxTimeout.Seconds()),
+	}, nil)
+	if err != nil {
+		return errors.New("desk exec failed")
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("desk exec exited %d", exitCode)
 	}
 	return nil
 }
