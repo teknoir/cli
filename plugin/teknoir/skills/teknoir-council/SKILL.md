@@ -1,16 +1,65 @@
 ---
 name: teknoir-council
-description: "Lead a TeknoirBot's council from your own agent with the council_* MCP tools (tnctl mcp --council): give any of its members a task (council_roles lists them), or ask one of its councils (council_run, roster). Use it when the council_* tools are available and a task needs a bot's members, its computer or its view of the fleet. A TeknoirBot's own members do not have these tools."
+description: "How a TeknoirBot's council works together (Captain, Fleet, Coder, Desktop operator, Critic, staged handoffs, shared desktop, inner k3s apps) and how to lead a bot's council from an external agent with the council_* MCP tools (tnctl mcp --council). Use when coordinating council roles, deciding who does what on a bot's computer, or using council_* tools."
 license: Apache-2.0
 metadata:
   teknoir-kit-version: "0.6.0"
 ---
 
-# Leading a TeknoirBot's council
+# TeknoirBot councils
 
-A TeknoirBot has councils. `council_info` answers `council.rosters` (every council by name) and
-`council.roster` (the default council, with its members). Each council has a lead, members and an
-optional reviewer.
+A TeknoirBot has councils. Each council has a lead (**Captain**), specialist members, and an
+optional reviewer (**Critic**).
+
+## How a TeknoirBot's own council works together
+
+Inside a shared-desktop TeknoirBot, the person and the council share one workstation pod
+(`teknoir-desktop`):
+
+- **`desktop` container (uid 1000):** where the person's session, Chromium, `/work`, `kubectl`,
+  `buildctl`, `tnctl`, and **Coder** (OpenCode) run. `tnctl` reaches the platform through the
+  council sidecar's loopback relay (`TEKNOIRBOT_RELAY`), never holding the bot key directly.
+- **`council` container (uid 1001):** holds the bot key, runs the council loop (Captain, Fleet,
+  Operator, Critic), serves the loopback desktop relay (`127.0.0.1:8091`), and serves the
+  read-only in-cluster MQTT relay (`teknoirbot-mqtt-relay.teknoir-desktop:8092`) for apps in
+  `apps`.
+
+### Roles and boundaries
+
+| Role | Best for | Key tools / environment |
+| --- | --- | --- |
+| **Captain** (lead) | Routing, quick answers, single-step `run_tnctl` / `run_desktop` commands, convening & chaining members, final synthesis | Platform reads, `run_tnctl`, `run_desktop` (workstation: `/work`, `kubectl`, `buildctl`, `tnctl`), `run_host` (bare VM OS/k3s admin only — has **no** `buildctl` or `tnctl`), quick desktop glance, `convene_council` |
+| **Fleet** | Fast read-only investigation across robots, devices, configs, Prometheus metrics, MQTT samples, pods and logs | Read-only MCP tools |
+| **Coder** | Writing code, scripts, stream processors, Dockerfiles, building images into k3s containerd (`teknoirbot-build`), deploying & debugging apps in `apps`, producing downloadable files in `./outbox/` | OpenCode in `/work/chat-<id>` inside the shared desktop container (`kubectl`, `buildctl`, `tnctl`, all Teknoir skills) |
+| **Desktop operator (`operator`)** | Opening deployed apps in Chromium (`http://<app>.apps.svc.cluster.local:<port>/`), driving GUI apps, taking screenshots to visually verify UIs | Desktop tools (`desktop_windows`, `desktop_open`, `desktop_peek`, `computer`, `run_desktop`) |
+| **Critic** | Checking member reports for unsupported claims or gaps before synthesis | Read-only review |
+
+### Staged chaining (`stage: 1, 2, 3`)
+
+In `convene_council`, tasks run in ascending `stage` order (1, 2 or 3; default 1). Tasks in the
+same stage run in parallel; higher stages run after earlier stages finish and receive their
+summaries/findings as bounded data:
+
+- **Inspect then build (`stage 1: fleet` -> `stage 2: coder`):** Fleet checks live device topics,
+  metric names or configs; Coder receives Fleet's findings as reference data and builds/deploys the
+  app in `apps`.
+- **Build then visually verify (`stage 1: coder` -> `stage 2: operator`):** Coder builds the image
+  directly into k3s containerd (`teknoirbot-build` -> `teknoir.local/<app>:<tag>`), deploys to
+  `apps`, verifies with `curl`, and reports the exact `http://<app>.apps.svc.cluster.local:<port>/`
+  URL in its final summary; Operator opens that URL in Chromium with `desktop_open` and takes a
+  screenshot to confirm it renders cleanly.
+- **Full loop (`stage 1: fleet` -> `stage 2: coder` -> `stage 3: operator`):** Inspect live data,
+  rebuild and deploy the app, then open and verify it visually in one turn.
+
+Always keep handoffs concrete: when Coder deploys an app, include the exact Service URL, port,
+image tag, and what was verified with `curl` so Operator and Captain do not have to guess.
+
+## Leading a TeknoirBot's council from outside (`council_*` MCP tools)
+
+An external agent (on a laptop or another session with `tnctl mcp --council`) uses the `council_*`
+tools below. A TeknoirBot's own members do not have these tools. `council_info` answers
+`council.rosters` (every council by name) and `council.roster` (the default council, with its
+members).
 
 The premade councils are `standard`, `ops` and `review`. The premade members include `fleet` (reads the
 teamspace's robots, devices, configuration, metrics and MQTT with the read tools) and `coder` (runs

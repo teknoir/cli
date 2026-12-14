@@ -44,6 +44,11 @@ DEFAULT_HOST = "mqtt.kube-system.svc.cluster.local"
 DEFAULT_PORT = 1883
 DEFAULT_PREFIX = "in/"
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+MQTT_RELAY_HOSTS = (
+    "teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local",
+    "teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local.",
+    "teknoirbot-mqtt-relay.teknoir-desktop",
+)
 
 DEVICE_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
@@ -208,14 +213,19 @@ def stream_url(api, namespace, topics):
     return f"{api.rstrip('/')}/fleet/{quoted}/mqtt/stream?{query}"
 
 
-def check_api(api):
+def check_api(api, allow_relay=False):
     parts = urllib.parse.urlsplit(api)
     if not api or parts.scheme not in ("https", "http") or not parts.hostname:
         raise Fatal(
             2,
             "--api must be the bot API URL, for example "
             f"https://tb-api.<domain>:8085/api/device/bot/v1 (got {api!r})")
-    if parts.scheme == "http" and parts.hostname not in LOOPBACK_HOSTS:
+    allowed_http = LOOPBACK_HOSTS + (MQTT_RELAY_HOSTS if allow_relay else ())
+    if parts.scheme == "http" and parts.hostname not in allowed_http:
+        if allow_relay:
+            raise Fatal(
+                2,
+                f"--relay must use https or the in-cluster MQTT relay / loopback host (got {api!r})")
         raise Fatal(2, f"--api must use https; only a loopback host may use http (got {api!r})")
 
 
@@ -254,9 +264,8 @@ def response_message(response):
     return printable(text)[:300] or "(no message)"
 
 
-def sse_open(api, namespace, topics, key_file, idle_timeout):
+def sse_open(api, namespace, topics, key_file, idle_timeout, use_relay=False):
     """Open the stream: (connection, response) on 2xx; Fatal or Retry otherwise."""
-    key = read_key(key_file)  # re-read on every connect: the platform may replace the key
     url = stream_url(api, namespace, topics)
     parts = urllib.parse.urlsplit(url)
     if parts.scheme == "https":
@@ -271,9 +280,11 @@ def sse_open(api, namespace, topics, key_file, idle_timeout):
         path = path + "?" + parts.query
     headers = {
         "Accept": "text/event-stream",
-        "Authorization": "Bearer " + key,
         "User-Agent": "teknoir-mqtt-relay",
     }
+    if not use_relay:
+        key = read_key(key_file)  # re-read on every connect: the platform may replace the key
+        headers["Authorization"] = "Bearer " + key
     try:
         connection.request("GET", path, headers=headers)
     except OSError:
@@ -426,11 +437,12 @@ def backoff(delay):
     return min(delay * 2, BACKOFF_MAX)
 
 
-def run_sse(api, namespace, topics, key_file, sink):
+def run_sse(api, namespace, topics, key_file, sink, use_relay=False):
     delay = BACKOFF_START
     while True:
         try:
-            connection, response = sse_open(api, namespace, topics, key_file, IDLE_TIMEOUT)
+            connection, response = sse_open(
+                api, namespace, topics, key_file, IDLE_TIMEOUT, use_relay=use_relay)
         except Retry as exc:
             wait = exc.seconds if exc.seconds is not None else delay
             print(f"relay: {exc}; connecting again in {wait}s", file=sys.stderr, flush=True)
@@ -476,10 +488,12 @@ def parse_args(argv):
                         help="read the stream route directly instead of stdin")
     parser.add_argument("--topic", action="append", default=[], metavar="TOPIC",
                         help="a topic to follow with --sse (repeatable, 1 to 8)")
-    parser.add_argument("--api", default=os.environ.get("TEKNOIRBOT_API", ""), metavar="URL",
+    parser.add_argument("--api", default=None, metavar="URL",
                         help="the bot API URL with --sse (default: $TEKNOIRBOT_API)")
+    parser.add_argument("--relay", default=None, metavar="URL",
+                        help="the in-cluster read-only MQTT relay URL with --sse (no key file needed; default: $TEKNOIRBOT_MQTT_RELAY when --api is not set)")
     parser.add_argument("--key-file", default=os.environ.get("TNCTL_BOT_KEY_FILE", ""),
-                        metavar="PATH", help="the bot key file (default: $TNCTL_BOT_KEY_FILE)")
+                        metavar="PATH", help="the bot key file (default: $TNCTL_BOT_KEY_FILE; unused with --relay)")
     parser.add_argument("--host", default=DEFAULT_HOST,
                         help=f"the local broker host (default: {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
@@ -504,6 +518,8 @@ def main(argv=None):
             file=sys.stderr)
         return 3
 
+    use_relay = False
+    target_api = ""
     if args.sse:
         if not 1 <= len(args.topic) <= MAX_TOPICS:
             print(f"relay: --sse needs 1 to {MAX_TOPICS} topics (--topic)", file=sys.stderr)
@@ -516,8 +532,21 @@ def main(argv=None):
                     "topic below them",
                     file=sys.stderr)
                 return 2
+        if args.relay is not None and args.api is not None:
+            print("relay: pass either --api or --relay, not both", file=sys.stderr)
+            return 2
+        if args.relay is not None:
+            use_relay = True
+            target_api = args.relay
+        elif args.api is not None:
+            target_api = args.api
+        elif os.environ.get("TEKNOIRBOT_API", ""):
+            target_api = os.environ["TEKNOIRBOT_API"]
+        elif os.environ.get("TEKNOIRBOT_MQTT_RELAY", ""):
+            use_relay = True
+            target_api = os.environ["TEKNOIRBOT_MQTT_RELAY"]
         try:
-            check_api(args.api)
+            check_api(target_api, allow_relay=use_relay)
         except Fatal as exc:
             print(f"relay: {exc}", file=sys.stderr)
             return exc.code
@@ -535,7 +564,7 @@ def main(argv=None):
 
     try:
         if args.sse:
-            return run_sse(args.api, namespace, args.topic, args.key_file, sink)
+            return run_sse(target_api, namespace, args.topic, args.key_file, sink, use_relay=use_relay)
         return run_stdin(sink)
     except Fatal as exc:
         print(f"relay: {exc}", file=sys.stderr)

@@ -26,9 +26,10 @@ const (
 	// than one (find the Coder by Runtime == runtimeCoder, never by this slug).
 	memberCoder = "coder"
 
-	maxConveneTasks = 3
-	maxConveneTask  = 4000
-	maxConveneWhy   = 1000
+	maxConveneTasks  = 3
+	maxConveneStages = 3
+	maxConveneTask   = 4000
+	maxConveneWhy    = 1000
 
 	// tasksKey is the input's single key.
 	tasksKey = "tasks"
@@ -61,6 +62,11 @@ func conveneTool(enum []string) anthropic.ToolUnionParam {
 							"member": map[string]any{"type": "string", "enum": enum},
 							"task":   map[string]any{"type": "string"},
 							"why":    map[string]any{"type": "string"},
+							"stage": map[string]any{
+								"type":        "integer",
+								"enum":        []int{1, 2, 3},
+								"description": "Execution stage (1, 2 or 3; optional, default 1). Tasks in the same stage run in parallel; higher stages run after earlier stages finish and receive their reports.",
+							},
 						},
 						"required": []string{"member", "task", "why"},
 					},
@@ -114,6 +120,32 @@ type conveneTask struct {
 	Member string
 	Task   string
 	Why    string
+	// Stage is the 1-based execution wave (1..maxConveneStages; 0 means 1).
+	Stage int
+}
+
+// stageOf normalizes a task's stage to 1..maxConveneStages.
+func stageOf(t conveneTask) int {
+	if t.Stage <= 1 {
+		return 1
+	}
+	if t.Stage > maxConveneStages {
+		return maxConveneStages
+	}
+	return t.Stage
+}
+
+// hasEarlierStage reports whether plan contains any task that runs in an earlier stage than stage.
+func hasEarlierStage(plan []conveneTask, stage int) bool {
+	if stage <= 1 {
+		return false
+	}
+	for _, t := range plan {
+		if stageOf(t) < stage {
+			return true
+		}
+	}
+	return false
 }
 
 // parseConvene validates a convene_council input against this turn's council: a JSON object
@@ -136,6 +168,7 @@ func parseConvene(input json.RawMessage, c *turnCouncil) ([]conveneTask, error) 
 		Member string `json:"member"`
 		Task   string `json:"task"`
 		Why    string `json:"why"`
+		Stage  *int   `json:"stage"`
 	}
 	d := json.NewDecoder(bytes.NewReader(list))
 	d.DisallowUnknownFields()
@@ -181,7 +214,14 @@ func parseConvene(input json.RawMessage, c *turnCouncil) ([]conveneTask, error) 
 			}
 			return nil, errors.New("at access level none only " + orList(conv) + " tasks may be convened")
 		}
-		out = append(out, conveneTask{Member: it.Member, Task: task, Why: it.Why})
+		stage := 1
+		if it.Stage != nil {
+			if *it.Stage < 1 || *it.Stage > maxConveneStages {
+				return nil, fmt.Errorf("stage must be 1, 2 or %d", maxConveneStages)
+			}
+			stage = *it.Stage
+		}
+		out = append(out, conveneTask{Member: it.Member, Task: task, Why: it.Why, Stage: stage})
 	}
 	if coders > 1 {
 		return nil, errors.New("at most one coder task")
@@ -198,8 +238,19 @@ func codeAsked(prompt string) bool {
 }
 
 // changeAsked matches a prompt that asks for code or for a change of the platform. Unlike
-// codeAsked it has no "app": "why is the app on r2 slow" is a question, not a request.
-var changeAskedRe = regexp.MustCompile(`(?i)\b(code|script|program|build|deploy|install|write|create|make|fix|change|update|set|configure|add|remove|edit|patch|dashboard|python|html)\b`)
+// codeAsked it has no "app" and avoids ambiguous nouns ("drop", "switch", "coder") so diagnostic
+// questions like "why did the stream drop?" or "is the switch down?" stay false.
+var changeAskedRe = regexp.MustCompile(`(?i)\b(code|script|program|re-?build|build|re-?deploy|deploy|re-?install|install|re-?write|write|re-?create|create|make|fix|change|modify|update|upgrade|replace|refactor|implement|set|configure|add|remove|delete|edit|patch|re-?start|restart|re-?run|dashboard|python|html)\b`)
+
+// followUpAffirmRe matches ONLY a short bare affirmation or option selection (anchored end-to-end,
+// no question mark) in a follow-up turn by the same author, e.g. "Yes, go ahead", "OK, do it",
+// "Option 1". Never matches "OK, and what about r3?", "Sure, but why did it fail?", or "Yesterday...".
+var followUpAffirmRe = regexp.MustCompile(`(?i)^\s*(yes|yep|yeah|ok|okay|sure|go\s+ahead|do\s+it|proceed|sounds\s+good|please\s+do|let'?s\s+do\s+it|option\s*[1-9])(\s*,?\s*(please|go\s+ahead|do\s+it|proceed))?\s*[.!]?\s*$`)
+
+// followUpDirectiveRe matches an explicit imperative selection in a follow-up turn by the same
+// author (no question mark), such as "Use the kitti metrics GPS instead...", "Switch to ...", or
+// "Let the coder ...". Never matches questions like "Use of GPU on r2?" or "Is the switch down?".
+var followUpDirectiveRe = regexp.MustCompile(`(?i)^\s*(use\b[^?]*\binstead\b[^?]*|switch\s+to\b[^?]+|let\s+the\s+(coder|codre)\b[^?]+)$`)
 
 // changeAsked reports whether the person's prompt asks for code or a change. It gates a Coder
 // task the Captain convenes after it has read platform data: the person must have asked, not a

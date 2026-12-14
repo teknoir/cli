@@ -1,12 +1,13 @@
 # A Deployment for the apps namespace of a TeknoirBot's computer.
 # Replace <app> (the name of the app, a DNS label) and <image> (the line `teknoirbot-build`
-# printed last, localhost:5000/<app>:<tag>). Apply it with:
+# printed last, e.g. teknoir.local/<app>:<tag> on shared-desktop bots or
+# localhost:5000/<app>:<tag> on legacy bots). Apply it with:
 #   kubectl apply -f deployment.yaml -n apps
 #
 # The pod security context satisfies PodSecurity "restricted", so the namespace's baseline
 # enforcement never refuses it and the restricted warning never prints. To add it to a robot
 # (tnctl config add), change `namespace: apps` to a namespace the robot already has (default works)
-# and the image to one in a registry the robot can pull from: localhost:5000 exists only on the
+# and the image to one in a registry the robot can pull from: local k3s images exist only on the
 # bot's computer.
 apiVersion: apps/v1
 kind: Deployment
@@ -35,9 +36,10 @@ spec:
       containers:
         - name: <app>
           image: <image>
-          # Always pair IfNotPresent with a new tag per build: the same tag would keep running
-          # the old image.
-          imagePullPolicy: IfNotPresent
+          # Use Never for shared-desktop image-importer builds (teknoir.local/<app>:<tag>) so k3s
+          # never tries an external pull (use IfNotPresent for legacy localhost:5000/<app>:<tag>).
+          # Always pair with a new tag per build: reusing a tag keeps running the old image.
+          imagePullPolicy: Never
           ports:
             - name: http
               containerPort: 8080

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,7 +48,7 @@ inside its computer).`,
 		RunE: func(cmd *cobra.Command, args []string) error { return cmd.Help() },
 		Args: councilGroupArgs,
 	}
-	c.AddCommand(newCouncilServeCmd(e), newCouncilRoleCmd(e), newCouncilApplyCmd(e), newCouncilRosterCmd(e), newCouncilHostAgentCmd(e))
+	c.AddCommand(newCouncilServeCmd(e), newCouncilRoleCmd(e), newCouncilApplyCmd(e), newCouncilRosterCmd(e), newCouncilHostAgentCmd(e), newCouncilImageImporterCmd(e))
 	return c
 }
 
@@ -57,6 +58,7 @@ func newCouncilServeCmd(e *cliEnv) *cobra.Command {
 	var workDir string
 	var kitDir string
 	var relayAddr string
+	var mqttRelayAddr string
 	var deskSock string
 	cmd := &cobra.Command{
 		Use:          "serve",
@@ -77,13 +79,14 @@ func newCouncilServeCmd(e *cliEnv) *cobra.Command {
 			}
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
-			return serveCouncil(ctx, e, cmd, apiBase, ns, keyFile, maxTurns, workDir, kitDir, relayAddr, deskSock)
+			return serveCouncil(ctx, e, cmd, apiBase, ns, keyFile, maxTurns, workDir, kitDir, relayAddr, mqttRelayAddr, deskSock)
 		},
 	}
 	cmd.Flags().IntVar(&maxTurns, "max-turns", 2, "how many turns to run at once: 1 or 2")
 	cmd.Flags().StringVar(&workDir, "work-dir", councilWorkDir, "the directory the Coder works in")
 	cmd.Flags().StringVar(&kitDir, "kit-dir", council.DefaultKitDir, "the directory the agent kit's guides are installed in")
 	cmd.Flags().StringVar(&relayAddr, "relay", "", "loopback address for the desktop relay (e.g. 127.0.0.1:8091)")
+	cmd.Flags().StringVar(&mqttRelayAddr, "mqtt-relay", os.Getenv("TEKNOIRBOT_MQTT_RELAY_ADDR"), "TCP address for the read-only apps MQTT stream relay (e.g. 0.0.0.0:8092)")
 	cmd.Flags().StringVar(&deskSock, "desk", os.Getenv("TEKNOIRBOT_DESK"), "Unix socket path of the shared desktop desk agent (e.g. /run/teknoir-council/desk.sock)")
 	_ = cmd.Flags().MarkHidden("kit-dir")
 	return cmd
@@ -98,7 +101,7 @@ const (
 )
 
 // serveCouncil builds the council's clients and serves until ctx ends.
-func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, ns, keyFile string, maxTurns int, workDir, kitDir, relayAddr, deskSock string) error {
+func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, ns, keyFile string, maxTurns int, workDir, kitDir, relayAddr, mqttRelayAddr, deskSock string) error {
 	logf := func(format string, args ...any) {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "council: "+format+"\n", args...)
 	}
@@ -143,6 +146,36 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = relaySrv.Shutdown(shutCtx)
+		}()
+	}
+	var mqttRelayErrCh chan error
+	if addr := strings.TrimSpace(mqttRelayAddr); addr != "" {
+		mqttSrv, err := relay.NewMQTT(relay.MQTTConfig{
+			APIBase:   apiBase,
+			KeyFile:   keyFile,
+			Namespace: ns,
+			Logf:      logf,
+		})
+		if err != nil {
+			return classify(err)
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("council mqtt relay: %w", err)
+		}
+		mqttRelayErrCh = make(chan error, 1)
+		logf("mqtt relay listening on %s", ln.Addr().String())
+		go func() {
+			if err := mqttSrv.Serve(ln); err != nil {
+				logf("mqtt relay stopped unexpectedly: %v", err)
+				mqttRelayErrCh <- err
+				cancelCouncil()
+			}
+		}()
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mqttSrv.Shutdown(shutCtx)
 		}()
 	}
 	h, err := hub.New(apiBase, keyFile, Version, nil)
@@ -260,6 +293,15 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 		case rerr := <-relayErrCh:
 			if err == nil {
 				return fmt.Errorf("council relay stopped: %w", rerr)
+			}
+		default:
+		}
+	}
+	if mqttRelayErrCh != nil {
+		select {
+		case merr := <-mqttRelayErrCh:
+			if err == nil {
+				return fmt.Errorf("council mqtt relay stopped: %w", merr)
 			}
 		default:
 		}

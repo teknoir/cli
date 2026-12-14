@@ -4,8 +4,8 @@
 #
 # Only ClusterIP is allowed in this namespace: a NodePort, a LoadBalancer, an ExternalName or an
 # externalIPs entry is refused by the admission policy. Nothing outside the bot's VM can reach
-# the app: check it from the council pod with curl -s http://<app>.apps.svc.cluster.local:<port>/
-# and give the person that URL to open in the bot's desktop browser.
+# the app: check it from the desktop container with curl -s http://<app>.apps.svc.cluster.local:<port>/
+# and open that URL in Chromium on the shared desktop (or have @operator open and verify it).
 apiVersion: v1
 kind: Service
 metadata:

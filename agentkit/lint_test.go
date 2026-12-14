@@ -398,9 +398,9 @@ func stripAnchor(target string) string {
 	return target
 }
 
-// TestK3sAppsSkillIsForTheCouncilPod checks that the skill does not send the Coder to the desktop
-// pod: it runs in the council pod, which has no browser, no X server and no screenshot tool.
-func TestK3sAppsSkillIsForTheCouncilPod(t *testing.T) {
+// TestK3sAppsSkillMatchesSharedDesktop checks that teknoir-k3s-apps documents shared-desktop
+// containerd builds and keyless MQTT relay, and does not carry stale two-pod contradictions.
+func TestK3sAppsSkillMatchesSharedDesktop(t *testing.T) {
 	if _, err := fs.Stat(os.DirFS("."), "skills"); err != nil {
 		t.Skip("no skills/ next to the test")
 	}
@@ -408,9 +408,15 @@ func TestK3sAppsSkillIsForTheCouncilPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills/teknoir-k3s-apps/SKILL.md: %v", err)
 	}
-	for _, banned := range []string{"desktop-browser", "scrot", "/home/desktop", "not that 20 GiB", "ask for approval", "permission rules"} {
-		if strings.Contains(string(text), banned) {
-			t.Errorf("skills/teknoir-k3s-apps/SKILL.md names %q: the Coder runs in the council pod, which has neither a browser nor a screenshot tool", banned)
+	body := string(text)
+	for _, banned := range []string{"Only the council pod may connect", "There is no browser", "not that 20 GiB", "ask for approval", "permission rules"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("skills/teknoir-k3s-apps/SKILL.md contains stale text %q", banned)
+		}
+	}
+	for _, want := range []string{"teknoir.local/", "imagePullPolicy: Never", "teknoirbot-build", "teknoirbot-mqtt-relay", "Chromium"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("skills/teknoir-k3s-apps/SKILL.md missing expected shared-desktop guidance %q", want)
 		}
 	}
 }

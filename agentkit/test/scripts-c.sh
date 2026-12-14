@@ -97,8 +97,39 @@ STUB
 cat > "$bin/buildctl" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "${BUILDCTL_LOG:?}"
+if printf '%s\n' "$@" | grep -q 'type=oci,dest=-'; then
+  printf 'FAKE_OCI_TAR_STREAM'
+fi
 exit 0
 STUB
+
+cat > "$bin/curl-stub" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "${CURL_LOG:?}"
+out_file=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out_file="$a"
+    prev=""
+    continue
+  fi
+  if [ "$a" = "-o" ]; then
+    prev="-o"
+  fi
+done
+if printf '%s\n' "$@" | grep -qx -- '-T'; then
+  cat > "${CURL_STDIN:?}"
+fi
+body="${CURL_BODY:-{\"ok\":true}}"
+if [ -n "$out_file" ]; then
+  printf '%s' "$body" > "$out_file"
+else
+  printf '%s\n' "$body"
+fi
+exit "${CURL_EXIT:-0}"
+STUB
+chmod +x "$bin/curl-stub"
 
 cat > "$bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
@@ -861,6 +892,33 @@ for mode in bigline bigutf8; do
   check_contains "relay --sse: $mode is capped at 1 MiB" "$err" "larger than 1 MiB"
 done
 
+# Keyless in-cluster MQTT relay mode (--relay): needs no --key-file and sends no Authorization header.
+: > "$work/auth"
+start_server ok
+out="$work/sse-relay.out"
+err="$work/sse-relay.err"
+PYTHONPATH="$work/nopaho" env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE TEKNOIRBOT_NAMESPACE=teknoir-demo \
+  timeout 3 "$PYTHON" "$relay" --sse --dry-run --relay "$api" \
+  --topic '/devices/+/state/#' > "$out" 2> "$err"
+stop_server
+check_contains "relay --sse --relay: delivers messages without a key file" "$out" "in/devices/d1/state"
+check_eq "relay --sse --relay: sends no Authorization header" "" "$(cat "$work/auth")"
+
+# --relay refuses arbitrary non-relay http hosts.
+env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE TEKNOIRBOT_NAMESPACE=teknoir-demo \
+  "$PYTHON" "$relay" --sse --dry-run --relay "http://evil.example.com:8092/v1" \
+  --topic '/devices/+/state/#' > /dev/null 2> "$work/sse-relay-bad.err"
+check_eq "relay --sse --relay: rejects non-relay http host" 2 "$?"
+
+# Explicit --api is never silently overridden by TEKNOIRBOT_MQTT_RELAY env var.
+: > "$work/auth"
+start_server ok
+PYTHONPATH="$work/nopaho" TEKNOIRBOT_MQTT_RELAY="http://127.0.0.1:1/unused" TEKNOIRBOT_NAMESPACE=teknoir-demo \
+  timeout 3 "$PYTHON" "$relay" --sse --dry-run --api "$api" --key-file "$work/sse-key" \
+  --topic '/devices/+/state/#' > /dev/null 2>&1
+stop_server
+check_eq "relay --sse: explicit --api wins over TEKNOIRBOT_MQTT_RELAY env" "Bearer sse-fixture-key" "$(cat "$work/auth")"
+
 # ---------------------------------------------------------------- mqtt-relay.py: broker
 
 for variant in v2 v1; do
@@ -1074,6 +1132,46 @@ fi
 
 env -u BUILDKIT_HOST "$build" "$work/ctx" hello > /dev/null 2>&1
 check_eq "build: no BUILDKIT_HOST exits 2" 2 "$?"
+
+# importer mode: auto-detected when IMAGE_IMPORTER_URL is set (shared-desktop Option B)
+: > "$BUILDCTL_LOG"
+CURL_LOG="$work/curl.log"
+CURL_STDIN="$work/curl.stdin"
+export CURL_LOG CURL_STDIN
+out="$(CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" "$work/ctx" hello --tag imp-tag 2>"$work/build-imp.err")"
+rc=$?
+check_eq "build importer auto: exits 0" 0 "$rc"
+check_eq "build importer auto: prints teknoir.local image" "image: teknoir.local/hello:imp-tag" \
+  "$(printf '%s\n' "$out" | tail -n 1)"
+output_arg="$(awk '/^--output$/ { getline; print; exit }' "$BUILDCTL_LOG")"
+check_eq "build importer auto: buildctl streams OCI tar to stdout" "type=oci,dest=-" "$output_arg"
+check_contains "build importer auto: curl PUTs to /v1/import?name=teknoir.local/hello:imp-tag" \
+  "$CURL_LOG" "http://127.0.0.1:5000/v1/import?name=teknoir.local/hello:imp-tag"
+check_eq "build importer auto: tar bytes streamed to curl stdin" "FAKE_OCI_TAR_STREAM" "$(cat "$CURL_STDIN")"
+
+# importer mode: --list and --delete
+: > "$CURL_LOG"
+CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" --list >/dev/null
+check_eq "build --list: exits 0" 0 "$?"
+check_contains "build --list: GETs /v1/images" "$CURL_LOG" "http://127.0.0.1:5000/v1/images"
+
+: > "$CURL_LOG"
+CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" --delete hello:imp-tag >/dev/null
+check_eq "build --delete: exits 0" 0 "$?"
+check_contains "build --delete: DELETEs teknoir.local/hello:imp-tag" "$CURL_LOG" \
+  "http://127.0.0.1:5000/v1/images?name=teknoir.local/hello:imp-tag"
+
+# importer error body is surfaced on stderr when curl fails
+CURL="$bin/curl-stub" CURL_EXIT=22 CURL_BODY='{"error":"image limit reached (64)"}' \
+  IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" "$work/ctx" hello --tag err-tag >"$work/imp-fail.out" 2>"$work/imp-fail.err"
+check_eq "build importer fail: exits 1" 1 "$?"
+check_contains "build importer fail: surfaces error body on stderr" "$work/imp-fail.err" "image limit reached (64)"
+
+# --delete rejects malformed or query-injecting refs before calling curl
+: > "$CURL_LOG"
+CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" --delete 'hello:v1&extra=1' >/dev/null 2>&1
+check_eq "build --delete bad ref: exits 2" 2 "$?"
+if [ -s "$CURL_LOG" ]; then fail "build --delete bad ref: curl was called"; else ok "build --delete bad ref: curl not called"; fi
 
 export HOME="$orig_home"
 unset BUILDKIT_HOST
