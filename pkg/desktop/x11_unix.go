@@ -40,9 +40,11 @@ var validDesktopIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127
 
 // X11Config configures a direct X11 Backend connection.
 type X11Config struct {
-	Display string
-	XAuth   string
-	Version string
+	Display        string
+	XAuth          string
+	Version        string
+	EagerComposite bool // redirect subwindows at startup (used by desk-agent serve; lazy otherwise)
+	Logf           func(format string, args ...any)
 }
 
 // X11Backend implements Backend directly against an X11 server (Xtigervnc or Xvfb)
@@ -51,19 +53,21 @@ type X11Backend struct {
 	display string
 	xauth   string
 	version string
+	logf    func(format string, args ...any)
 
-	conn         *xgb.Conn
-	setup        *xproto.SetupInfo
-	screen       *xproto.ScreenInfo
-	root         xproto.Window
-	depth        byte
-	redMask      uint32
-	greenMask    uint32
-	blueMask     uint32
-	bpp          int
-	hasXTest     bool
-	hasComposite bool
-	xi2          *xi2Monitor
+	conn                *xgb.Conn
+	setup               *xproto.SetupInfo
+	screen              *xproto.ScreenInfo
+	root                xproto.Window
+	depth               byte
+	redMask             uint32
+	greenMask           uint32
+	blueMask            uint32
+	bpp                 int
+	hasXTest            bool
+	hasComposite        bool
+	compositeRedirected bool
+	xi2                 *xi2Monitor
 
 	mu           sync.Mutex
 	atoms        map[string]xproto.Atom
@@ -103,10 +107,15 @@ func NewX11Backend(cfg X11Config) (*X11Backend, error) {
 	rMask, gMask, bMask := findVisualMasks(screen, screen.RootVisual)
 	bpp := findPixmapBPP(setup, screen.RootDepth)
 
+	logf := cfg.Logf
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
 	b := &X11Backend{
 		display:     disp,
 		xauth:       xauth,
 		version:     cfg.Version,
+		logf:        logf,
 		conn:        conn,
 		setup:       setup,
 		screen:      screen,
@@ -126,13 +135,21 @@ func NewX11Backend(cfg X11Config) (*X11Backend, error) {
 	}
 	if err := composite.Init(conn); err == nil {
 		if _, err := composite.QueryVersion(conn, 0, 4).Reply(); err == nil {
-			if err := composite.RedirectSubwindowsChecked(conn, b.root, composite.RedirectAutomatic).Check(); err == nil {
-				b.hasComposite = true
+			b.hasComposite = true
+			if cfg.EagerComposite {
+				if err := composite.RedirectSubwindowsChecked(conn, b.root, composite.RedirectAutomatic).Check(); err == nil {
+					b.compositeRedirected = true
+				} else {
+					b.hasComposite = false
+					logf("composite redirect failed: %v", err)
+				}
 			}
 		}
 	}
-	if mon, err := startXI2Monitor(disp, xauth); err == nil {
+	if mon, err := startXI2Monitor(disp, xauth, logf); err == nil {
 		b.xi2 = mon
+	} else {
+		logf("xi2 monitor unavailable: %v (human-input yield inactive)", err)
 	}
 
 	return b, nil
@@ -194,7 +211,7 @@ func (b *X11Backend) Info(_ context.Context) (Info, error) {
 		Workspaces:       int(numWS),
 		CurrentWorkspace: int(curWS),
 		Composite:        b.hasComposite,
-		XI2:              b.xi2 != nil,
+		XI2:              b.xi2 != nil && b.xi2.Alive(),
 		Version:          b.version,
 		Display:          b.display,
 	}, nil
@@ -370,6 +387,15 @@ func (b *X11Backend) PeekWindow(_ context.Context, id uint32) (image.Image, Wind
 	wid := xproto.Window(id)
 	frame := b.topLevelFrame(wid)
 
+	if b.hasComposite {
+		if !b.compositeRedirected {
+			if err := composite.RedirectSubwindowsChecked(b.conn, b.root, composite.RedirectAutomatic).Check(); err == nil {
+				b.compositeRedirected = true
+			} else {
+				b.hasComposite = false
+			}
+		}
+	}
 	if b.hasComposite {
 		pixID, err := xproto.NewPixmapId(b.conn)
 		if err == nil {
@@ -653,6 +679,7 @@ func (b *X11Backend) TypeText(ctx context.Context, text string) error {
 		b.mu.Unlock()
 	}()
 
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	for _, r := range text {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -805,8 +832,9 @@ func (b *X11Backend) ReadClipboard(ctx context.Context) (string, bool, error) {
 	err := cmd.Run()
 	if err != nil {
 		// xclip exits 1 when clipboard is empty ("Error: target STRING not available").
+		var ee *exec.ExitError
 		msg := strings.ToLower(stderr.String())
-		if strings.Contains(msg, "not available") || strings.Contains(msg, "empty") || stdout.Len() == 0 {
+		if errors.As(err, &ee) && (strings.Contains(msg, "not available") || strings.Contains(msg, "empty") || (stderr.Len() == 0 && stdout.Len() == 0)) {
 			return "", false, nil
 		}
 		return "", false, fmt.Errorf("read clipboard: %w (%s)", err, strings.TrimSpace(stderr.String()))
@@ -855,9 +883,9 @@ func (b *X11Backend) OpenURL(_ context.Context, rawURL string) error {
 		return fmt.Errorf("invalid URL: %w", err)
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "file", "about":
+	case "http", "https", "about":
 	default:
-		return fmt.Errorf("unsupported URL scheme %q (allowed: http, https, file, about)", u.Scheme)
+		return fmt.Errorf("unsupported URL scheme %q (allowed: http, https, about)", u.Scheme)
 	}
 	cmd := exec.Command("xdg-open", uStr)
 	cmd.Env = b.displayEnv()

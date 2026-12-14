@@ -3,13 +3,11 @@
 package desktop
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -25,7 +24,7 @@ const (
 	loginEnvTimeout    = 5 * time.Second
 	maxExecTimeoutSec  = 3600
 	defaultExecTimeout = 120 * time.Second
-	execReadBufSize    = 8192
+	execWaitDelay      = 2 * time.Second
 )
 
 type loginEnvCache struct {
@@ -47,16 +46,17 @@ func (c *loginEnvCache) get(ctx context.Context, now func() time.Time) map[strin
 	cmd.Stdin = nil
 	out, err := cmd.Output()
 	if err == nil && len(out) > 0 {
-		parsed := parseNullEnv(out)
-		if len(parsed) > 0 {
-			base = parsed
+		if parsed := parseNullEnv(out); len(parsed) > 0 {
+			// Never let a user's ~/.bashrc TNCTL_PROFILE=me hijack a Coder or run_desktop exec.
+			delete(parsed, "TNCTL_PROFILE")
+			c.env = parsed
+			c.fetchedAt = now()
+			return copyStringMap(parsed)
 		}
 	}
-	// Never let a user's ~/.bashrc TNCTL_PROFILE=me hijack a Coder or run_desktop exec.
+	// Do not cache failed fetches so the next call retries cleanly.
 	delete(base, "TNCTL_PROFILE")
-	c.env = base
-	c.fetchedAt = now()
-	return copyStringMap(base)
+	return base
 }
 
 func parseNullEnv(b []byte) map[string]string {
@@ -101,8 +101,81 @@ func mapToEnvSlice(m map[string]string) []string {
 	return out
 }
 
+// lookPathInEnv resolves an unqualified executable name against pathEnv (the merged login+task PATH)
+// so tools installed in Homebrew or ~/.local/bin are found even when the desk agent's own PATH is minimal.
+func lookPathInEnv(name, pathEnv string) string {
+	if strings.ContainsRune(name, '/') || pathEnv == "" {
+		return name
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = "."
+		}
+		cand := filepath.Join(dir, name)
+		fi, err := os.Stat(cand)
+		if err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	return name
+}
+
+// utf8StreamWriter buffers incomplete trailing UTF-8 bytes (1..3 bytes) across Write boundaries
+// so multi-byte characters are never split into U+FFFD between NDJSON chunks.
+type utf8StreamWriter struct {
+	mu      sync.Mutex
+	pending []byte
+	emit    func(string)
+}
+
+func (w *utf8StreamWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	data := p
+	if len(w.pending) > 0 {
+		data = append(w.pending, p...)
+		w.pending = nil
+	}
+	cut := len(data)
+	// Walk back at most 3 bytes to check if the tail is an incomplete multi-byte UTF-8 sequence.
+	for back := 1; back <= 3 && back <= len(data); back++ {
+		tail := data[len(data)-back:]
+		if utf8.RuneStart(tail[0]) {
+			if !utf8.FullRune(tail) {
+				cut = len(data) - back
+			}
+			break
+		}
+	}
+	var out string
+	if cut > 0 {
+		out = string(data[:cut])
+	}
+	if cut < len(data) {
+		w.pending = append([]byte(nil), data[cut:]...)
+	}
+	w.mu.Unlock()
+	if out != "" {
+		w.emit(out)
+	}
+	return len(p), nil
+}
+
+func (w *utf8StreamWriter) Flush() {
+	w.mu.Lock()
+	rem := w.pending
+	w.pending = nil
+	w.mu.Unlock()
+	if len(rem) > 0 {
+		w.emit(string(rem))
+	}
+}
+
 // handleExec implements POST /v1/exec: streams NDJSON {out|err|exit} chunks, runs the child
-// in its own process group, and kills the entire group on timeout or client disconnect.
+// in its own process group, kills the entire group on timeout/disconnect/shutdown, and uses
+// cmd.WaitDelay so a grandchild calling setsid while holding stdout/stderr never blocks Wait.
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -117,14 +190,23 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "argv[0] is required")
 		return
 	}
+	if req.RespectPrivacy && s.isPrivacyPaused() {
+		writeJSONError(w, http.StatusForbidden, ErrPrivacyPaused)
+		return
+	}
 	timeout := defaultExecTimeout
 	if req.TimeoutSec > 0 {
 		secs := min(req.TimeoutSec, maxExecTimeoutSec)
 		timeout = time.Duration(secs) * time.Second
 	}
 
+	s.execWG.Add(1)
+	defer s.execWG.Done()
+
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
+	stopServerWatch := context.AfterFunc(s.execCtx, cancel)
+	defer stopServerWatch()
 
 	var envMap map[string]string
 	if req.LoginEnv {
@@ -150,53 +232,36 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	// Spike S3 mitigation: OpenCode's XDG_DATA_HOME/opencode/auth.json overrides apiKey from
 	// OPENCODE_CONFIG. Unlink it before spawning OpenCode so a stale/poisoned file cannot hijack it.
 	if req.CleanOpenCodeAuth || filepath.Base(req.Argv[0]) == "opencode" {
-		if xdgData := strings.TrimSpace(envMap["XDG_DATA_HOME"]); xdgData != "" {
-			_ = os.Remove(filepath.Join(xdgData, "opencode", "auth.json"))
+		xdgData := strings.TrimSpace(envMap["XDG_DATA_HOME"])
+		if xdgData == "" {
+			home := strings.TrimSpace(envMap["HOME"])
+			if home == "" {
+				home, _ = os.UserHomeDir()
+			}
+			if home != "" {
+				xdgData = filepath.Join(home, ".local", "share")
+			}
+		}
+		if xdgData != "" {
+			authPath := filepath.Join(xdgData, "opencode", "auth.json")
+			if err := os.Remove(authPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("remove opencode auth.json: %v", err))
+				return
+			}
 		}
 	}
 
-	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
+	bin := lookPathInEnv(req.Argv[0], envMap["PATH"])
+	cmd := exec.Command(bin, req.Argv[1:]...)
 	cmd.Env = mapToEnvSlice(envMap)
 	if dir := strings.TrimSpace(req.Dir); dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("stdout pipe: %v", err))
-		return
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("stderr pipe: %v", err))
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("start %s: %v", req.Argv[0], err))
-		return
-	}
-
-	pgid := cmd.Process.Pid
-	doneWait := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
-			t := time.NewTimer(2 * time.Second)
-			defer t.Stop()
-			select {
-			case <-doneWait:
-			case <-t.C:
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			}
-		case <-doneWait:
-		}
-	}()
+	cmd.WaitDelay = execWaitDelay
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 
 	var writeMu sync.Mutex
@@ -213,46 +278,73 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	streamPipe := func(rc io.ReadCloser, isErr bool) {
-		br := bufio.NewReaderSize(rc, execReadBufSize)
-		buf := make([]byte, execReadBufSize)
-		for {
-			n, rerr := br.Read(buf)
-			if n > 0 {
-				text := string(buf[:n])
-				if isErr {
-					sendChunk(ExecChunk{Err: text})
-				} else {
-					sendChunk(ExecChunk{Out: text})
-				}
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}
+	outW := &utf8StreamWriter{emit: func(s string) { sendChunk(ExecChunk{Out: s}) }}
+	errW := &utf8StreamWriter{emit: func(s string) { sendChunk(ExecChunk{Err: s}) }}
+	cmd.Stdout = outW
+	cmd.Stderr = errW
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); streamPipe(stdoutPipe, false) }()
-	go func() { defer wg.Done(); streamPipe(stderrPipe, true) }()
-	wg.Wait()
+	// Hold writeMu across cmd.Start + WriteHeader/Flush so os/exec's background pipe-copy
+	// goroutines cannot race with WriteHeader/Flush before the 200 header is committed.
+	writeMu.Lock()
+	if err := cmd.Start(); err != nil {
+		writeMu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("start %s: %v", req.Argv[0], err))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	writeMu.Unlock()
+
+	pgid := cmd.Process.Pid
+	doneWait := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+			t := time.NewTimer(execWaitDelay)
+			defer t.Stop()
+			select {
+			case <-doneWait:
+			case <-t.C:
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
+		case <-doneWait:
+		}
+	}()
 
 	waitErr := cmd.Wait()
 	close(doneWait)
+	outW.Flush()
+	errW.Flush()
 
 	exitCode := 0
 	var errMsg string
 	if waitErr != nil {
 		var ee *exec.ExitError
-		if errors.As(waitErr, &ee) {
+		switch {
+		case errors.As(waitErr, &ee):
 			exitCode = ee.ExitCode()
-		} else {
+		case errors.Is(waitErr, exec.ErrWaitDelay):
+			// Process exited (or was killed), but a detached grandchild kept stdout/stderr open.
+			if ctx.Err() != nil {
+				exitCode = 124
+				errMsg = ctx.Err().Error()
+			} else if cmd.ProcessState != nil {
+				exitCode = cmd.ProcessState.ExitCode()
+			}
+		default:
 			exitCode = 1
 			errMsg = waitErr.Error()
 		}
-		if ctx.Err() != nil && errMsg == "" {
+	}
+	if ctx.Err() != nil {
+		if errMsg == "" {
 			errMsg = ctx.Err().Error()
+		}
+		if exitCode == 0 {
+			exitCode = 124
 		}
 	}
 	sendChunk(ExecChunk{Exit: &exitCode, Error: errMsg})

@@ -119,7 +119,7 @@ func (c *CDPClient) OpenTab(ctx context.Context, targetURL string) (BrowserTab, 
 	default:
 		return BrowserTab{}, fmt.Errorf("unsupported browser URL scheme %q", parsed.Scheme)
 	}
-	endpoint := c.baseURL() + "/json/new?" + url.QueryEscape(uStr)
+	endpoint := c.baseURL() + "/json/new?" + strings.ReplaceAll(url.QueryEscape(uStr), "+", "%20")
 	// Chromium M111+ prefers PUT /json/new; fall back to GET for older endpoints.
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, nil)
 	if err != nil {
@@ -276,16 +276,12 @@ func cdpEvalOverWS(ctx context.Context, wsURL, expression string) (any, error) {
 	}
 
 	for {
-		op, msg, err := wsReadMessage(br)
+		op, msg, err := wsReadMessage(br, conn)
 		if err != nil {
 			return nil, fmt.Errorf("cdp ws read: %w", err)
 		}
 		if op == 8 { // Close
 			return nil, errors.New("cdp websocket closed before reply")
-		}
-		if op == 9 { // Ping -> reply Pong
-			_ = wsWriteControl(conn, 10, msg)
-			continue
 		}
 		if op != 1 {
 			continue
@@ -376,7 +372,7 @@ func wsWriteFrame(w io.Writer, opcode byte, data []byte) error {
 	return err
 }
 
-func wsReadMessage(r *bufio.Reader) (byte, []byte, error) {
+func wsReadMessage(r *bufio.Reader, w io.Writer) (byte, []byte, error) {
 	const maxFrame = 8 << 20
 	var out []byte
 	var firstOp byte
@@ -420,6 +416,16 @@ func wsReadMessage(r *bufio.Reader) (byte, []byte, error) {
 			for i := range payload {
 				payload[i] ^= maskKey[i%4]
 			}
+		}
+		// RFC 6455 §5.4: control frames may arrive mid-fragmented message without disrupting it.
+		if op == 9 { // Ping -> reply Pong and continue assembling.
+			if w != nil {
+				_ = wsWriteControl(w, 10, payload)
+			}
+			continue
+		}
+		if op == 10 { // Pong -> ignore and continue assembling.
+			continue
 		}
 		if op >= 8 {
 			return op, payload, nil

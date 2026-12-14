@@ -143,6 +143,19 @@ func TestXI2MonitorGenericEventFramingAndAttribution(t *testing.T) {
 		t.Fatalf("unexpected extra event %v (XTEST or Master should be filtered)", extra)
 	case <-time.After(100 * time.Millisecond):
 	}
+
+	// Alive() reports true while connected and transitions to false when the X server closes the connection.
+	if !mon.Alive() {
+		t.Fatal("expected mon.Alive() == true while connected")
+	}
+	_ = serverConn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for mon.Alive() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mon.Alive() {
+		t.Fatal("expected mon.Alive() == false after X server disconnect")
+	}
 }
 
 func TestReadXAuthority(t *testing.T) {

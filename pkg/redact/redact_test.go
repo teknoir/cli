@@ -103,6 +103,30 @@ func TestTextRedactsSecrets(t *testing.T) {
 			want:   "Authorization: Basic [REDACTED]",
 		},
 		{
+			name:   "json authorization basic preserves closing quote",
+			in:     `{"Authorization":"Basic dXNlcjpwYXNzMTIzNA=="}`,
+			secret: "dXNlcjpwYXNzMTIzNA==",
+			want:   `{"Authorization":"Basic [REDACTED]"}`,
+		},
+		{
+			name:   "yaml authorization basic preserves closing quote",
+			in:     `authorization: "Basic dXNlcjpwYXNz"`,
+			secret: "dXNlcjpwYXNz",
+			want:   `authorization: "Basic [REDACTED]"`,
+		},
+		{
+			name:   "single-quoted authorization basic preserves closing quote",
+			in:     `'authorization:basic X'`,
+			secret: "X",
+			want:   `'authorization:basic [REDACTED]'`,
+		},
+		{
+			name:   "bare basic base64",
+			in:     "hdr Basic dXNlcjpwYXNzMTIzNA== ok",
+			secret: "dXNlcjpwYXNzMTIzNA==",
+			want:   "hdr Basic [REDACTED] ok",
+		},
+		{
 			name:   "bearer short in authorization header",
 			in:     "Authorization: Bearer secretpass1",
 			secret: "secretpass1",

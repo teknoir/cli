@@ -349,8 +349,18 @@ func TestDeskAgentServerOverUDSAndCoPresence(t *testing.T) {
 	}
 
 	// 2. Computer batch maps coordinates from scaled space (1456x819) to native (1920x1080).
+	// AllowAct is fail-closed: omitting it refuses act members.
 	clickIn, _ := json.Marshal(map[string]any{"coordinate": []int{728, 410}})
+	respFailClosed, err := c.Computer(ctx, ComputerRequest{
+		Actions: []ComputerAction{{Name: "left_click", Input: clickIn}},
+	})
+	if err != nil || respFailClosed.Results[0].Error != ErrActDisallowed {
+		t.Fatalf("omitted AllowAct must fail closed: %+v err=%v", respFailClosed, err)
+	}
+
+	allowYes := true
 	resp, err := c.Computer(ctx, ComputerRequest{
+		AllowAct: &allowYes,
 		Actions: []ComputerAction{
 			{Name: "left_click", Input: clickIn},
 			{Name: "cursor_position"},
@@ -400,6 +410,7 @@ func TestDeskAgentServerOverUDSAndCoPresence(t *testing.T) {
 	go func() {
 		defer close(doneCh)
 		yieldResp, yieldErr = c.Computer(ctx, ComputerRequest{
+			AllowAct: &allowYes,
 			Actions: []ComputerAction{
 				{Name: "hold_key", Input: holdIn},
 				{Name: "type", Input: typeIn},
@@ -432,13 +443,23 @@ func TestDeskAgentServerOverUDSAndCoPresence(t *testing.T) {
 		t.Fatalf("ReleaseAll was not called on human yield")
 	}
 
-	// 5. During 8s cooldown: acting is refused with ErrYieldCooldown, look-only screenshot still succeeds!
+	// 5. During 8s cooldown: acting is refused with ErrYieldCooldown, look-only screenshot still succeeds,
+	// and interactive SkipYield=true succeeds!
 	advance(3 * time.Second)
 	respCool, err := c.Computer(ctx, ComputerRequest{
-		Actions: []ComputerAction{{Name: "left_click", Input: clickIn}},
+		AllowAct: &allowYes,
+		Actions:  []ComputerAction{{Name: "left_click", Input: clickIn}},
 	})
 	if err != nil || respCool.Results[0].Error != ErrYieldCooldown {
 		t.Fatalf("cooldown act = %+v err=%v, want %q", respCool, err, ErrYieldCooldown)
+	}
+	respSkipYield, err := c.Computer(ctx, ComputerRequest{
+		AllowAct:  &allowYes,
+		SkipYield: true,
+		Actions:   []ComputerAction{{Name: "left_click", Input: clickIn}},
+	})
+	if err != nil || !respSkipYield.Results[0].OK {
+		t.Fatalf("SkipYield act during cooldown should succeed: %+v err=%v", respSkipYield, err)
 	}
 	respLook, err := c.Computer(ctx, ComputerRequest{
 		Actions: []ComputerAction{{Name: "screenshot"}},
@@ -450,13 +471,51 @@ func TestDeskAgentServerOverUDSAndCoPresence(t *testing.T) {
 	// After 8s cooldown expires, acting succeeds again.
 	advance(6 * time.Second)
 	respAfter, err := c.Computer(ctx, ComputerRequest{
-		Actions: []ComputerAction{{Name: "left_click", Input: clickIn}},
+		AllowAct: &allowYes,
+		Actions:  []ComputerAction{{Name: "left_click", Input: clickIn}},
 	})
 	if err != nil || !respAfter.Results[0].OK {
 		t.Fatalf("act after cooldown failed: %+v err=%v", respAfter, err)
 	}
 
-	// 6. Privacy pause blocks screenshot, peek, clipboard, and act with ErrPrivacyPaused.
+	// 5b. Wait interrupted by human input inside an act batch returns ErrYieldAbort + Yielded=true (Should-fix 5).
+	waitIn, _ := json.Marshal(map[string]any{"duration": 5})
+	var waitResp ComputerResponse
+	var waitErr error
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		waitResp, waitErr = c.Computer(ctx, ComputerRequest{
+			AllowAct: &allowYes,
+			Actions: []ComputerAction{
+				{Name: "wait", Input: waitIn},
+				{Name: "left_click", Input: clickIn},
+			},
+		})
+	}()
+	time.Sleep(80 * time.Millisecond)
+	srv.RecordHumanInput(nowFn())
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait in act batch did not abort on human input")
+	}
+	if waitErr != nil || !waitResp.Yielded || waitResp.Results[0].Error != ErrYieldAbort || waitResp.Results[1].Error != ErrEarlierFailed {
+		t.Fatalf("interrupted wait in act batch: resp=%+v err=%v", waitResp, waitErr)
+	}
+	advance(10 * time.Second)
+
+	// 5c. Zoom crop reaching right/bottom edge keeps full width & height (no W-1/H-1 off-by-one).
+	zoomIn, _ := json.Marshal(map[string]any{"region": []int{0, 0, 1456, 819}})
+	zoomResp, err := c.Computer(ctx, ComputerRequest{
+		MaxWidth: 2000,
+		Actions:  []ComputerAction{{Name: "zoom", Input: zoomIn}},
+	})
+	if err != nil || !zoomResp.Results[0].OK || zoomResp.Results[0].Width != 1920 || zoomResp.Results[0].Height != 1080 {
+		t.Fatalf("full-frame zoom = %+v err=%v, want 1920x1080", zoomResp, err)
+	}
+
+	// 6. Privacy pause blocks screenshot, peek, clipboard, act, and RespectPrivacy exec with ErrPrivacyPaused.
 	if err := os.WriteFile(privacyPath, []byte("paused\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +528,22 @@ func TestDeskAgentServerOverUDSAndCoPresence(t *testing.T) {
 	if _, err := c.Peek(ctx, PeekRequest{ID: 0x1001}); err == nil || !strings.Contains(err.Error(), ErrPrivacyPaused) {
 		t.Fatalf("privacy peek = %v, want %q", err, ErrPrivacyPaused)
 	}
+	if _, err := c.Exec(ctx, ExecRequest{Argv: []string{"/bin/true"}, RespectPrivacy: true}, nil); err == nil || !strings.Contains(err.Error(), ErrPrivacyPaused) {
+		t.Fatalf("privacy exec = %v, want %q", err, ErrPrivacyPaused)
+	}
 	_ = os.Remove(privacyPath)
+
+	// 6b. DisableExec omits /v1/exec (Blocker 1 direct-mode safety).
+	noExecSrv, err := NewServer(ServerConfig{Backend: fb, DisableExec: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = noExecSrv.Shutdown(context.Background()) }()
+	rec := httptest.NewRecorder()
+	noExecSrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(`{"argv":["/bin/true"]}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("DisableExec /v1/exec status = %d, want 404", rec.Code)
+	}
 
 	// 7. POST /v1/exec streams stdout/stderr/exit, cleans auth.json, and kills process group on cancel.
 	xdgDir := filepath.Join(dir, "xdg-data")
@@ -536,7 +610,7 @@ func TestCDPClientDiscoveryTabsAndEval(t *testing.T) {
 			defer func() { _ = conn.Close() }()
 			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAcceptKey(secKey) + "\r\n\r\n")
 			_ = rw.Flush()
-			_, msg, err := wsReadMessage(bufio.NewReader(rw))
+			_, msg, err := wsReadMessage(bufio.NewReader(rw), nil)
 			if err != nil {
 				return
 			}
@@ -553,16 +627,22 @@ func TestCDPClientDiscoveryTabsAndEval(t *testing.T) {
 					},
 				},
 			})
-			// Server-to-client WebSocket frame is unmasked.
-			var frame []byte
-			frame = append(frame, 0x81)
-			if len(reply) < 126 {
-				frame = append(frame, byte(len(reply)))
-			} else {
-				frame = append(frame, 126, byte(len(reply)>>8), byte(len(reply)))
+			// Send fragmented text frame with an interleaved Ping frame to verify RFC 6455 §5.4 handling.
+			mid := len(reply) / 2
+			writeSrvFrame := func(b0 byte, payload []byte) {
+				var f []byte
+				f = append(f, b0)
+				if len(payload) < 126 {
+					f = append(f, byte(len(payload)))
+				} else {
+					f = append(f, 126, byte(len(payload)>>8), byte(len(payload)))
+				}
+				f = append(f, payload...)
+				_, _ = conn.Write(f)
 			}
-			frame = append(frame, reply...)
-			_, _ = conn.Write(frame)
+			writeSrvFrame(0x01, reply[:mid])  // Text, FIN=0
+			writeSrvFrame(0x89, []byte("hi")) // Ping mid-message
+			writeSrvFrame(0x80, reply[mid:])  // Continuation, FIN=1
 		default:
 			http.NotFound(w, r)
 		}
@@ -584,9 +664,9 @@ func TestCDPClientDiscoveryTabsAndEval(t *testing.T) {
 	if err != nil || len(tabs) != 1 || tabs[0].ID != "tab1" {
 		t.Fatalf("Tabs = %+v err=%v", tabs, err)
 	}
-	opened, err := cdp.OpenTab(context.Background(), "https://teknoir.ai")
-	if err != nil || opened.ID != "tab2" {
-		t.Fatalf("OpenTab = %+v err=%v", opened, err)
+	opened, err := cdp.OpenTab(context.Background(), "https://teknoir.ai/search?q=hello world")
+	if err != nil || opened.ID != "tab2" || strings.Contains(opened.URL, "+") {
+		t.Fatalf("OpenTab = %+v err=%v (must not encode space as +)", opened, err)
 	}
 	txt, err := cdp.PageText(context.Background(), "tab1")
 	if err != nil || txt != "hello from page" {

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,6 +51,9 @@ type xi2Monitor struct {
 	humanCh  chan time.Time
 	done     chan struct{}
 	closeOne sync.Once
+	alive    atomic.Bool
+	closing  atomic.Bool
+	logf     func(format string, args ...any)
 
 	mu      sync.RWMutex
 	devices map[uint16]xiDevice
@@ -62,7 +66,7 @@ type xiDevice struct {
 	IsXTEST bool
 }
 
-func startXI2Monitor(display, xauthPath string) (*xi2Monitor, error) {
+func startXI2Monitor(display, xauthPath string, logf func(string, ...any)) (*xi2Monitor, error) {
 	sockPath, dispNum, err := parseUnixDisplay(display)
 	if err != nil {
 		return nil, err
@@ -72,7 +76,7 @@ func startXI2Monitor(display, xauthPath string) (*xi2Monitor, error) {
 		return nil, fmt.Errorf("xi2 dial %s: %w", sockPath, err)
 	}
 	authName, authData := readXAuthority(xauthPath, dispNum)
-	mon, err := startXI2MonitorOnConn(conn, authName, authData)
+	mon, err := startXI2MonitorOnConnWithLog(conn, authName, authData, logf)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -82,6 +86,10 @@ func startXI2Monitor(display, xauthPath string) (*xi2Monitor, error) {
 
 // startXI2MonitorOnConn runs the XI2 handshake and event loop over conn (used in tests with net.Pipe).
 func startXI2MonitorOnConn(conn net.Conn, authName string, authData []byte) (*xi2Monitor, error) {
+	return startXI2MonitorOnConnWithLog(conn, authName, authData, nil)
+}
+
+func startXI2MonitorOnConnWithLog(conn net.Conn, authName string, authData []byte, logf func(string, ...any)) (*xi2Monitor, error) {
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	rootWin, err := x11SetupHandshake(conn, authName, authData)
 	if err != nil {
@@ -103,16 +111,25 @@ func startXI2MonitorOnConn(conn net.Conn, authName string, authData []byte) (*xi
 	}
 	_ = conn.SetDeadline(time.Time{})
 
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
 	m := &xi2Monitor{
 		conn:    conn,
 		majorOp: majorOp,
 		rootWin: rootWin,
 		humanCh: make(chan time.Time, 16),
 		done:    make(chan struct{}),
+		logf:    logf,
 		devices: devs,
 	}
+	m.alive.Store(true)
 	go m.readLoop()
 	return m, nil
+}
+
+func (m *xi2Monitor) Alive() bool {
+	return m != nil && m.alive.Load()
 }
 
 func (m *xi2Monitor) Events() <-chan time.Time {
@@ -128,6 +145,8 @@ func (m *xi2Monitor) Close() error {
 	}
 	var err error
 	m.closeOne.Do(func() {
+		m.closing.Store(true)
+		m.alive.Store(false)
 		err = m.conn.Close()
 		<-m.done
 	})
@@ -160,10 +179,16 @@ func (m *xi2Monitor) isHumanSource(deviceID, sourceID uint16) bool {
 }
 
 func (m *xi2Monitor) readLoop() {
-	defer close(m.done)
+	defer func() {
+		m.alive.Store(false)
+		close(m.done)
+	}()
 	var hdr [32]byte
 	for {
 		if _, err := io.ReadFull(m.conn, hdr[:]); err != nil {
+			if !m.closing.Load() {
+				m.logf("xi2 monitor stopped: %v (human-input yield inactive)", err)
+			}
 			return
 		}
 		pktType := hdr[0] & 0x7f
@@ -172,11 +197,17 @@ func (m *xi2Monitor) readLoop() {
 			extraWords := binary.LittleEndian.Uint32(hdr[4:8])
 			extraBytes := uint64(extraWords) * 4
 			if extraBytes > maxX11PacketBytes {
+				if !m.closing.Load() {
+					m.logf("xi2 monitor stopped: oversized packet %d bytes", extraBytes)
+				}
 				return
 			}
 			if extraBytes > 0 {
 				extra = make([]byte, extraBytes)
 				if _, err := io.ReadFull(m.conn, extra); err != nil {
+					if !m.closing.Load() {
+						m.logf("xi2 monitor stopped reading payload: %v", err)
+					}
 					return
 				}
 			}

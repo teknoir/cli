@@ -102,11 +102,15 @@ type ComputerAction struct {
 }
 
 // ComputerRequest executes an ordered batch of computer toolset member actions (POST /v1/computer).
+// AllowAct is fail-closed: when omitted or false, only look-only actions (screenshot, zoom,
+// cursor_position, wait) are permitted.
 type ComputerRequest struct {
-	Actions  []ComputerAction `json:"actions"`
-	Scale    float64          `json:"scale,omitempty"`
-	AllowAct *bool            `json:"allowAct,omitempty"`
-	Label    string           `json:"label,omitempty"`
+	Actions   []ComputerAction `json:"actions"`
+	Scale     float64          `json:"scale,omitempty"`
+	MaxWidth  int              `json:"maxWidth,omitempty"`
+	AllowAct  *bool            `json:"allowAct,omitempty"`
+	SkipYield bool             `json:"skipYield,omitempty"`
+	Label     string           `json:"label,omitempty"`
 }
 
 // ComputerResult is the per-member outcome in a ComputerResponse, aligned 1:1 with Request.Actions.
@@ -139,18 +143,21 @@ type WindowActionRequest struct {
 	W         int    `json:"w,omitempty"`
 	H         int    `json:"h,omitempty"`
 	Workspace int    `json:"workspace,omitempty"`
+	SkipYield bool   `json:"skipYield,omitempty"`
 }
 
 // OpenRequest opens a URL or .desktop application ID (POST /v1/open).
 type OpenRequest struct {
-	URL string `json:"url,omitempty"`
-	App string `json:"app,omitempty"`
+	URL       string `json:"url,omitempty"`
+	App       string `json:"app,omitempty"`
+	SkipYield bool   `json:"skipYield,omitempty"`
 }
 
 // ClipboardPayload is used by GET/POST /v1/clipboard.
 type ClipboardPayload struct {
 	Text      string `json:"text"`
 	Truncated bool   `json:"truncated,omitempty"`
+	SkipYield bool   `json:"skipYield,omitempty"`
 }
 
 // PeekRequest captures a single window's pixels without raising it when Composite is available.
@@ -177,6 +184,7 @@ type ExecRequest struct {
 	TimeoutSec        int               `json:"timeoutSec,omitempty"`
 	LoginEnv          bool              `json:"loginEnv,omitempty"`
 	CleanOpenCodeAuth bool              `json:"cleanOpenCodeAuth,omitempty"`
+	RespectPrivacy    bool              `json:"respectPrivacy,omitempty"`
 }
 
 // ExecChunk is one NDJSON line streamed by POST /v1/exec.

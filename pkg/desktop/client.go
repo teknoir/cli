@@ -152,7 +152,12 @@ func (c *Client) ReadClipboard(ctx context.Context) (ClipboardPayload, error) {
 
 // WriteClipboard calls POST /v1/clipboard.
 func (c *Client) WriteClipboard(ctx context.Context, text string) error {
-	return c.doJSON(ctx, http.MethodPost, "/v1/clipboard", ClipboardPayload{Text: text}, nil)
+	return c.SetClipboard(ctx, ClipboardPayload{Text: text})
+}
+
+// SetClipboard calls POST /v1/clipboard with full payload options (e.g. SkipYield).
+func (c *Client) SetClipboard(ctx context.Context, payload ClipboardPayload) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/clipboard", payload, nil)
 }
 
 // Peek calls POST /v1/peek.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ type ServerConfig struct {
 	XAuth       string
 	StatusFile  string // default DefaultStatusFile; empty disables status file writes
 	PrivacyFile string // default DefaultPrivacyFile
+	DisableExec bool   // omit /v1/exec (used by ephemeral direct-mode CLI servers)
 	Redact      func(string) string
 	Now         func() time.Time
 	Logf        func(format string, args ...any)
@@ -40,8 +42,10 @@ type Server struct {
 
 	loginEnv loginEnvCache
 
-	// actionMu serializes X11 pointer/keyboard/window batches so concurrent requests never interleave.
+	// actionMu serializes X11 pointer/keyboard/window/peek operations so concurrent requests never interleave.
 	actionMu sync.Mutex
+	// statusMu serializes agent.json atomic writes so a slower tick can never overwrite a newer state.
+	statusMu sync.Mutex
 
 	stateMu        sync.Mutex
 	lastHumanInput time.Time
@@ -50,6 +54,10 @@ type Server struct {
 	since          time.Time
 	lastStatusJSON string
 	activeCancel   context.CancelFunc
+
+	execCtx    context.Context
+	execCancel context.CancelFunc
+	execWG     sync.WaitGroup
 
 	stopCh     chan struct{}
 	stopOnce   sync.Once
@@ -78,6 +86,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		privacyFile = DefaultPrivacyFile
 	}
 
+	execCtx, execCancel := context.WithCancel(context.Background())
 	s := &Server{
 		backend:     cfg.Backend,
 		display:     cfg.Display,
@@ -87,6 +96,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		redact:      redactFn,
 		now:         now,
 		logf:        logf,
+		execCtx:     execCtx,
+		execCancel:  execCancel,
 		stopCh:      make(chan struct{}),
 	}
 	mux := http.NewServeMux()
@@ -97,7 +108,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	mux.HandleFunc("/v1/open", s.handleOpen)
 	mux.HandleFunc("/v1/clipboard", s.handleClipboard)
 	mux.HandleFunc("/v1/peek", s.handlePeek)
-	mux.HandleFunc("/v1/exec", s.handleExec)
+	if !cfg.DisableExec {
+		mux.HandleFunc("/v1/exec", s.handleExec)
+	}
 	mux.HandleFunc("/v1/activity", s.handleActivity)
 
 	s.httpServer = &http.Server{
@@ -149,15 +162,26 @@ func (s *Server) Serve(ln net.Listener) error {
 // Handler returns the Server's http.Handler (useful for httptest in unit tests).
 func (s *Server) Handler() http.Handler { return s.httpServer.Handler }
 
-// Shutdown stops background loops, releases any held X11 inputs, resets agent.json
-// to idle, and gracefully shuts down the HTTP server.
+// Shutdown stops background loops, cancels active exec process groups, releases any held
+// X11 inputs, resets agent.json to idle, and gracefully shuts down the HTTP server.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
+		s.execCancel()
 	})
 	_ = s.backend.ReleaseAll(context.Background())
 	s.setActing(false, "")
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	done := make(chan struct{})
+	go func() {
+		s.execWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	return err
 }
 
 // RecordHumanInput records a human X11 input event timestamp (exported for tests).
@@ -251,6 +275,9 @@ func (s *Server) syncStatusFile() {
 	if s.statusFile == "" {
 		return
 	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+
 	paused := s.isPrivacyPaused()
 	s.stateMu.Lock()
 	st := AgentStatus{
@@ -261,22 +288,21 @@ func (s *Server) syncStatusFile() {
 	if s.acting && !s.since.IsZero() {
 		st.Since = s.since.UTC().Format(time.RFC3339)
 	}
+	s.stateMu.Unlock()
+
 	b, err := json.Marshal(st)
 	if err != nil {
-		s.stateMu.Unlock()
 		return
 	}
 	payload := string(b) + "\n"
 	if payload == s.lastStatusJSON {
-		s.stateMu.Unlock()
+		return
+	}
+	if err := writeFileAtomic(s.statusFile, []byte(payload), 0o644); err != nil {
+		s.logf("desktop: failed writing status file %s: %v", s.statusFile, err)
 		return
 	}
 	s.lastStatusJSON = payload
-	s.stateMu.Unlock()
-
-	if err := writeFileAtomic(s.statusFile, []byte(payload), 0o644); err != nil {
-		s.logf("desktop: failed writing status file %s: %v", s.statusFile, err)
-	}
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
@@ -377,9 +403,11 @@ func (s *Server) handleWindow(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, ErrPrivacyPaused)
 		return
 	}
-	if active, _, _ := s.yieldStatus(); active {
-		writeJSONError(w, http.StatusConflict, ErrYieldCooldown)
-		return
+	if !req.SkipYield {
+		if active, _, _ := s.yieldStatus(); active {
+			writeJSONError(w, http.StatusConflict, ErrYieldCooldown)
+			return
+		}
 	}
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
@@ -406,9 +434,11 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, ErrPrivacyPaused)
 		return
 	}
-	if active, _, _ := s.yieldStatus(); active {
-		writeJSONError(w, http.StatusConflict, ErrYieldCooldown)
-		return
+	if !req.SkipYield {
+		if active, _, _ := s.yieldStatus(); active {
+			writeJSONError(w, http.StatusConflict, ErrYieldCooldown)
+			return
+		}
 	}
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
@@ -449,14 +479,16 @@ func (s *Server) handleClipboard(w http.ResponseWriter, r *http.Request) {
 			Truncated: truncated,
 		})
 	case http.MethodPost:
-		if active, _, _ := s.yieldStatus(); active {
-			writeJSONError(w, http.StatusConflict, ErrYieldCooldown)
-			return
-		}
 		var req ClipboardPayload
 		if err := decodeJSONBody(r.Body, MaxClipboardBytes+4096, &req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if !req.SkipYield {
+			if active, _, _ := s.yieldStatus(); active {
+				writeJSONError(w, http.StatusConflict, ErrYieldCooldown)
+				return
+			}
 		}
 		if len(req.Text) > MaxClipboardBytes {
 			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("clipboard text exceeds %d bytes", MaxClipboardBytes))
@@ -490,8 +522,11 @@ func (s *Server) handlePeek(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "window id is required")
 		return
 	}
+	s.actionMu.Lock()
 	img, win, method, err := s.backend.PeekWindow(r.Context(), req.ID)
+	s.actionMu.Unlock()
 	if err != nil {
+		s.logf("desktop: peek 0x%x failed: %v", req.ID, err)
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -530,7 +565,8 @@ func (s *Server) handleComputer(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "actions must not be empty")
 		return
 	}
-	allowAct := true
+	// Fail-closed: callers must explicitly pass allowAct=true to execute mutating actions.
+	allowAct := false
 	if req.AllowAct != nil {
 		allowAct = *req.AllowAct
 	}
@@ -543,8 +579,9 @@ func (s *Server) handleComputer(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	explicitScale := req.Scale > 0 && req.Scale <= 1.0
 	scale := req.Scale
-	if scale <= 0 || scale > 1.0 {
+	if !explicitScale {
 		scale = info.Scale
 		if scale <= 0 {
 			scale = 1.0
@@ -566,14 +603,18 @@ func (s *Server) handleComputer(w http.ResponseWriter, r *http.Request) {
 			label = summarizeBatchLabel(req.Actions)
 		}
 		batchCtx, batchCancel = context.WithCancel(r.Context())
-		s.stateMu.Lock()
-		s.activeCancel = batchCancel
-		s.stateMu.Unlock()
+		if !req.SkipYield {
+			s.stateMu.Lock()
+			s.activeCancel = batchCancel
+			s.stateMu.Unlock()
+		}
 		s.setActing(true, label)
 		defer func() {
-			s.stateMu.Lock()
-			s.activeCancel = nil
-			s.stateMu.Unlock()
+			if !req.SkipYield {
+				s.stateMu.Lock()
+				s.activeCancel = nil
+				s.stateMu.Unlock()
+			}
 			batchCancel()
 			_ = s.backend.ReleaseAll(context.Background())
 			s.setActing(false, "")
@@ -636,8 +677,8 @@ func (s *Server) handleComputer(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// Yield check BEFORE each acting member (§8.2 & §8.5).
-		if !isLook {
+		// Yield check BEFORE each acting member (§8.2 & §8.5), unless interactive CLI requested skipYield.
+		if !isLook && !req.SkipYield {
 			if yActive, _, lastHuman := s.yieldStatus(); yActive {
 				_ = s.backend.ReleaseAll(context.Background())
 				yielded = true
@@ -656,10 +697,10 @@ func (s *Server) handleComputer(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		res := s.execComputerAction(batchCtx, act, info, scale)
-		// If human input arrived mid-action (cancelling batchCtx while r.Context() is still live),
-		// report the exact yield abort text and stop the batch.
-		if !isLook && r.Context().Err() == nil && batchCtx.Err() != nil {
+		res := s.execComputerAction(batchCtx, act, info, scale, explicitScale, req.MaxWidth)
+		// If human input arrived mid-action (cancelling batchCtx while r.Context() is still live)
+		// on ANY member of an acting batch (including wait), report the exact §8.5 abort text.
+		if hasAct && !req.SkipYield && r.Context().Err() == nil && batchCtx.Err() != nil {
 			_ = s.backend.ReleaseAll(context.Background())
 			yielded = true
 			failed = true
@@ -701,7 +742,7 @@ type computerInput struct {
 	Amount          int     `json:"amount,omitempty"`
 }
 
-func (s *Server) execComputerAction(ctx context.Context, act ComputerAction, info Info, scale float64) ComputerResult {
+func (s *Server) execComputerAction(ctx context.Context, act ComputerAction, info Info, scale float64, explicitScale bool, maxWidth int) ComputerResult {
 	var in computerInput
 	if len(act.Input) > 0 && string(act.Input) != "null" {
 		if err := json.Unmarshal(act.Input, &in); err != nil {
@@ -755,7 +796,16 @@ func (s *Server) execComputerAction(ctx context.Context, act ComputerAction, inf
 		if err != nil {
 			return ComputerResult{Name: act.Name, OK: false, Error: err.Error()}
 		}
-		scaled, actualScale := ScaleImage(img, MaxScreenshotWidth)
+		var scaled image.Image
+		var actualScale float64
+		switch {
+		case maxWidth > 0:
+			scaled, actualScale = ScaleImage(img, maxWidth)
+		case explicitScale:
+			scaled, actualScale = ScaleImageToFactor(img, scale)
+		default:
+			scaled, actualScale = ScaleImage(img, MaxScreenshotWidth)
+		}
 		b64, mt, w, h, err := EncodeScreenshotBase64(scaled)
 		if err != nil {
 			return ComputerResult{Name: act.Name, OK: false, Error: err.Error()}
@@ -779,13 +829,17 @@ func (s *Server) execComputerAction(ctx context.Context, act ComputerAction, inf
 		if err != nil {
 			return ComputerResult{Name: act.Name, OK: false, Error: err.Error()}
 		}
-		x0, y0 := MapCoord(in.Region[0], in.Region[1], scale, info.Width, info.Height)
-		x1, y1 := MapCoord(in.Region[2], in.Region[3], scale, info.Width, info.Height)
+		x0, y0 := MapCropCoord(in.Region[0], in.Region[1], scale, info.Width, info.Height)
+		x1, y1 := MapCropCoord(in.Region[2], in.Region[3], scale, info.Width, info.Height)
 		crop, err := CropImage(img, x0, y0, x1, y1)
 		if err != nil {
 			return ComputerResult{Name: act.Name, OK: false, Error: err.Error()}
 		}
-		scaled, _ := ScaleImage(crop, MaxScreenshotWidth)
+		zoomMaxW := MaxScreenshotWidth
+		if maxWidth > 0 {
+			zoomMaxW = maxWidth
+		}
+		scaled, _ := ScaleImage(crop, zoomMaxW)
 		b64, mt, w, h, err := EncodeScreenshotBase64(scaled)
 		if err != nil {
 			return ComputerResult{Name: act.Name, OK: false, Error: err.Error()}

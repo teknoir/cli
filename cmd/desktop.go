@@ -38,8 +38,23 @@ func defaultPrivacyFile() string {
 	return desktop.DefaultPrivacyFile
 }
 
+// inProcessRoundTripper dispatches HTTP requests directly to an http.Handler in memory
+// without opening any TCP port or socket (Blocker 1 fix for direct-mode CLI).
+type inProcessRoundTripper struct {
+	handler http.Handler
+}
+
+func (rt inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	rt.handler.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
 // openDesktopClient returns a desktop.Client backed by the live desk-agent socket when
-// present, or an ephemeral in-process desk-agent server over direct X11 otherwise.
+// present, or an in-memory desk-agent handler over direct X11 otherwise (zero TCP ports,
+// and /v1/exec disabled).
 func openDesktopClient(sockPath, display, xauth string) (*desktop.Client, func(), error) {
 	if sock := strings.TrimSpace(sockPath); sock != "" && desktop.SocketExists(sock) {
 		return desktop.NewClient(sock), func() {}, nil
@@ -58,24 +73,29 @@ func openDesktopClient(sockPath, display, xauth string) (*desktop.Client, func()
 		XAuth:       xauth,
 		StatusFile:  "",
 		PrivacyFile: defaultPrivacyFile(),
+		DisableExec: true,
 		Redact:      redact.Text,
 	})
 	if err != nil {
 		_ = b.Close()
 		return nil, nil, err
 	}
-	ts := httptest.NewServer(srv.Handler())
 	client := &desktop.Client{
-		BaseURL:    ts.URL,
-		HTTPClient: ts.Client(),
+		BaseURL:    "http://desktop.inproc",
+		HTTPClient: &http.Client{Transport: inProcessRoundTripper{handler: srv.Handler()}},
 	}
 	cleanup := func() {
-		ts.Close()
 		_ = srv.Shutdown(context.Background())
 		_ = b.Close()
 	}
 	return client, cleanup, nil
 }
+
+func boolPtr(v bool) *bool { return &v }
+
+// cliSkipYield returns true for interactive human invocations outside council turns so
+// typing `tnctl desktop click` in the desktop terminal is not blocked by the user's own Enter key.
+func cliSkipYield() bool { return !inCouncilTurn() }
 
 func newDesktopCmd() *cobra.Command {
 	var sockPath string
@@ -138,9 +158,11 @@ func newDesktopServeCmd(sockPath, display, xauth *string) *cobra.Command {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "desktop: "+format+"\n", args...)
 			}
 			b, err := desktop.NewX11Backend(desktop.X11Config{
-				Display: *display,
-				XAuth:   *xauth,
-				Version: Version,
+				Display:        *display,
+				XAuth:          *xauth,
+				Version:        Version,
+				EagerComposite: true,
+				Logf:           logf,
 			})
 			if err != nil {
 				return err
@@ -335,8 +357,9 @@ func newDesktopScreenshotCmd(getClient func() (*desktop.Client, func(), error)) 
 					"region": []int{rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]},
 				})
 				resp, err := c.Computer(cmd.Context(), desktop.ComputerRequest{
-					Scale:   1.0,
-					Actions: []desktop.ComputerAction{{Name: "zoom", Input: rawIn}},
+					Scale:    1.0,
+					MaxWidth: maxWidth,
+					Actions:  []desktop.ComputerAction{{Name: "zoom", Input: rawIn}},
 				})
 				if err != nil {
 					return err
@@ -349,7 +372,8 @@ func newDesktopScreenshotCmd(getClient func() (*desktop.Client, func(), error)) 
 
 			default:
 				resp, err := c.Computer(cmd.Context(), desktop.ComputerRequest{
-					Actions: []desktop.ComputerAction{{Name: "screenshot"}},
+					MaxWidth: maxWidth,
+					Actions:  []desktop.ComputerAction{{Name: "screenshot"}},
 				})
 				if err != nil {
 					return err
@@ -468,8 +492,10 @@ func newDesktopClickCmd(getClient func() (*desktop.Client, func(), error)) *cobr
 
 			rawIn, _ := json.Marshal(map[string]any{"coordinate": []int{x, y}})
 			resp, err := c.Computer(cmd.Context(), desktop.ComputerRequest{
-				Scale:   1.0,
-				Actions: []desktop.ComputerAction{{Name: action, Input: rawIn}},
+				Scale:     1.0,
+				AllowAct:  boolPtr(true),
+				SkipYield: cliSkipYield(),
+				Actions:   []desktop.ComputerAction{{Name: action, Input: rawIn}},
 			})
 			if err != nil {
 				return err
@@ -501,7 +527,9 @@ func newDesktopTypeCmd(getClient func() (*desktop.Client, func(), error)) *cobra
 			defer done()
 			rawIn, _ := json.Marshal(map[string]any{"text": args[0]})
 			resp, err := c.Computer(cmd.Context(), desktop.ComputerRequest{
-				Actions: []desktop.ComputerAction{{Name: "type", Input: rawIn}},
+				AllowAct:  boolPtr(true),
+				SkipYield: cliSkipYield(),
+				Actions:   []desktop.ComputerAction{{Name: "type", Input: rawIn}},
 			})
 			if err != nil {
 				return err
@@ -528,7 +556,9 @@ func newDesktopKeyCmd(getClient func() (*desktop.Client, func(), error)) *cobra.
 			defer done()
 			rawIn, _ := json.Marshal(map[string]any{"text": args[0]})
 			resp, err := c.Computer(cmd.Context(), desktop.ComputerRequest{
-				Actions: []desktop.ComputerAction{{Name: "key", Input: rawIn}},
+				AllowAct:  boolPtr(true),
+				SkipYield: cliSkipYield(),
+				Actions:   []desktop.ComputerAction{{Name: "key", Input: rawIn}},
 			})
 			if err != nil {
 				return err
@@ -575,8 +605,10 @@ func newDesktopScrollCmd(getClient func() (*desktop.Client, func(), error)) *cob
 			defer done()
 			rawIn, _ := json.Marshal(payload)
 			resp, err := c.Computer(cmd.Context(), desktop.ComputerRequest{
-				Scale:   1.0,
-				Actions: []desktop.ComputerAction{{Name: "scroll", Input: rawIn}},
+				Scale:     1.0,
+				AllowAct:  boolPtr(true),
+				SkipYield: cliSkipYield(),
+				Actions:   []desktop.ComputerAction{{Name: "scroll", Input: rawIn}},
 			})
 			if err != nil {
 				return err
@@ -617,8 +649,10 @@ func newDesktopDragCmd(getClient func() (*desktop.Client, func(), error)) *cobra
 				"coordinate":       []int{nums[2], nums[3]},
 			})
 			resp, err := c.Computer(cmd.Context(), desktop.ComputerRequest{
-				Scale:   1.0,
-				Actions: []desktop.ComputerAction{{Name: "left_click_drag", Input: rawIn}},
+				Scale:     1.0,
+				AllowAct:  boolPtr(true),
+				SkipYield: cliSkipYield(),
+				Actions:   []desktop.ComputerAction{{Name: "left_click_drag", Input: rawIn}},
 			})
 			if err != nil {
 				return err
@@ -643,7 +677,7 @@ func newDesktopWindowCmd(getClient func() (*desktop.Client, func(), error)) *cob
 				return err
 			}
 			action := strings.ToLower(strings.TrimSpace(args[1]))
-			req := desktop.WindowActionRequest{ID: id, Action: action}
+			req := desktop.WindowActionRequest{ID: id, Action: action, SkipYield: cliSkipYield()}
 			switch action {
 			case "move":
 				if len(args) != 4 {
@@ -699,8 +733,8 @@ func newDesktopOpenCmd(getClient func() (*desktop.Client, func(), error)) *cobra
 			}
 			defer done()
 			target := strings.TrimSpace(args[0])
-			var req desktop.OpenRequest
-			if !asApp && (strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "file://") || strings.HasPrefix(target, "about:")) {
+			req := desktop.OpenRequest{SkipYield: cliSkipYield()}
+			if !asApp && (strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "about:")) {
 				req.URL = target
 			} else {
 				req.App = target
@@ -761,7 +795,10 @@ func newDesktopClipboardCmd(getClient func() (*desktop.Client, func(), error)) *
 					return err
 				}
 				defer done()
-				return c.WriteClipboard(cmd.Context(), text)
+				return c.SetClipboard(cmd.Context(), desktop.ClipboardPayload{
+					Text:      text,
+					SkipYield: cliSkipYield(),
+				})
 			},
 		},
 	)

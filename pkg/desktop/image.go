@@ -46,6 +46,40 @@ func MapCoord(x, y int, scale float64, nativeW, nativeH int) (int, int) {
 	return nx, ny
 }
 
+// MapCropCoord maps a scaled crop rectangle bound into native [0, nativeMax]
+// inclusive so crops reaching the right/bottom edge keep the last pixel column/row.
+func MapCropCoord(x, y int, scale float64, nativeW, nativeH int) (int, int) {
+	if scale <= 0 || scale >= 1.0 {
+		nx, ny := x, y
+		if nativeW > 0 {
+			nx = min(max(nx, 0), nativeW)
+		}
+		if nativeH > 0 {
+			ny = min(max(ny, 0), nativeH)
+		}
+		return nx, ny
+	}
+	nx := int(math.Round(float64(x) / scale))
+	ny := int(math.Round(float64(y) / scale))
+	if nativeW > 0 {
+		nx = min(max(nx, 0), nativeW)
+	}
+	if nativeH > 0 {
+		ny = min(max(ny, 0), nativeH)
+	}
+	return nx, ny
+}
+
+// ScaleImageToFactor scales src by an explicit factor in (0, 1]. If factor >= 1, src is returned unchanged.
+func ScaleImageToFactor(src image.Image, factor float64) (image.Image, float64) {
+	if factor <= 0 || factor >= 1.0 {
+		return src, 1.0
+	}
+	b := src.Bounds()
+	targetW := max(int(math.Round(float64(b.Dx())*factor)), 1)
+	return ScaleImage(src, targetW)
+}
+
 // ScaleImage downscales src to fit within maxWidth using bilinear interpolation.
 // If src already fits, src is returned unchanged with scale=1.0.
 func ScaleImage(src image.Image, maxWidth int) (dst image.Image, scale float64) {
