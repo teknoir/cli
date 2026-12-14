@@ -414,7 +414,7 @@ func TestK3sAppsSkillMatchesSharedDesktop(t *testing.T) {
 			t.Errorf("skills/teknoir-k3s-apps/SKILL.md contains stale text %q", banned)
 		}
 	}
-	for _, want := range []string{"docker.io/local/", "teknoirbot-build", "teknoirbot-mqtt-relay", "Chromium"} {
+	for _, want := range []string{"teknoir.local/", "imagePullPolicy: Never", "teknoirbot-build", "teknoirbot-mqtt-relay", "Chromium"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("skills/teknoir-k3s-apps/SKILL.md missing expected shared-desktop guidance %q", want)
 		}

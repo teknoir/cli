@@ -37,11 +37,10 @@ func TestChangeAskedAndFollowUpIntent(t *testing.T) {
 		"Let the codre rebuild it",
 		"Please redeploy vision-map",
 		"Rewrite the parser in Go",
-		"Switch to KITTI GPS instead",
 		"Replace the static coordinates",
 		"Modify the dashboard",
-		"Have the coder check this",
 		"Restart vision-map",
+		"Delete the old deployment",
 	} {
 		if !changeAsked(p) {
 			t.Errorf("changeAsked(%q) = false, want true", p)
@@ -52,6 +51,9 @@ func TestChangeAskedAndFollowUpIntent(t *testing.T) {
 		"and r3?",
 		"what topics is kitti publishing?",
 		"show me the pods in apps",
+		"Why did the stream drop?",
+		"Is the switch down?",
+		"What is the coder doing?",
 	} {
 		if changeAsked(p) {
 			t.Errorf("changeAsked(%q) = true, want false", p)
@@ -89,6 +91,28 @@ func TestChangeAskedAndFollowUpIntent(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "same author says Option 1 after offer",
+			work: &hub.WorkTurn{
+				Prompt: "Option 1",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "Check vision-map GPS", Final: "Want Option 1 or Option 2?", Author: &me},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "same author says Switch to KITTI GPS",
+			work: &hub.WorkTurn{
+				Prompt: "Switch to KITTI GPS",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "Check vision-map GPS", Final: "Static GPS right now.", Author: &me},
+				},
+			},
+			want: true,
+		},
+		{
 			name: "different author cannot approve with Yes go ahead",
 			work: &hub.WorkTurn{
 				Prompt: "Yes, go ahead",
@@ -100,15 +124,81 @@ func TestChangeAskedAndFollowUpIntent(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "same author clarifies prior change request",
+			name: "OK followed by diagnostic question is refused",
 			work: &hub.WorkTurn{
-				Prompt: "Port 8080 with dark theme",
+				Prompt: "OK, and what about r3?",
 				Author: me,
 				History: []hub.History{
-					{Prompt: "Build a GPS map app", Final: "Which port and theme?", Author: &me},
+					{Prompt: "why is r2 degraded?", Final: "High CPU", Author: &me},
 				},
 			},
-			want: true,
+			want: false,
+		},
+		{
+			name: "Okay why question is refused",
+			work: &hub.WorkTurn{
+				Prompt: "Okay why is r3 slow?",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "why is r2 degraded?", Final: "Want me to check r3?", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "Sure but why question is refused",
+			work: &hub.WorkTurn{
+				Prompt: "Sure, but why did it fail?",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "why is r2 degraded?", Final: "Want me to rebuild it?", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "Use of GPU question is refused",
+			work: &hub.WorkTurn{
+				Prompt: "Use of GPU on r2?",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "check r2", Final: "CPU is fine.", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "Yesterday statement does not match yes",
+			work: &hub.WorkTurn{
+				Prompt: "Yesterday r2 was fine",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "why is r2 degraded?", Final: "High CPU. Want me to investigate?", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "Thanks observation after prior change turn is refused",
+			work: &hub.WorkTurn{
+				Prompt: "Thanks, r2 seems slow now",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "Build a GPS map app", Final: "Deployed!", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "bare OK without prior offer or change ask is refused",
+			work: &hub.WorkTurn{
+				Prompt: "OK",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "why is r2 degraded?", Final: "High CPU.", Author: &me},
+				},
+			},
+			want: false,
 		},
 		{
 			name: "read-only diagnostic question after prior change request is still refused",
@@ -143,7 +233,7 @@ func TestChangeAskedAndFollowUpIntent(t *testing.T) {
 	}
 }
 
-func TestCoderGetsSameAuthorHistoryOnlyAfterToolData(t *testing.T) {
+func TestCoderGetsSameAuthorHistoryAndDropsOtherAuthorsAndCaptainNotes(t *testing.T) {
 	me := hub.Author{Email: "anders@teknoir.ai", DisplayName: "Anders"}
 	other := hub.Author{Email: "other@teknoir.ai", DisplayName: "Other"}
 	work := newWork(kindAsk, "", "Use the kitti metrics GPS instead")

@@ -887,6 +887,15 @@ env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE TEKNOIRBOT_NAMESPACE=teknoir-demo \
   --topic '/devices/+/state/#' > /dev/null 2> "$work/sse-relay-bad.err"
 check_eq "relay --sse --relay: rejects non-relay http host" 2 "$?"
 
+# Explicit --api is never silently overridden by TEKNOIRBOT_MQTT_RELAY env var.
+: > "$work/auth"
+start_server ok
+PYTHONPATH="$work/nopaho" TEKNOIRBOT_MQTT_RELAY="http://127.0.0.1:1/unused" TEKNOIRBOT_NAMESPACE=teknoir-demo \
+  timeout 3 "$PYTHON" "$relay" --sse --dry-run --api "$api" --key-file "$work/sse-key" \
+  --topic '/devices/+/state/#' > /dev/null 2>&1
+stop_server
+check_eq "relay --sse: explicit --api wins over TEKNOIRBOT_MQTT_RELAY env" "Bearer sse-fixture-key" "$(cat "$work/auth")"
+
 # ---------------------------------------------------------------- mqtt-relay.py: broker
 
 for variant in v2 v1; do
@@ -1106,18 +1115,18 @@ check_eq "build: no BUILDKIT_HOST exits 2" 2 "$?"
 out="$(BUILDCTL_WORKER=containerd "$build" "$work/ctx" hello --tag c-tag 2>"$work/build-c.err")"
 rc=$?
 check_eq "build containerd auto: exits 0" 0 "$rc"
-check_eq "build containerd auto: prints docker.io/local image" "image: docker.io/local/hello:c-tag" \
+check_eq "build containerd auto: prints teknoir.local image" "image: teknoir.local/hello:c-tag" \
   "$(printf '%s\n' "$out" | tail -n 1)"
 output_arg="$(awk '/^--output$/ { getline; print; exit }' "$BUILDCTL_LOG")"
 check_eq "build containerd auto: unpacks straight into containerd" \
-  "type=image,name=docker.io/local/hello:c-tag,unpack=true" "$output_arg"
+  "type=image,name=teknoir.local/hello:c-tag,unpack=true" "$output_arg"
 
 # containerd mode: explicit via TEKNOIRBOT_BUILD_MODE=containerd (zero probe)
 : > "$BUILDCTL_LOG"
 out="$(TEKNOIRBOT_BUILD_MODE=containerd "$build" "$work/ctx" hello --tag env-tag 2>/dev/null)"
 rc=$?
 check_eq "build containerd env: exits 0" 0 "$rc"
-check_eq "build containerd env: prints docker.io/local image" "image: docker.io/local/hello:env-tag" \
+check_eq "build containerd env: prints teknoir.local image" "image: teknoir.local/hello:env-tag" \
   "$(printf '%s\n' "$out" | tail -n 1)"
 
 export HOME="$orig_home"

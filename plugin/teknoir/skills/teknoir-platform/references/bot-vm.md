@@ -95,9 +95,9 @@ and what happens there is rebuilt when the bot's computer is reset.
 
 The builder and how images reach k3s are covered in the `teknoir-k3s-apps` skill: read it before
 your first build. `buildctl` talks to `BUILDKIT_HOST`; on shared-desktop bots `buildkitd` uses
-k3s's containerd worker (`k8s.io`) and unpacks `docker.io/local/<app>:<tag>` directly into k3s
-(on legacy two-pod bots it pushes to the local registry and k3s pulls `localhost:5000/<app>:<tag>`).
-Never use `:latest`.
+k3s's containerd worker (`k8s.io`) and unpacks `teknoir.local/<app>:<tag>` directly into k3s
+(deploy with `imagePullPolicy: Never`; on legacy two-pod bots it pushes to the local registry and
+k3s pulls `localhost:5000/<app>:<tag>`). Never use `:latest`.
 
 The computer has a local MQTT broker with no authentication, at `mqtt.kube-system:1883`. TOE
 republishes what apps publish there under `toe/events/<stream>` and `toe/state/<stream>` to the

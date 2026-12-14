@@ -51,6 +51,8 @@ type MQTTServer struct {
 	upstreamPath string
 	streamClient *http.Client
 	logf         func(format string, args ...any)
+	baseCtx      context.Context
+	cancelBase   context.CancelFunc
 	httpServer   *http.Server
 }
 
@@ -82,6 +84,7 @@ func NewMQTT(cfg MQTTConfig) (*MQTTServer, error) {
 		cp.CheckRedirect = hostagent.NoRedirect
 		sc = &cp
 	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
 	s := &MQTTServer{
 		apiBase:      apiBase,
 		keyFile:      keyFile,
@@ -90,9 +93,12 @@ func NewMQTT(cfg MQTTConfig) (*MQTTServer, error) {
 		upstreamPath: "/fleet/" + ns + "/mqtt/stream",
 		streamClient: sc,
 		logf:         logf,
+		baseCtx:      baseCtx,
+		cancelBase:   cancelBase,
 	}
 	s.httpServer = &http.Server{
 		Handler:           s,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -108,9 +114,15 @@ func (s *MQTTServer) Serve(ln net.Listener) error {
 	return err
 }
 
-// Shutdown gracefully closes the MQTT relay listener and active handlers.
+// Shutdown cancels active upstream SSE streams and gracefully closes the listener.
+// If Shutdown hits ctx's deadline, Close forces remaining connections shut.
 func (s *MQTTServer) Shutdown(ctx context.Context) error {
-	return s.httpServer.Shutdown(ctx)
+	s.cancelBase()
+	err := s.httpServer.Shutdown(ctx)
+	if err != nil {
+		_ = s.httpServer.Close()
+	}
+	return err
 }
 
 // ServeHTTP enforces the single read-only MQTT stream route, validates topic parameters, strips all
@@ -154,7 +166,11 @@ func (s *MQTTServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		encoded.Add("topic", topic)
 	}
 	target := s.apiBase + s.upstreamPath + "?" + encoded.Encode()
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+	reqCtx, cancelReq := context.WithCancel(r.Context())
+	defer cancelReq()
+	stopCancel := context.AfterFunc(s.baseCtx, cancelReq)
+	defer stopCancel()
+	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
 	if err != nil {
 		writeMQTTJSONError(w, http.StatusBadGateway, "upstream_error", "Failed to build upstream request.")
 		s.logf("mqtt-relay: GET build_error status=%d", http.StatusBadGateway)

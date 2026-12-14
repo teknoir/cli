@@ -1,6 +1,6 @@
 # A Deployment for the apps namespace of a TeknoirBot's computer.
 # Replace <app> (the name of the app, a DNS label) and <image> (the line `teknoirbot-build`
-# printed last, e.g. docker.io/local/<app>:<tag> on shared-desktop bots or
+# printed last, e.g. teknoir.local/<app>:<tag> on shared-desktop bots or
 # localhost:5000/<app>:<tag> on legacy bots). Apply it with:
 #   kubectl apply -f deployment.yaml -n apps
 #
@@ -36,9 +36,10 @@ spec:
       containers:
         - name: <app>
           image: <image>
-          # Use IfNotPresent (or Never for docker.io/local/... containerd builds) paired with a new
-          # tag per build: reusing a tag keeps running the old image.
-          imagePullPolicy: IfNotPresent
+          # Use Never for direct k3s containerd builds (teknoir.local/<app>:<tag>) so k3s never
+          # tries an external pull (use IfNotPresent for legacy localhost:5000/<app>:<tag> builds).
+          # Always pair with a new tag per build: reusing a tag keeps running the old image.
+          imagePullPolicy: Never
           ports:
             - name: http
               containerPort: 8080

@@ -44,7 +44,7 @@ summaries/findings as bounded data:
   metric names or configs; Coder receives Fleet's findings as reference data and builds/deploys the
   app in `apps`.
 - **Build then visually verify (`stage 1: coder` -> `stage 2: operator`):** Coder builds the image
-  directly into k3s containerd (`teknoirbot-build` -> `docker.io/local/<app>:<tag>`), deploys to
+  directly into k3s containerd (`teknoirbot-build` -> `teknoir.local/<app>:<tag>`), deploys to
   `apps`, verifies with `curl`, and reports the exact `http://<app>.apps.svc.cluster.local:<port>/`
   URL in its final summary; Operator opens that URL in Chromium with `desktop_open` and takes a
   screenshot to confirm it renders cleanly.

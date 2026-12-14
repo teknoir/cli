@@ -867,16 +867,19 @@ func answeredToolData(blocks []toolUse, overrides map[string]error) bool {
 }
 
 // personAskedForChange reports whether the person asking this turn requested code or a change.
-// It checks the current prompt first, then allows a natural follow-up by the same author (for
-// example answering Captain's offer with "Use the kitti metrics GPS instead" or "Yes, go ahead",
-// or clarifying a change request from their immediately preceding turn). Prompts by other authors
-// and pure diagnostic questions are never treated as change requests.
+// It checks the current prompt first, then allows a bare affirmation ("Yes, go ahead", "Option 1")
+// or an explicit imperative follow-up ("Use X instead", "Switch to X", "Let the coder ...") by the
+// same author in a multi-turn conversation. Diagnostic questions, trailing questions ("OK, and
+// what about r3?"), and prompts by other authors never pass.
 func personAskedForChange(w *hub.WorkTurn) bool {
 	if w == nil {
 		return false
 	}
 	if changeAsked(w.Prompt) {
 		return true
+	}
+	if strings.Contains(w.Prompt, "?") {
+		return false
 	}
 	for i := len(w.History) - 1; i >= 0; i-- {
 		h := w.History[i]
@@ -889,7 +892,7 @@ func personAskedForChange(w *hub.WorkTurn) bool {
 		if followUpDirectiveRe.MatchString(w.Prompt) {
 			return true
 		}
-		if changeAsked(h.Prompt) && !readOnlyQuestionRe.MatchString(w.Prompt) {
+		if followUpAffirmRe.MatchString(w.Prompt) && (changeAsked(h.Prompt) || strings.Contains(h.Final, "?")) {
 			return true
 		}
 		return false
@@ -1657,14 +1660,14 @@ func (t *turn) workPhase(workCtx context.Context, level string, facts json.RawMe
 		if len(batch) == 0 {
 			continue
 		}
-		if len(prior) > 0 && workCtx.Err() != nil {
+		if workCtx.Err() != nil {
 			if o, stopped := t.stopped(workCtx); stopped {
 				return nil, &o
 			}
 			if t.whyOf(workCtx) == whyTime {
 				t.emitBudget("time")
-				break
 			}
+			break
 		}
 
 		// Freeze a read-only view of earlier-stage results for this stage's goroutines.

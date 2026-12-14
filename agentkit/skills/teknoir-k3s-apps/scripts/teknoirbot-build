@@ -4,7 +4,7 @@
 # The build runs on the bot's builder (buildkitd in the guest namespace teknoir-build), reached
 # with buildctl and BUILDKIT_HOST:
 #   - containerd mode (default on shared-desktop bots): buildkitd uses k3s's containerd worker
-#     (namespace k8s.io) and unpacks the image straight into k3s as docker.io/local/<app>:<tag>.
+#     (namespace k8s.io) and unpacks the image straight into k3s as teknoir.local/<app>:<tag>.
 #   - registry mode (legacy two-pod bots): buildkitd pushes to the in-VM registry and k3s pulls
 #     the image as localhost:5000/<app>:<tag>.
 set -euo pipefail
@@ -30,8 +30,8 @@ Options:
   -h, --help      print this help
 
 In containerd mode (shared-desktop bots), the image is unpacked directly into k3s's containerd
-(k8s.io) and printed as docker.io/local/<app>:<tag> (deploy with imagePullPolicy: Never or
-IfNotPresent). In registry mode (legacy bots), it is pushed to
+(k8s.io) and printed as teknoir.local/<app>:<tag> (deploy with imagePullPolicy: Never; the
+.local host never resolves to Docker Hub). In registry mode (legacy bots), it is pushed to
 registry.teknoir-build.svc.cluster.local:5000/<app>:<tag> and printed as
 localhost:5000/<app>:<tag>.
 EOF
@@ -161,9 +161,9 @@ if [ "$mode" = "containerd" ]; then
     --local "context=$context" \
     --local "dockerfile=$(dirname "$dockerfile")" \
     --opt "filename=$(basename "$dockerfile")" \
-    --output "type=image,name=docker.io/local/$app:$tag,unpack=true"
+    --output "type=image,name=teknoir.local/$app:$tag,unpack=true"
 
-  echo "image: docker.io/local/$app:$tag"
+  echo "image: teknoir.local/$app:$tag"
 else
   "$BUILDCTL" --addr "$BUILDKIT_HOST" build \
     --frontend dockerfile.v0 \

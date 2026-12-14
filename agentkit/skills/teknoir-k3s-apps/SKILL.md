@@ -41,9 +41,9 @@ the person's terminals). Do not use `run_host` to build or deploy apps: the bare
   desktop terminal).
 - **Direct K3s image streaming (shared-desktop bots):** `buildkitd` runs with k3s's containerd
   worker (`namespace = k8s.io`), so `scripts/teknoirbot-build` streams and unpacks your image
-  **straight into k3s's local containerd image store** as `docker.io/local/<app>:<tag>` — no local
-  registry push/pull hop and no double image storage. Deploy with `image: docker.io/local/<app>:<tag>`
-  and `imagePullPolicy: Never` (or `IfNotPresent`).
+  **straight into k3s's local containerd image store** as `teknoir.local/<app>:<tag>` — no local
+  registry push/pull hop, no double image storage, and `.local` never falls back to Docker Hub.
+  Deploy with `image: teknoir.local/<app>:<tag>` and `imagePullPolicy: Never`.
 - **Legacy two-pod bots:** `scripts/teknoirbot-build` auto-detects an OCI worker and falls back to
   pushing to `registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>` and printing
   `localhost:5000/<app>:<tag>`. Always use the exact `image: ...` line `scripts/teknoirbot-build`
@@ -57,7 +57,7 @@ scripts/teknoirbot-build ./app hello --tag 20261109-1200 --file app/Dockerfile.p
 ```
 
 It prints, as its last line, the exact image reference to put in the Deployment:
-`image: docker.io/local/<app>:<tag>` on shared-desktop bots (or `image: localhost:5000/<app>:<tag>`
+`image: teknoir.local/<app>:<tag>` on shared-desktop bots (or `image: localhost:5000/<app>:<tag>`
 on legacy two-pod bots).
 
 - **A new tag for every build.** Deployments use `imagePullPolicy: Never` or `IfNotPresent`; with a
@@ -77,7 +77,7 @@ on legacy two-pod bots).
   `CMD` to replace. Copy it as `Dockerfile` next to your code.
 
 Under the hood on shared-desktop bots, `scripts/teknoirbot-build` runs:
-`buildctl --addr "$BUILDKIT_HOST" build --frontend dockerfile.v0 --progress plain --local context=<dir> --local dockerfile=<dir> --opt filename=Dockerfile --output type=image,name=docker.io/local/<app>:<tag>,unpack=true`
+`buildctl --addr "$BUILDKIT_HOST" build --frontend dockerfile.v0 --progress plain --local context=<dir> --local dockerfile=<dir> --opt filename=Dockerfile --output type=image,name=teknoir.local/<app>:<tag>,unpack=true`
 (and on legacy two-pod bots it pushes to `registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>`).
 
 ## Deploy
@@ -194,8 +194,8 @@ of at most `10m`).
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `ImagePullBackOff` or `ErrImageNeverPull` on `docker.io/local/<app>:<tag>` | image name/tag mismatch or not built with `unpack=true` | build with `scripts/teknoirbot-build` and use the exact `image:` line it prints |
-| `ImagePullBackOff`, `lookup registry.teknoir-build.svc.cluster.local: no such host` | the legacy registry Service name in the image | use the `image:` line `scripts/teknoirbot-build` printed (`docker.io/local/<app>:<tag>` on shared-desktop bots, `localhost:5000/<app>:<tag>` on legacy bots) |
+| `ErrImageNeverPull` or `ImagePullBackOff` on `teknoir.local/<app>:<tag>` | image tag missing, kubelet GC'd an unused image, or not built with `unpack=true` | rebuild with `scripts/teknoirbot-build` and use `imagePullPolicy: Never` with the exact `image:` line it prints |
+| `ImagePullBackOff`, `lookup registry.teknoir-build.svc.cluster.local: no such host` | the legacy registry Service name in the image | use the `image:` line `scripts/teknoirbot-build` printed (`teknoir.local/<app>:<tag>` on shared-desktop bots, `localhost:5000/<app>:<tag>` on legacy bots) |
 | The pod runs the old code, no error | a reused tag with `Never` or `IfNotPresent` | build a new tag and set it in the Deployment (`kubectl set image deploy/<app> <app>=<new-image> -n apps`) |
 | `dial tcp 10.53.x.x:1234: connect: connection refused` | building from a pod in `apps`, which may not reach the builder | build from the shared desktop container (Coder, `run_desktop`, or a desktop terminal) |
 | `#2 ERROR: mkdir /.docker: permission denied` | `HOME` unset or unwritable | let `scripts/teknoirbot-build` set `DOCKER_CONFIG`, or use a writable `HOME` |

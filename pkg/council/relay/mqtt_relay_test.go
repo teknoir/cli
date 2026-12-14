@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func newTestMQTTRelay(t *testing.T, ns string, upstreamHandler http.HandlerFunc) (*httptest.Server, *MQTTServer, *[]string, *sync.Mutex) {
@@ -162,11 +164,64 @@ func TestNewMQTTValidation(t *testing.T) {
 	}
 }
 
-func TestMQTTRelayShutdown(t *testing.T) {
-	_, srv, _, _ := newTestMQTTRelay(t, "teknoir-demo", func(w http.ResponseWriter, r *http.Request) {
+func TestMQTTRelayShutdownCancelsActiveStream(t *testing.T) {
+	started := make(chan struct{})
+	upstreamDone := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			_, _ = io.WriteString(w, ": open\n\n")
+			fl.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+		close(upstreamDone)
+	}))
+	defer up.Close()
+
+	keyPath := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyPath, []byte("tb_key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewMQTT(MQTTConfig{
+		APIBase:   up.URL + "/api/device/bot/v1",
+		KeyFile:   keyPath,
+		Namespace: "teknoir-demo",
 	})
-	if err := srv.Shutdown(context.Background()); err != nil {
-		t.Errorf("Shutdown: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+ln.Addr().String()+"/v1/fleet/teknoir-demo/mqtt/stream?topic=/devices/%2B/state/%23", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET stream status=%d body=%s", resp.StatusCode, body)
+	}
+	<-started
+
+	start := time.Now()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Shutdown blocked for %v, want fast cancellation", elapsed)
+	}
+	select {
+	case <-upstreamDone:
+	case <-time.After(time.Second):
+		t.Fatal("upstream SSE request was not cancelled on Shutdown")
 	}
 }

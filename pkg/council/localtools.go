@@ -238,18 +238,19 @@ func codeAsked(prompt string) bool {
 }
 
 // changeAsked matches a prompt that asks for code or for a change of the platform. Unlike
-// codeAsked it has no "app": "why is the app on r2 slow" is a question, not a request.
-var changeAskedRe = regexp.MustCompile(`(?i)\b(code|coder|script|program|re-?build|build|re-?deploy|deploy|re-?install|install|re-?write|write|re-?create|create|make|fix|change|modify|update|upgrade|replace|switch|swap|refactor|implement|set|configure|add|remove|delete|drop|edit|patch|re-?start|restart|re-?run|dashboard|python|html)\b`)
+// codeAsked it has no "app" and avoids ambiguous nouns ("drop", "switch", "coder") so diagnostic
+// questions like "why did the stream drop?" or "is the switch down?" stay false.
+var changeAskedRe = regexp.MustCompile(`(?i)\b(code|script|program|re-?build|build|re-?deploy|deploy|re-?install|install|re-?write|write|re-?create|create|make|fix|change|modify|update|upgrade|replace|refactor|implement|set|configure|add|remove|delete|edit|patch|re-?start|restart|re-?run|dashboard|python|html)\b`)
 
-// followUpDirectiveRe matches an affirmative reply or directive in a follow-up turn by the same
-// person (e.g. answering a lead's offer with "Use the kitti metrics GPS instead", "Yes, go ahead",
-// "Option 1", "Let the coder do it"). Never matches pure diagnostic questions like "and r3?" or
-// "why is r2 slow?".
-var followUpDirectiveRe = regexp.MustCompile(`(?i)^\s*(yes|yep|yeah|ok|okay|sure|go\s+ahead|do\s+it|proceed|sounds\s+good|please\s+(do|go|use|run|let|try)|let'?s\s+(do|use|go|try)|let\s+the\s+|option\s*\d|use\b|run\s+it\b)`)
+// followUpAffirmRe matches ONLY a short bare affirmation or option selection (anchored end-to-end,
+// no question mark) in a follow-up turn by the same author, e.g. "Yes, go ahead", "OK, do it",
+// "Option 1". Never matches "OK, and what about r3?", "Sure, but why did it fail?", or "Yesterday...".
+var followUpAffirmRe = regexp.MustCompile(`(?i)^\s*(yes|yep|yeah|ok|okay|sure|go\s+ahead|do\s+it|proceed|sounds\s+good|please\s+do|let'?s\s+do\s+it|option\s*[1-9])(\s*,?\s*(please|go\s+ahead|do\s+it|proceed|thanks|thank\s+you))?\s*[.!]?\s*$`)
 
-// readOnlyQuestionRe matches prompts that start as a pure lookup/diagnostic question so an earlier
-// change turn in the thread does not auto-authorize an unrelated read-only query later.
-var readOnlyQuestionRe = regexp.MustCompile(`(?i)^\s*(why|what|where|when|who|how|which|is|are|was|were|does|do|did|can\s+you\s+(check|show|list|tell|explain)|show|list|check|tell|explain|and\s+)`)
+// followUpDirectiveRe matches an explicit imperative selection in a follow-up turn by the same
+// author (no question mark), such as "Use the kitti metrics GPS instead...", "Switch to ...", or
+// "Let the coder ...". Never matches questions like "Use of GPU on r2?" or "Is the switch down?".
+var followUpDirectiveRe = regexp.MustCompile(`(?i)^\s*(use\b[^?]*\binstead\b[^?]*|switch\s+to\b[^?]+|let\s+the\s+(coder|codre)\b[^?]+)$`)
 
 // changeAsked reports whether the person's prompt asks for code or a change. It gates a Coder
 // task the Captain convenes after it has read platform data: the person must have asked, not a

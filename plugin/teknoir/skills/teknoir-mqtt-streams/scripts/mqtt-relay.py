@@ -43,10 +43,10 @@ BACKOFF_MAX = 30.0
 DEFAULT_HOST = "mqtt.kube-system.svc.cluster.local"
 DEFAULT_PORT = 1883
 DEFAULT_PREFIX = "in/"
-DEFAULT_MQTT_RELAY = "http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1"
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 MQTT_RELAY_HOSTS = (
     "teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local",
+    "teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local.",
     "teknoirbot-mqtt-relay.teknoir-desktop",
 )
 
@@ -488,10 +488,10 @@ def parse_args(argv):
                         help="read the stream route directly instead of stdin")
     parser.add_argument("--topic", action="append", default=[], metavar="TOPIC",
                         help="a topic to follow with --sse (repeatable, 1 to 8)")
-    parser.add_argument("--api", default=os.environ.get("TEKNOIRBOT_API", ""), metavar="URL",
+    parser.add_argument("--api", default=None, metavar="URL",
                         help="the bot API URL with --sse (default: $TEKNOIRBOT_API)")
-    parser.add_argument("--relay", default=os.environ.get("TEKNOIRBOT_MQTT_RELAY", ""), metavar="URL",
-                        help="the in-cluster read-only MQTT relay URL with --sse (no key file needed; default: $TEKNOIRBOT_MQTT_RELAY)")
+    parser.add_argument("--relay", default=None, metavar="URL",
+                        help="the in-cluster read-only MQTT relay URL with --sse (no key file needed; default: $TEKNOIRBOT_MQTT_RELAY when --api is not set)")
     parser.add_argument("--key-file", default=os.environ.get("TNCTL_BOT_KEY_FILE", ""),
                         metavar="PATH", help="the bot key file (default: $TNCTL_BOT_KEY_FILE; unused with --relay)")
     parser.add_argument("--host", default=DEFAULT_HOST,
@@ -519,7 +519,7 @@ def main(argv=None):
         return 3
 
     use_relay = False
-    target_api = args.api
+    target_api = ""
     if args.sse:
         if not 1 <= len(args.topic) <= MAX_TOPICS:
             print(f"relay: --sse needs 1 to {MAX_TOPICS} topics (--topic)", file=sys.stderr)
@@ -532,9 +532,19 @@ def main(argv=None):
                     "topic below them",
                     file=sys.stderr)
                 return 2
-        if args.relay:
+        if args.relay is not None and args.api is not None:
+            print("relay: pass either --api or --relay, not both", file=sys.stderr)
+            return 2
+        if args.relay is not None:
             use_relay = True
             target_api = args.relay
+        elif args.api is not None:
+            target_api = args.api
+        elif os.environ.get("TEKNOIRBOT_API", ""):
+            target_api = os.environ["TEKNOIRBOT_API"]
+        elif os.environ.get("TEKNOIRBOT_MQTT_RELAY", ""):
+            use_relay = True
+            target_api = os.environ["TEKNOIRBOT_MQTT_RELAY"]
         try:
             check_api(target_api, allow_relay=use_relay)
         except Fatal as exc:
