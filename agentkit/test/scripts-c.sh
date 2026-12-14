@@ -106,11 +106,28 @@ STUB
 cat > "$bin/curl-stub" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "${CURL_LOG:?}"
+out_file=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out_file="$a"
+    prev=""
+    continue
+  fi
+  if [ "$a" = "-o" ]; then
+    prev="-o"
+  fi
+done
 if printf '%s\n' "$@" | grep -qx -- '-T'; then
   cat > "${CURL_STDIN:?}"
 fi
-printf '{"ok":true}\n'
-exit 0
+body="${CURL_BODY:-{\"ok\":true}}"
+if [ -n "$out_file" ]; then
+  printf '%s' "$body" > "$out_file"
+else
+  printf '%s\n' "$body"
+fi
+exit "${CURL_EXIT:-0}"
 STUB
 chmod +x "$bin/curl-stub"
 
@@ -1143,6 +1160,18 @@ CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" --dele
 check_eq "build --delete: exits 0" 0 "$?"
 check_contains "build --delete: DELETEs teknoir.local/hello:imp-tag" "$CURL_LOG" \
   "http://127.0.0.1:5000/v1/images?name=teknoir.local/hello:imp-tag"
+
+# importer error body is surfaced on stderr when curl fails
+CURL="$bin/curl-stub" CURL_EXIT=22 CURL_BODY='{"error":"image limit reached (64)"}' \
+  IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" "$work/ctx" hello --tag err-tag >"$work/imp-fail.out" 2>"$work/imp-fail.err"
+check_eq "build importer fail: exits 1" 1 "$?"
+check_contains "build importer fail: surfaces error body on stderr" "$work/imp-fail.err" "image limit reached (64)"
+
+# --delete rejects malformed or query-injecting refs before calling curl
+: > "$CURL_LOG"
+CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" --delete 'hello:v1&extra=1' >/dev/null 2>&1
+check_eq "build --delete bad ref: exits 2" 2 "$?"
+if [ -s "$CURL_LOG" ]; then fail "build --delete bad ref: curl was called"; else ok "build --delete bad ref: curl not called"; fi
 
 export HOME="$orig_home"
 unset BUILDKIT_HOST

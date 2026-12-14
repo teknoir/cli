@@ -133,10 +133,26 @@ if [ "$action" = "delete" ]; then
   url="${importer_url:-$DEFAULT_IMPORTER_URL}"
   ref="$delete_ref"
   case "$ref" in
-    teknoir.local/*) ;;
-    *) ref="teknoir.local/$ref" ;;
+    teknoir.local/*) ref="${ref#teknoir.local/}" ;;
   esac
-  "$CURL" --fail-with-body -sS -X DELETE "${url%/}/v1/images?name=${ref}"
+  case "$ref" in
+    *:*) ;;
+    *) die "--delete expects <app>:<tag> (or teknoir.local/<app>:<tag>)" ;;
+  esac
+  del_app="${ref%%:*}"
+  del_tag="${ref#*:}"
+  case "$del_tag" in
+    *:*) die "--delete ref $delete_ref must contain only one ':'" ;;
+  esac
+  case "$del_app" in
+    ''|*[!a-z0-9._-]*|-*|*-|*..*) die "invalid app name in --delete: $del_app" ;;
+  esac
+  case "$del_tag" in
+    ''|*[!A-Za-z0-9_.-]*|[-.]*|*..*) die "invalid tag in --delete: $del_tag" ;;
+  esac
+  [ "${#del_app}" -le 63 ] || die "app name longer than 63 characters: $del_app"
+  [ "${#del_tag}" -le 128 ] || die "tag longer than 128 characters: $del_tag"
+  "$CURL" --fail-with-body -sS -X DELETE "${url%/}/v1/images?name=teknoir.local/${del_app}:${del_tag}"
   exit 0
 fi
 
@@ -178,11 +194,19 @@ if [ -z "${BUILDKIT_HOST:-}" ]; then
 fi
 
 # buildctl writes $HOME/.docker before it dials the builder; a read-only or missing HOME (a pod
-# with HOME=/) would abort the build at once.
+# with HOME=/) would abort the build at once. Track any temporary paths for cleanup on exit.
+tmp_cleanup=()
+cleanup_tmps() {
+  if [ "${#tmp_cleanup[@]}" -gt 0 ]; then
+    rm -rf "${tmp_cleanup[@]}"
+  fi
+}
+trap cleanup_tmps EXIT
+
 if [ -z "${HOME:-}" ] || [ ! -w "$HOME" ]; then
   DOCKER_CONFIG="$(mktemp -d)"
   export DOCKER_CONFIG
-  trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+  tmp_cleanup+=("$DOCKER_CONFIG")
 fi
 
 context="$(cd "$context" && pwd)"
@@ -198,15 +222,23 @@ fi
 
 if [ "$mode" = "importer" ]; then
   url="${importer_url:-$DEFAULT_IMPORTER_URL}"
-  "$BUILDCTL" --addr "$BUILDKIT_HOST" build \
+  imp_resp="$(mktemp)"
+  tmp_cleanup+=("$imp_resp")
+  if ! "$BUILDCTL" --addr "$BUILDKIT_HOST" build \
     --frontend dockerfile.v0 \
     --progress plain \
     --local "context=$context" \
     --local "dockerfile=$(dirname "$dockerfile")" \
     --opt "filename=$(basename "$dockerfile")" \
     --output "type=oci,dest=-" \
-  | "$CURL" --fail-with-body -sS -X PUT -T - \
-      "${url%/}/v1/import?name=teknoir.local/$app:$tag" >/dev/null
+  | "$CURL" --fail-with-body -sS -X PUT -T - -o "$imp_resp" \
+      "${url%/}/v1/import?name=teknoir.local/$app:$tag"; then
+    if [ -s "$imp_resp" ]; then
+      cat "$imp_resp" >&2
+      printf '\n' >&2
+    fi
+    exit 1
+  fi
 
   echo "image: teknoir.local/$app:$tag"
 else

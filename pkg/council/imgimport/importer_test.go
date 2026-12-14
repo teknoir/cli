@@ -490,3 +490,247 @@ func TestServerShutdownCancelsActiveImport(t *testing.T) {
 	<-serveDone
 	<-reqDone
 }
+
+// writeRawTarBlock writes a standard 512-byte ustar header + padded payload directly so tests
+// can emit authentic PAX 1.0 sparse headers (which Go's tar.Writer refuses to generate).
+func writeRawTarBlock(buf *bytes.Buffer, name string, typeflag byte, payload []byte) {
+	var hdr [512]byte
+	copy(hdr[0:100], name)
+	copy(hdr[100:108], "0000644\x00")
+	copy(hdr[108:116], "0000000\x00")
+	copy(hdr[116:124], "0000000\x00")
+	octSize := fmtOctal(int64(len(payload)), 11)
+	copy(hdr[124:136], octSize+"\x00")
+	copy(hdr[136:148], "00000000000\x00")
+	for i := 148; i < 156; i++ {
+		hdr[i] = ' '
+	}
+	hdr[156] = typeflag
+	copy(hdr[257:263], "ustar\x00")
+	copy(hdr[263:265], "00")
+	var sum int64
+	for _, b := range hdr {
+		sum += int64(b)
+	}
+	copy(hdr[148:156], fmtOctal(sum, 6)+"\x00 ")
+	buf.Write(hdr[:])
+	buf.Write(payload)
+	if rem := len(payload) % 512; rem != 0 {
+		buf.Write(make([]byte, 512-rem))
+	}
+}
+
+func fmtOctal(v int64, width int) string {
+	b := make([]byte, width)
+	for i := width - 1; i >= 0; i-- {
+		b[i] = byte('0' + (v & 7))
+		v >>= 3
+	}
+	return string(b)
+}
+
+// buildPAXSparseTar constructs a tiny PAX 1.0 sparse tar whose raw size is ~3 KiB but whose
+// logical expanded size is sparseSize bytes (e.g. 8 MiB of zeros).
+func buildPAXSparseTar(t *testing.T, blobName string, sparseSize int64) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+
+	// Valid oci-layout first so we test the sparse blob entry itself.
+	writeRawTarBlock(&buf, ocispec.ImageLayoutFile, tar.TypeReg, []byte(`{"imageLayoutVersion":"1.0.0"}`))
+
+	paxKV := func(k, v string) string {
+		rec := " " + k + "=" + v + "\n"
+		l := len(rec) + 1
+		for {
+			s := fmtInt(l) + rec
+			if len(s) == l {
+				return s
+			}
+			l = len(s)
+		}
+	}
+	paxData := paxKV("GNU.sparse.major", "1") +
+		paxKV("GNU.sparse.minor", "0") +
+		paxKV("GNU.sparse.name", blobName) +
+		paxKV("GNU.sparse.realsize", fmtInt(int(sparseSize)))
+	writeRawTarBlock(&buf, "PaxHeaders/sparse", tar.TypeXHeader, []byte(paxData))
+
+	// PAX 1.0 sparse map (1 block of 512 bytes: "0\n" = 0 data extents, all hole).
+	sparseMap := make([]byte, 512)
+	copy(sparseMap, "0\n")
+	writeRawTarBlock(&buf, "GNUSparseFile.0/blob", tar.TypeReg, sparseMap)
+
+	// End-of-archive zero blocks.
+	buf.Write(make([]byte, 1024))
+	return buf.Bytes()
+}
+
+func fmtInt(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for v > 0 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(b[i:])
+}
+
+func TestSanitizeOCITarRejectsSparseTar(t *testing.T) {
+	// Raw tar is < 4 KiB, but logical expanded size is 8 MiB against a 1 MiB cap.
+	const capBytes = 1 << 20
+	const sparseBytes = 8 << 20
+	blobName := "blobs/sha256/" + strings.Repeat("a", 64)
+	raw := buildPAXSparseTar(t, blobName, sparseBytes)
+	if int64(len(raw)) >= capBytes {
+		t.Fatalf("expected compact sparse tar, got %d bytes", len(raw))
+	}
+
+	// Prove Go's archive/tar actually parses this archive as an 8 MiB sparse file (non-vacuous test).
+	probeTR := tar.NewReader(bytes.NewReader(raw))
+	if _, err := probeTR.Next(); err != nil {
+		t.Fatalf("probe oci-layout: %v", err)
+	}
+	hdr, err := probeTR.Next()
+	if err != nil {
+		t.Fatalf("probe sparse entry: %v", err)
+	}
+	if hdr.Name != blobName || hdr.Size != sparseBytes {
+		t.Fatalf("probe sparse header = (%q, %d), want (%q, %d)", hdr.Name, hdr.Size, blobName, sparseBytes)
+	}
+
+	var out bytes.Buffer
+	_, err = SanitizeOCITar(bytes.NewReader(raw), &out, "teknoir.local/sparse:v1", capBytes)
+	if err == nil {
+		t.Fatalf("SanitizeOCITar accepted sparse tar (wrote %d bytes)", out.Len())
+	}
+	if !errors.Is(err, ErrInvalidArchive) && !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("err = %v, want ErrInvalidArchive or ErrTooLarge", err)
+	}
+	if int64(out.Len()) > capBytes {
+		t.Fatalf("wrote %d bytes, exceeding cap %d", out.Len(), capBytes)
+	}
+}
+
+func TestServerDelayedBuildDoesNotBurnImportTimeoutOrHoldLock(t *testing.T) {
+	fs := newFakeStore()
+	srv, err := New(Config{
+		Store:            fs,
+		MaxBytes:         1 << 20,
+		MaxImages:        4,
+		Timeout:          300 * time.Millisecond,
+		BuildWaitTimeout: 5 * time.Second,
+		IdleReadTimeout:  200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	go func() { _ = srv.Serve(ln) }()
+
+	raw, _ := buildTestOCITar(t, nil)
+
+	// Start a PUT whose headers arrive immediately, but whose first byte waits 500ms (> Timeout=300ms),
+	// simulating a slow buildkit Dockerfile build before the OCI tar streams.
+	pr, pw := io.Pipe()
+	firstResp := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, "http://"+ln.Addr().String()+"/v1/import?name=teknoir.local/slowbuild:v1", pr)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			firstResp <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		firstResp <- resp.StatusCode
+	}()
+
+	// Wait briefly so the slow PUT has definitely entered handleImport's pre-lock peek.
+	time.Sleep(100 * time.Millisecond)
+
+	// While the slow build is waiting for its first byte, another import must NOT be blocked on opMu.
+	req2, _ := http.NewRequest(http.MethodPut, "http://"+ln.Addr().String()+"/v1/import?name=teknoir.local/fast:v1", bytes.NewReader(raw))
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("concurrent fast import failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("concurrent fast import status = %d, want 200", resp2.StatusCode)
+	}
+
+	// Keep waiting past Timeout (300ms total > 500ms) before sending the slow build's OCI tar.
+	time.Sleep(450 * time.Millisecond)
+	_, _ = pw.Write(raw)
+	_ = pw.Close()
+
+	if code := <-firstResp; code != http.StatusOK {
+		t.Fatalf("slow-build import status = %d, want 200 (build wait must not consume import timeout)", code)
+	}
+}
+
+func TestServerStalledClientMidStreamFreesLock(t *testing.T) {
+	fs := newFakeStore()
+	srv, err := New(Config{
+		Store:            fs,
+		MaxBytes:         1 << 20,
+		MaxImages:        4,
+		Timeout:          2 * time.Second,
+		BuildWaitTimeout: 5 * time.Second,
+		IdleReadTimeout:  150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	go func() { _ = srv.Serve(ln) }()
+
+	// Send 1 byte so handleImport acquires opMu, then stall forever.
+	pr, pw := io.Pipe()
+	stalledCode := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, "http://"+ln.Addr().String()+"/v1/import?name=teknoir.local/stall:v1", pr)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			stalledCode <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		stalledCode <- resp.StatusCode
+	}()
+	_, _ = pw.Write([]byte("X"))
+
+	select {
+	case code := <-stalledCode:
+		if code != http.StatusRequestTimeout && code != http.StatusBadRequest {
+			t.Fatalf("stalled client status = %d, want 408 or 400", code)
+		}
+	case <-time.After(2 * time.Second):
+		_ = pw.Close()
+		t.Fatal("stalled client did not time out promptly")
+	}
+	_ = pw.Close()
+
+	// Subsequent valid import must succeed immediately (opMu was released).
+	raw, _ := buildTestOCITar(t, nil)
+	req, _ := http.NewRequest(http.MethodPut, "http://"+ln.Addr().String()+"/v1/import?name=teknoir.local/afterstall:v1", bytes.NewReader(raw))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post-stall import failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("post-stall import status = %d, want 200", resp.StatusCode)
+	}
+}

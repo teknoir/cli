@@ -1,6 +1,7 @@
 package imgimport
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,19 +9,24 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
 const (
-	// DefaultMaxBytes is the default maximum raw OCI tar size accepted per import (2 GiB).
+	// DefaultMaxBytes is the default maximum raw/logical OCI tar size accepted per import (2 GiB).
 	DefaultMaxBytes int64 = 2 << 30
 	// DefaultMaxImages is the default cap on distinct teknoir.local/* tags in containerd.
 	DefaultMaxImages = 64
-	// DefaultTimeout is the default per-import deadline.
+	// DefaultTimeout is the default per-import deadline once the OCI tar stream begins arriving.
 	DefaultTimeout = 5 * time.Minute
+	// DefaultBuildWaitTimeout bounds how long a PUT /v1/import may wait for the first tar byte
+	// (while buildkitd finishes a long Dockerfile build) before acquiring the import lock.
+	DefaultBuildWaitTimeout = 30 * time.Minute
+	// DefaultIdleReadTimeout bounds how long a client may stall mid-stream without sending bytes.
+	DefaultIdleReadTimeout = 60 * time.Second
 )
 
 // ErrNotFound is returned by Store.Delete when an image does not exist.
@@ -50,11 +56,13 @@ type Store interface {
 
 // Config configures a scoped image-importer HTTP Server.
 type Config struct {
-	Store     Store
-	MaxBytes  int64
-	MaxImages int
-	Timeout   time.Duration
-	Logf      func(format string, args ...any)
+	Store            Store
+	MaxBytes         int64
+	MaxImages        int
+	Timeout          time.Duration
+	BuildWaitTimeout time.Duration
+	IdleReadTimeout  time.Duration
+	Logf             func(format string, args ...any)
 }
 
 // Server serves the strictly-scoped HTTP image import API:
@@ -66,11 +74,13 @@ type Config struct {
 // Every other path or method returns 404 or 405. All writes are serialized and restricted to
 // teknoir.local/<app>:<tag> so system images in k8s.io can never be overwritten or listed.
 type Server struct {
-	store     Store
-	maxBytes  int64
-	maxImages int
-	timeout   time.Duration
-	logf      func(string, ...any)
+	store            Store
+	maxBytes         int64
+	maxImages        int
+	timeout          time.Duration
+	buildWaitTimeout time.Duration
+	idleReadTimeout  time.Duration
+	logf             func(string, ...any)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -95,19 +105,30 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout
 	}
+	if cfg.BuildWaitTimeout <= 0 {
+		cfg.BuildWaitTimeout = DefaultBuildWaitTimeout
+	}
+	if cfg.IdleReadTimeout <= 0 {
+		cfg.IdleReadTimeout = DefaultIdleReadTimeout
+	}
+	if cfg.IdleReadTimeout > cfg.Timeout {
+		cfg.IdleReadTimeout = cfg.Timeout
+	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Server{
-		store:      cfg.Store,
-		maxBytes:   cfg.MaxBytes,
-		maxImages:  cfg.MaxImages,
-		timeout:    cfg.Timeout,
-		logf:       cfg.Logf,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		opMu:       make(chan struct{}, 1),
+		store:            cfg.Store,
+		maxBytes:         cfg.MaxBytes,
+		maxImages:        cfg.MaxImages,
+		timeout:          cfg.Timeout,
+		buildWaitTimeout: cfg.BuildWaitTimeout,
+		idleReadTimeout:  cfg.IdleReadTimeout,
+		logf:             cfg.Logf,
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
+		opMu:             make(chan struct{}, 1),
 	}
 	s.httpSrv = &http.Server{
 		Handler:           s,
@@ -259,6 +280,35 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rc := http.NewResponseController(w)
+	// Wait for the first byte BEFORE acquiring opMu or starting the per-import deadline:
+	// `buildctl --output type=oci,dest=- | curl -X PUT -T -` opens the HTTP PUT right when the
+	// Dockerfile build begins, and only writes tar bytes once buildkit finishes exporting.
+	_ = rc.SetReadDeadline(time.Now().Add(s.buildWaitTimeout))
+	stopWait := context.AfterFunc(r.Context(), func() {
+		_ = rc.SetReadDeadline(time.Now())
+		_ = r.Body.Close()
+	})
+	br := bufio.NewReaderSize(r.Body, 512)
+	_, peekErr := br.Peek(1)
+	stopWait()
+	if peekErr != nil {
+		if errors.Is(peekErr, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "empty image archive")
+			return
+		}
+		if r.Context().Err() != nil {
+			writeJSONError(w, http.StatusRequestTimeout, "import canceled while waiting for archive")
+			return
+		}
+		if os.IsTimeout(peekErr) {
+			writeJSONError(w, http.StatusRequestTimeout, "timed out waiting for image archive")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("read image archive: %v", peekErr))
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
 	if err := s.acquireOp(ctx); err != nil {
@@ -291,17 +341,32 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Unblock r.Body.Read promptly on timeout, shutdown, or mid-stream client stall so a broken
+	// client can never pin opMu indefinitely.
+	importDeadline, _ := ctx.Deadline()
+	stopImport := context.AfterFunc(ctx, func() {
+		_ = rc.SetReadDeadline(time.Now())
+		_ = r.Body.Close()
+	})
+	defer stopImport()
+
+	bodyReader := &idleDeadlineReader{
+		r:             br,
+		rc:            rc,
+		idleTimeout:   s.idleReadTimeout,
+		finalDeadline: importDeadline,
+	}
+
 	// Stream the uploaded tar through SanitizeOCITar directly into containerd's content store.
 	pr, pw := io.Pipe()
+	sanitizeDone := make(chan struct{})
 	var (
-		wg          sync.WaitGroup
 		bytesRead   int64
 		sanitizeErr error
 	)
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
-		n, serr := SanitizeOCITar(r.Body, pw, name, s.maxBytes)
+		defer close(sanitizeDone)
+		n, serr := SanitizeOCITar(bodyReader, pw, name, s.maxBytes)
 		bytesRead = n
 		sanitizeErr = serr
 		if serr != nil {
@@ -313,11 +378,30 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 
 	rec, importErr := s.store.Import(ctx, name, pr)
 	_ = pr.Close()
-	wg.Wait()
+	select {
+	case <-sanitizeDone:
+		stopImport()
+		_ = rc.SetReadDeadline(time.Time{})
+	default:
+		// store.Import returned early while SanitizeOCITar is still reading r.Body: abort the
+		// read so the sanitizer goroutine exits promptly and releases opMu.
+		_ = rc.SetReadDeadline(time.Now())
+		_ = r.Body.Close()
+		<-sanitizeDone
+		stopImport()
+	}
 
 	if sanitizeErr != nil {
 		if errors.Is(sanitizeErr, ErrTooLarge) {
 			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("archive exceeds %d bytes", s.maxBytes))
+			return
+		}
+		if ctx.Err() != nil || bodyReader.timedOut {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				writeJSONError(w, http.StatusGatewayTimeout, "import timed out")
+				return
+			}
+			writeJSONError(w, http.StatusRequestTimeout, "import stalled or canceled")
 			return
 		}
 		writeJSONError(w, http.StatusBadRequest, sanitizeErr.Error())
@@ -347,6 +431,27 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		"digest": rec.Digest,
 		"size":   bytesRead,
 	})
+}
+
+type idleDeadlineReader struct {
+	r             io.Reader
+	rc            *http.ResponseController
+	idleTimeout   time.Duration
+	finalDeadline time.Time
+	timedOut      bool
+}
+
+func (i *idleDeadlineReader) Read(p []byte) (int, error) {
+	dl := time.Now().Add(i.idleTimeout)
+	if !i.finalDeadline.IsZero() && dl.After(i.finalDeadline) {
+		dl = i.finalDeadline
+	}
+	_ = i.rc.SetReadDeadline(dl)
+	n, err := i.r.Read(p)
+	if err != nil && os.IsTimeout(err) {
+		i.timedOut = true
+	}
+	return n, err
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -9,16 +9,22 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/images/archive"
+	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
+
+// maxMetadataBlobBytes caps OCI index, manifest, and config JSON blobs read into memory so a
+// crafted multi-hundred-megabyte "manifest" blob cannot OOM-kill the 256Mi importer container.
+const maxMetadataBlobBytes int64 = 4 << 20
 
 // ContainerdStore talks to k3s's containerd over its Unix domain socket and only reads,
 // writes, or deletes image records whose Name starts with teknoir.local/.
@@ -115,7 +121,15 @@ func (s *ContainerdStore) Import(ctx context.Context, targetName string, sanitiz
 		return ImageRecord{}, err
 	}
 	ctx = s.nsCtx(ctx)
-	ctx, done, err := s.c.WithLease(ctx)
+	// Bound lease expiration tightly to the import deadline so even an OOM kill mid-import never
+	// pins blobs on disk for containerd's 24h default lease TTL.
+	leaseTTL := DefaultTimeout + 2*time.Minute
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl) + 2*time.Minute; rem > 0 {
+			leaseTTL = rem
+		}
+	}
+	ctx, done, err := s.c.WithLease(ctx, leases.WithRandomID(), leases.WithExpiration(leaseTTL))
 	if err != nil {
 		return ImageRecord{}, fmt.Errorf("acquire containerd lease: %w", err)
 	}
@@ -125,6 +139,9 @@ func (s *ContainerdStore) Import(ctx context.Context, targetName string, sanitiz
 	idxDesc, err := archive.ImportIndex(ctx, cs, sanitizedTar)
 	if err != nil {
 		return ImageRecord{}, fmt.Errorf("ingest OCI archive: %w", err)
+	}
+	if err := checkMetadataBlobSize(ctx, cs, idxDesc); err != nil {
+		return ImageRecord{}, fmt.Errorf("index.json: %w", err)
 	}
 
 	rawIdx, err := content.ReadBlob(ctx, cs, idxDesc)
@@ -142,11 +159,34 @@ func (s *ContainerdStore) Import(ctx context.Context, targetName string, sanitiz
 	// Strip any annotations on the stored descriptor; the image record Name is solely targetName.
 	target.Annotations = nil
 
-	// Walk the manifest tree for the host platform and set containerd GC child labels so blobs
-	// remain reachable after the import lease is released.
+	// Guard target and every index, manifest, and config blob against oversized allocations
+	// before walking or unpacking, while pinning child blobs for containerd GC.
+	if err := checkMetadataBlobSize(ctx, cs, target); err != nil {
+		return ImageRecord{}, fmt.Errorf("target manifest: %w", err)
+	}
+	baseChildren := images.ChildrenHandler(cs)
+	guardedChildren := images.HandlerFunc(func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+		if !images.IsLayerType(desc.MediaType) {
+			if err := checkMetadataBlobSize(ctx, cs, desc); err != nil {
+				return nil, err
+			}
+		}
+		children, err := baseChildren(ctx, desc)
+		if err != nil {
+			return nil, err
+		}
+		if images.IsManifestType(desc.MediaType) && len(children) > 0 {
+			// children[0] of a manifest is always its config descriptor; check size unconditionally
+			// even if an attacker labels it with a layer mediaType.
+			if err := checkMetadataBlobSize(ctx, cs, children[0]); err != nil {
+				return nil, fmt.Errorf("image config: %w", err)
+			}
+		}
+		return children, nil
+	})
 	walkHandler := images.SetChildrenLabels(
 		cs,
-		images.FilterPlatforms(images.ChildrenHandler(cs), s.platform),
+		images.FilterPlatforms(guardedChildren, s.platform),
 	)
 	if err := images.WalkNotEmpty(ctx, walkHandler, target); err != nil {
 		return ImageRecord{}, fmt.Errorf("pin image blobs: %w", err)
@@ -183,4 +223,21 @@ func (s *ContainerdStore) Import(ctx context.Context, targetName string, sanitiz
 		Digest:    saved.Target.Digest.String(),
 		CreatedAt: saved.CreatedAt,
 	}, nil
+}
+
+func checkMetadataBlobSize(ctx context.Context, cs content.Store, desc ocispec.Descriptor) error {
+	if desc.Size > maxMetadataBlobBytes {
+		return fmt.Errorf("metadata blob %s exceeds %d bytes (%d)", desc.Digest, maxMetadataBlobBytes, desc.Size)
+	}
+	if len(desc.Data) > int(maxMetadataBlobBytes) {
+		return fmt.Errorf("inline metadata blob %s exceeds %d bytes", desc.Digest, maxMetadataBlobBytes)
+	}
+	info, err := cs.Info(ctx, desc.Digest)
+	if err != nil {
+		return fmt.Errorf("stat metadata blob %s: %w", desc.Digest, err)
+	}
+	if info.Size > maxMetadataBlobBytes {
+		return fmt.Errorf("metadata blob %s exceeds %d bytes (%d)", desc.Digest, maxMetadataBlobBytes, info.Size)
+	}
+	return nil
 }

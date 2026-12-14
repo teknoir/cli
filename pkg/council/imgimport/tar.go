@@ -80,10 +80,11 @@ func SanitizeOCITar(src io.Reader, dst io.Writer, targetName string, maxBytes in
 	tw := tar.NewWriter(dst)
 
 	var (
-		seenLayout bool
-		seenIndex  bool
-		seenBlobs  = make(map[string]struct{})
-		blobCount  int
+		seenLayout   bool
+		seenIndex    bool
+		seenBlobs    = make(map[string]struct{})
+		blobCount    int
+		logicalBytes int64
 	)
 
 	for {
@@ -129,6 +130,17 @@ func SanitizeOCITar(src io.Reader, dst io.Writer, targetName string, maxBytes in
 			if hdr.Size < 0 {
 				return cr.n, fmt.Errorf("%w: negative size for %q", ErrInvalidArchive, clean)
 			}
+			// Reject PAX sparse entries: archive/tar transparently expands sparse holes, which
+			// would otherwise let a tiny sparse tar bypass the raw byte limit.
+			for k := range hdr.PAXRecords {
+				if strings.HasPrefix(k, "GNU.sparse.") {
+					return cr.n, fmt.Errorf("%w: sparse tar entry disallowed for %q", ErrInvalidArchive, clean)
+				}
+			}
+			if hdr.Size > maxBytes-logicalBytes {
+				return cr.n, ErrTooLarge
+			}
+			logicalBytes += hdr.Size
 		default:
 			return cr.n, fmt.Errorf("%w: unsupported tar entry type %d for %q", ErrInvalidArchive, hdr.Typeflag, clean)
 		}
