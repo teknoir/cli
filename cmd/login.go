@@ -1,15 +1,19 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"github.com/teknoir/cli/pkg/auth"
 	"github.com/teknoir/cli/pkg/config"
 	"golang.org/x/oauth2"
@@ -20,7 +24,23 @@ var (
 	clientID       string
 	noBrowser      bool
 	loginCheckOnly bool
+	loginPersonal  bool
 )
+
+// personalLoginWarning is printed and must be confirmed before `tnctl login --personal` runs.
+const personalLoginWarning = "Anything on this computer, TeknoirBot included, can use this login. The bot would then act with your full rights, outside its access level and without approval cards."
+
+// loginDeviceFlow runs the OAuth device authorization flow; tests override it to avoid network calls.
+var loginDeviceFlow = func(ctx context.Context, conf *oauth2.Config, domain, realm, clientID string) (*oauth2.Token, error) {
+	token, err := loginWithFallback(ctx, conf, domain)
+	if err != nil {
+		return nil, err
+	}
+	if w := missingRefreshTokenWarning(token, clientID); w != "" {
+		fmt.Fprintln(os.Stderr, w)
+	}
+	return auth.MainLoginToken(ctx, domain, realm, clientID, token)
+}
 
 // loginCmd represents the login command
 var loginCmd = &cobra.Command{
@@ -38,11 +58,21 @@ func init() {
 	loginCmd.Flags().StringVar(&clientID, "client-id", config.ClientID, "Keycloak client ID")
 	loginCmd.Flags().BoolVar(&loginCheckOnly, "check", false, "Do not log in: check that the stored login works (exit 0), or exit 6 when it has expired; prints the user and expiry, never a token")
 	loginCmd.Flags().BoolVar(&noBrowser, "no-browser", false, "Do not try to open a browser; just print the login URL and code (the default over SSH or without a display)")
+	loginCmd.Flags().BoolVar(&loginPersonal, "personal", false, "Store a personal login at ~/.config/tnctl/personal.yaml (used only with --as me or TNCTL_PROFILE=me; intended for shared bot computers)")
 }
 
 func runLogin(cmd *cobra.Command, args []string) error {
+	if loginCheckOnly && loginPersonal {
+		return usageErr("use \"tnctl --as me login --check\" to check your personal login")
+	}
 	if loginCheckOnly {
 		return runLoginCheck(cmd)
+	}
+	// Whenever --personal is passed OR the terminal is on a shared bot computer ($TEKNOIRBOT_RELAY
+	// set, e.g. `tnctl --as me login` after token expiry), always run the personal login flow so
+	// the warning, confirmation, forced --no-browser, and personal.yaml target are never bypassed.
+	if loginPersonal || strings.TrimSpace(os.Getenv(envBotRelay)) != "" {
+		return runPersonalLogin(cmd)
 	}
 	ctx := cmd.Context()
 	cfg, err := config.Load()
@@ -73,18 +103,7 @@ func runLogin(cmd *cobra.Command, args []string) error {
 		},
 	}
 
-	token, err := loginWithFallback(ctx, conf, domain)
-	if err != nil {
-		return err
-	}
-
-	if w := missingRefreshTokenWarning(token, clientID); w != "" {
-		fmt.Fprintln(os.Stderr, w)
-	}
-
-	// The stored access token is the main token (Backstage, fleet API): never the hub-audience one
-	// the device flow returns when it was granted the hub scope.
-	token, err = auth.MainLoginToken(ctx, domain, realm, clientID, token)
+	token, err := loginDeviceFlow(ctx, conf, domain, realm, clientID)
 	if err != nil {
 		return err
 	}
@@ -96,6 +115,88 @@ func runLogin(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Println("Successfully logged in! Tokens saved to configuration.")
+	return nil
+}
+
+// runPersonalLogin stores an opt-in personal login in ~/.config/tnctl/personal.yaml after explicit
+// confirmation. Normal commands keep using the bot relay unless --as me or TNCTL_PROFILE=me is set.
+func runPersonalLogin(cmd *cobra.Command) error {
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\nType 'yes' to continue: ", personalLoginWarning)
+	line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		return usageErr("personal login cancelled")
+	}
+	if !strings.EqualFold(strings.TrimSpace(line), "yes") {
+		return usageErr("personal login cancelled")
+	}
+
+	personalPath, err := personalConfigPath()
+	if err != nil {
+		return err
+	}
+	targetDomain := strings.TrimSpace(domain)
+	if targetDomain == "" {
+		targetDomain = strings.TrimSpace(os.Getenv(envBotDomain))
+	}
+	if targetDomain == "" {
+		targetDomain = config.DefaultConfig().Domain
+	}
+
+	ctx := cmd.Context()
+	authDomain := "auth." + targetDomain
+	issuerURL := fmt.Sprintf("https://%s/auth/realms/%s", authDomain, realm)
+
+	conf := &oauth2.Config{
+		ClientID: clientID,
+		Scopes:   auth.LoginScopes(ctx, issuerURL),
+		Endpoint: oauth2.Endpoint{
+			AuthURL:       issuerURL + "/protocol/openid-connect/auth",
+			DeviceAuthURL: issuerURL + "/protocol/openid-connect/auth/device",
+			TokenURL:      issuerURL + "/protocol/openid-connect/token",
+			AuthStyle:     oauth2.AuthStyleInParams,
+		},
+	}
+
+	// Never open the shared computer's browser for a personal login: complete the device flow on
+	// your own machine so your platform password is never typed into the shared browser.
+	prevNoBrowser := noBrowser
+	noBrowser = true
+	defer func() { noBrowser = prevNoBrowser }()
+
+	_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Complete the device authorization on your own machine (never enter your password in this computer's browser).")
+	token, err := loginDeviceFlow(ctx, conf, targetDomain, realm, clientID)
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(personalPath), 0o700); err != nil {
+		return fmt.Errorf("failed to create personal config directory: %w", err)
+	}
+	viper.SetConfigType("yaml")
+	viper.SetConfigFile(personalPath)
+	var cfg *config.Config
+	if err := viper.ReadInConfig(); err == nil {
+		cfg, err = config.Load()
+		if err != nil {
+			cfg = config.DefaultConfig()
+		}
+	} else {
+		cfg = config.DefaultConfig()
+	}
+	cfg.Domain = targetDomain
+	storeLogin(cfg, targetDomain, token, realm, clientID)
+	if ns := strings.TrimSpace(os.Getenv(envBotNamespace)); ns != "" {
+		key := config.SanitizeDomain(targetDomain)
+		a := cfg.Auths[key]
+		if a.Namespace == "" {
+			a.Namespace = ns
+			cfg.Auths[key] = a
+		}
+	}
+	if err := cfg.Save(); err != nil {
+		return fmt.Errorf("failed to save personal login: %w", err)
+	}
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Saved personal login to %s.\nUse --as me or TNCTL_PROFILE=me to run commands as yourself.\n", personalPath)
 	return nil
 }
 

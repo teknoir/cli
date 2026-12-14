@@ -2263,10 +2263,10 @@ func TestDocsCouncilParser(t *testing.T) {
 		},
 		{
 			name: "a sibling's flag",
-			page: bash("tnctl council roster get ops --bot scout --as ops-copy\n" +
+			page: bash("tnctl council roster get ops --bot scout --scope bot\n" +
 				"tnctl council roster list --bot scout --templates"),
 			want: []string{
-				`case.md:2: tnctl council roster get: unknown flag "--as"`,
+				`case.md:2: tnctl council roster get: unknown flag "--scope"`,
 				`case.md:3: tnctl council roster list: unknown flag "--templates"`,
 			},
 		},

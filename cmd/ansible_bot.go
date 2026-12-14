@@ -78,6 +78,9 @@ func runBotAnsible(cmd *cobra.Command, tool string, args []string, botNS string)
 		return err
 	}
 	if cmd.Root().PersistentFlags().Changed("domain") || cmd.Root().PersistentFlags().Changed("config") {
+		if on, _, _, _ := relayEnabled(); on {
+			return usageErr("bot mode uses $TEKNOIRBOT_RELAY; --domain and --config are not used")
+		}
 		return usageErr("bot mode uses $TEKNOIRBOT_API; --domain and --config are not used")
 	}
 	if err := checkBotNamespace(botNS); err != nil {

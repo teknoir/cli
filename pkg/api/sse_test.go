@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -129,5 +130,25 @@ func TestSSEReaderIdleTimeout(t *testing.T) {
 	}
 	if _, err := r2.Next(); !errors.Is(err, io.EOF) {
 		t.Errorf("second Next: %v", err)
+	}
+}
+
+func TestOpenSSEOmitsEmptyAuthorization(t *testing.T) {
+	var seenAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: ok\n\n")
+	}))
+	defer ts.Close()
+
+	fl := NewRelayFleet(ts.URL, "teknoir-demo", "")
+	resp, err := fl.openSSE(context.Background(), ts.URL+"/v1/fleet/teknoir-demo/mqtt/stream", nil)
+	if err != nil {
+		t.Fatalf("openSSE without token: %v", err)
+	}
+	_ = resp.Body.Close()
+	if seenAuth != "" {
+		t.Fatalf("openSSE sent Authorization=%q with empty token, want empty", seenAuth)
 	}
 }

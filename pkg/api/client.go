@@ -149,7 +149,9 @@ func doRawHeaders(ctx context.Context, method, rawURL, token string, header http
 		return nil, err
 	}
 
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", UserAgent())
 	for k, vs := range header {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/hub"
 	"github.com/teknoir/cli/pkg/council/model"
+	"github.com/teknoir/cli/pkg/council/relay"
 	"github.com/teknoir/cli/pkg/council/tools"
 )
 
@@ -52,6 +54,7 @@ func newCouncilServeCmd(e *cliEnv) *cobra.Command {
 	var maxTurns int
 	var workDir string
 	var kitDir string
+	var relayAddr string
 	cmd := &cobra.Command{
 		Use:          "serve",
 		Short:        "Take chat turns from the platform and answer them",
@@ -66,25 +69,61 @@ func newCouncilServeCmd(e *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if !on {
+			if !on || keyFile == "" {
 				return usageErr("tnctl council serve runs only inside a TeknoirBot")
 			}
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
-			return serveCouncil(ctx, e, cmd, apiBase, ns, keyFile, maxTurns, workDir, kitDir)
+			return serveCouncil(ctx, e, cmd, apiBase, ns, keyFile, maxTurns, workDir, kitDir, relayAddr)
 		},
 	}
 	cmd.Flags().IntVar(&maxTurns, "max-turns", 2, "how many turns to run at once: 1 or 2")
 	cmd.Flags().StringVar(&workDir, "work-dir", councilWorkDir, "the directory the Coder works in")
 	cmd.Flags().StringVar(&kitDir, "kit-dir", council.DefaultKitDir, "the directory the agent kit's guides are installed in")
+	cmd.Flags().StringVar(&relayAddr, "relay", "", "loopback address for the desktop relay (e.g. 127.0.0.1:8091)")
 	_ = cmd.Flags().MarkHidden("kit-dir")
 	return cmd
 }
 
 // serveCouncil builds the council's clients and serves until ctx ends.
-func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, ns, keyFile string, maxTurns int, workDir, kitDir string) error {
+func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, ns, keyFile string, maxTurns int, workDir, kitDir, relayAddr string) error {
 	logf := func(format string, args ...any) {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "council: "+format+"\n", args...)
+	}
+	ctx, cancelCouncil := context.WithCancel(ctx)
+	defer cancelCouncil()
+	var relayTokens *relay.TokenStore
+	var relayErrCh chan error
+	if strings.TrimSpace(relayAddr) != "" {
+		relaySrv, err := relay.New(relay.Config{
+			APIBase: apiBase,
+			KeyFile: keyFile,
+			Logf:    logf,
+		})
+		if err != nil {
+			return classify(err)
+		}
+		// Bind synchronously before serving turns: if a squatter holds the port or the address is
+		// not loopback, refuse to start.
+		ln, err := relay.ListenLoopback(relayAddr)
+		if err != nil {
+			return fmt.Errorf("council relay: %w", err)
+		}
+		relayTokens = relaySrv.Tokens()
+		relayErrCh = make(chan error, 1)
+		logf("relay listening on %s", ln.Addr().String())
+		go func() {
+			if err := relaySrv.Serve(ln); err != nil {
+				logf("relay stopped unexpectedly: %v", err)
+				relayErrCh <- err
+				cancelCouncil()
+			}
+		}()
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = relaySrv.Shutdown(shutCtx)
+		}()
 	}
 	h, err := hub.New(apiBase, keyFile, Version, nil)
 	if err != nil {
@@ -125,6 +164,7 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 		Skills:         council.KitFS(kitDir),
 		WorkRoot:       workDir,
 		KeyFile:        keyFile,
+		RelayTokens:    relayTokens,
 		MaxTurns:       maxTurns,
 		Logf:           logf,
 		ResolveCommand: resolveTnctlCommand,
@@ -137,7 +177,17 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 	if err := h.SetCaps(councilCaps(ts, d)); err != nil {
 		logf("caps not sent: %v", err)
 	}
-	if err := d.Serve(ctx); err != nil {
+	err = d.Serve(ctx)
+	if relayErrCh != nil {
+		select {
+		case rerr := <-relayErrCh:
+			if err == nil {
+				return fmt.Errorf("council relay stopped: %w", rerr)
+			}
+		default:
+		}
+	}
+	if err != nil {
 		return classify(err)
 	}
 	return nil

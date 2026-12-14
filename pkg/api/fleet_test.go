@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -238,5 +239,48 @@ func TestApplicationOffResultDecodes(t *testing.T) {
 	if len(r.IDs) != 1 || r.Skipped[0].Identity != "Deployment-x-default" || len(r.Impacts) != 1 ||
 		r.Confirm != "c" || !r.PreviousByKey["HelmChart/default/a"].Off {
 		t.Errorf("result: %+v", r)
+	}
+}
+
+func TestNewRelayFleetValidationAndAuthHeader(t *testing.T) {
+	bad := []string{
+		"",
+		"https://127.0.0.1:8091",
+		"http://10.0.0.5:8091",
+		"http://example.com:8091",
+		"http://user:pass@127.0.0.1:8091",
+		"http://127.0.0.1:8091?foo=bar",
+	}
+	for _, u := range bad {
+		fl := NewRelayFleet(u, "teknoir-demo", "")
+		if _, err := fl.Token(context.Background()); !errors.Is(err, ErrRelayInsecure) {
+			t.Errorf("NewRelayFleet(%q): got %v, want ErrRelayInsecure", u, err)
+		}
+	}
+
+	var seenAuth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"bot":{"namespace":"teknoir-demo","name":"scout","access":"read","creator":"a@teknoir.ai"}}`))
+	}))
+	defer srv.Close()
+
+	// Without task token: no Authorization header is sent.
+	flNoTok := NewRelayFleet(srv.URL, "teknoir-demo", "")
+	if _, _, err := flNoTok.BotWhoami(context.Background()); err != nil {
+		t.Fatalf("whoami without task token: %v", err)
+	}
+	if len(seenAuth) != 1 || seenAuth[0] != "" {
+		t.Fatalf("expected empty Authorization header, got %q", seenAuth)
+	}
+
+	// With task token: Bearer header is sent.
+	flTok := NewRelayFleet(srv.URL, "teknoir-demo", "tbt_secret_123")
+	if _, _, err := flTok.BotWhoami(context.Background()); err != nil {
+		t.Fatalf("whoami with task token: %v", err)
+	}
+	if len(seenAuth) != 2 || seenAuth[1] != "Bearer tbt_secret_123" {
+		t.Fatalf("expected Bearer task token, got %q", seenAuth[1])
 	}
 }
