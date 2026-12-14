@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -173,5 +174,15 @@ func TestCouncilCmdVisible(t *testing.T) {
 		if err == nil || exitCodeOf(err) != codeUsage || err.Error() != c.want {
 			t.Errorf("council %v: exit %d, %v; want exit 2 %q", c.args, exitCodeOf(err), err, c.want)
 		}
+	}
+}
+
+func TestCoderHomeDir(t *testing.T) {
+	work := filepath.Join(t.TempDir(), "work")
+	if got, want := coderHomeDir(work, ""), filepath.Join(work, "home"); got != want {
+		t.Errorf("two-pod coderHomeDir = %q, want %q", got, want)
+	}
+	if got, want := coderHomeDir(work, "/run/teknoir-council/desk.sock"), filepath.Join(work, ".council"); got != want {
+		t.Errorf("shared-desktop coderHomeDir = %q, want %q", got, want)
 	}
 }

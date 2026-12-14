@@ -35,16 +35,49 @@ type sessionEntry struct {
 // sessionStore is the thread to session map of one Home. A missing, unreadable, corrupt or
 // unknown-version file is an empty map: it never fails a task.
 type sessionStore struct {
+	home    string
 	path    string
 	mu      sync.Mutex
 	threads map[string]sessionEntry
 }
 
+// checkSessionDirs refuses symlinks or non-directories along every managed component from home
+// through <home>/.local/state/teknoirbot, so a symlink planted in a shared parent directory
+// cannot redirect reads or writes of sessions.json.
+func checkSessionDirs(home string) error {
+	for _, dir := range []string{
+		home,
+		filepath.Join(home, ".local"),
+		filepath.Join(home, ".local", "state"),
+		filepath.Join(home, ".local", "state", "teknoirbot"),
+	} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("council coder: the state dir is not a directory")
+		}
+	}
+	return nil
+}
+
 // loadSessions reads the thread to session map of a Home.
 func loadSessions(home string) *sessionStore {
 	s := &sessionStore{
+		home:    home,
 		path:    filepath.Join(home, ".local", "state", "teknoirbot", "sessions.json"),
 		threads: map[string]sessionEntry{},
+	}
+	if err := checkSessionDirs(home); err != nil {
+		return s
+	}
+	info, err := os.Lstat(s.path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return s
 	}
 	data, err := os.ReadFile(s.path)
 	if err != nil {
@@ -84,12 +117,15 @@ func (s *sessionStore) store(thread, session, effort string) error {
 
 // save writes the map, dropping the least recently updated threads beyond MaxSessions.
 //
-// A state directory that is a link is refused: a link planted in one thread's home would have
-// another thread's session file written through it.
+// Any symlink or non-directory along <home>/.local/state/teknoirbot (or at sessions.json itself)
+// is refused so a link planted in a shared parent cannot redirect writes.
 func (s *sessionStore) save() error {
-	if info, err := os.Lstat(filepath.Dir(s.path)); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return errors.New("council coder: the state dir is not a directory")
+	if err := checkSessionDirs(s.home); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(s.path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return errors.New("council coder: the session file is not a regular file")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err

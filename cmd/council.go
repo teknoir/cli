@@ -180,7 +180,7 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 
 	runner := coder.New(coder.Config{
 		WorkRoot:    workDir,
-		Home:        workDir + "/home",
+		Home:        coderHomeDir(workDir, deskSock),
 		Desk:        coderDesk,
 		RelayTokens: relayTokens,
 		RelayURL:    relayURL,
@@ -311,6 +311,17 @@ func councilCaps(ts *tools.Set, d *council.Daemon, desktopReady bool) hub.Caps {
 		Skills:   d.SkillNames(),
 		Features: features,
 	}
+}
+
+// coderHomeDir returns the Home directory for the Coder's daemon-side session store.
+// In shared-desktop mode the daemon (uid 1001) keeps its own private directory under
+// workDir/.council so it never collides with migrated uid-1000 /work/home permissions,
+// stale two-pod OpenCode session IDs, or uid-1000 /work/.coder/opencode directories.
+func coderHomeDir(workDir, deskSock string) string {
+	if deskSock != "" {
+		return filepath.Join(workDir, ".council")
+	}
+	return filepath.Join(workDir, "home")
 }
 
 // resolveTnctlCommand is the command path tnctl's own root finds for an argument list, without the

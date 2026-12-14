@@ -1848,7 +1848,7 @@ func (t *turn) coderTask(workCtx context.Context, r *runRole, index int, task co
 	// os.Root so follow-up outbox I/O never reopens chat-<8> by path.
 	var threadRoot *os.Root
 	outboxReady := false
-	if _, root, dirErr := coder.OpenThreadDir(t.d.cfg.WorkRoot, t.work.ThreadID); dirErr != nil {
+	if threadDir, root, dirErr := coder.OpenThreadDir(t.d.cfg.WorkRoot, t.work.ThreadID); dirErr != nil {
 		if errors.Is(dirErr, coder.ErrWorkdirConflict) {
 			t.cancel(coder.ErrWorkdirConflict)
 			return nil, true
@@ -1857,7 +1857,7 @@ func (t *turn) coderTask(workCtx context.Context, r *runRole, index int, task co
 	} else {
 		threadRoot = root
 		defer func() { _ = threadRoot.Close() }()
-		if err := emptyOutbox(threadRoot); err != nil {
+		if err := t.emptyOutbox(workCtx, threadDir, threadRoot); err != nil {
 			t.d.cfg.Logf("turn=%s empty outbox failed: %v", t.work.ID, err)
 		} else {
 			outboxReady = true
