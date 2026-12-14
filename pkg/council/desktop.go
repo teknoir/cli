@@ -196,21 +196,12 @@ func (t *turn) deskInfo(ctx context.Context) (desktop.Info, error) {
 	return t.d.cfg.Desk.Info(ictx)
 }
 
-// computerToolsetParam builds Anthropic's computer_toolset_20260801 tool parameter.
-// At read (or when XI2 monitoring is unavailable), every acting member is explicitly disabled so
-// only screenshot, zoom, cursor_position and wait are served.
+// computerToolsetParam builds Anthropic's computer_toolset_20260801 tool parameter with all 17
+// member flags set explicitly. At read (or when XI2 monitoring is unavailable), every acting
+// member is explicitly disabled so only screenshot, zoom, cursor_position and wait are served.
 func computerToolsetParam(allowAct bool) anthropic.ToolUnionParam {
-	if allowAct {
-		return anthropic.ToolUnionParam{
-			OfComputerToolset20260801: &anthropic.ComputerToolset20260801Param{
-				Configs: anthropic.ComputerToolsetConfigsParam{
-					Zoom: anthropic.ComputerZoomConfigParam{Enabled: anthropic.Bool(true)},
-				},
-			},
-		}
-	}
-	off := anthropic.Bool(false)
 	on := anthropic.Bool(true)
+	act := anthropic.Bool(allowAct)
 	return anthropic.ToolUnionParam{
 		OfComputerToolset20260801: &anthropic.ComputerToolset20260801Param{
 			Configs: anthropic.ComputerToolsetConfigsParam{
@@ -218,19 +209,19 @@ func computerToolsetParam(allowAct bool) anthropic.ToolUnionParam {
 				Zoom:           anthropic.ComputerZoomConfigParam{Enabled: on},
 				CursorPosition: anthropic.ComputerCursorPositionConfigParam{Enabled: on},
 				Wait:           anthropic.ComputerWaitConfigParam{Enabled: on},
-				LeftClick:      anthropic.ComputerLeftClickConfigParam{Enabled: off},
-				RightClick:     anthropic.ComputerRightClickConfigParam{Enabled: off},
-				MiddleClick:    anthropic.ComputerMiddleClickConfigParam{Enabled: off},
-				DoubleClick:    anthropic.ComputerDoubleClickConfigParam{Enabled: off},
-				TripleClick:    anthropic.ComputerTripleClickConfigParam{Enabled: off},
-				LeftClickDrag:  anthropic.ComputerLeftClickDragConfigParam{Enabled: off},
-				LeftMouseDown:  anthropic.ComputerLeftMouseDownConfigParam{Enabled: off},
-				LeftMouseUp:    anthropic.ComputerLeftMouseUpConfigParam{Enabled: off},
-				MouseMove:      anthropic.ComputerMouseMoveConfigParam{Enabled: off},
-				Scroll:         anthropic.ComputerScrollConfigParam{Enabled: off},
-				Type:           anthropic.ComputerTypeConfigParam{Enabled: off},
-				Key:            anthropic.ComputerKeyConfigParam{Enabled: off},
-				HoldKey:        anthropic.ComputerHoldKeyConfigParam{Enabled: off},
+				LeftClick:      anthropic.ComputerLeftClickConfigParam{Enabled: act},
+				RightClick:     anthropic.ComputerRightClickConfigParam{Enabled: act},
+				MiddleClick:    anthropic.ComputerMiddleClickConfigParam{Enabled: act},
+				DoubleClick:    anthropic.ComputerDoubleClickConfigParam{Enabled: act},
+				TripleClick:    anthropic.ComputerTripleClickConfigParam{Enabled: act},
+				LeftClickDrag:  anthropic.ComputerLeftClickDragConfigParam{Enabled: act},
+				LeftMouseDown:  anthropic.ComputerLeftMouseDownConfigParam{Enabled: act},
+				LeftMouseUp:    anthropic.ComputerLeftMouseUpConfigParam{Enabled: act},
+				MouseMove:      anthropic.ComputerMouseMoveConfigParam{Enabled: act},
+				Scroll:         anthropic.ComputerScrollConfigParam{Enabled: act},
+				Type:           anthropic.ComputerTypeConfigParam{Enabled: act},
+				Key:            anthropic.ComputerKeyConfigParam{Enabled: act},
+				HoldKey:        anthropic.ComputerHoldKeyConfigParam{Enabled: act},
 			},
 		},
 	}
@@ -597,6 +588,17 @@ func (t *turn) runComputerBatch(
 		return out, ev, true
 	}
 
+	cancelAll := func() ([]anthropic.ContentBlockParamUnion, []evidence, bool) {
+		for _, b := range batch {
+			data := map[string]any{"member": r.wire, "id": b.ID, "ok": false, "summary": "cancelled"}
+			if task >= 0 {
+				data["task"] = task
+			}
+			t.poster.Emit(hub.EventToolResult, data)
+		}
+		return nil, nil, false
+	}
+
 	if !t.offersDesktop(r, toolComputer) {
 		return failAll(`"computer" is not a tool this council member may call`)
 	}
@@ -604,7 +606,7 @@ func (t *turn) runComputerBatch(
 	info, err := t.deskInfo(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, nil, false
+			return cancelAll()
 		}
 		return failAll("The shared desktop agent is not reachable: " + redact.Text(err.Error()))
 	}
@@ -652,7 +654,7 @@ func (t *turn) runComputerBatch(
 		})
 		if cerr != nil {
 			if ctx.Err() != nil {
-				return nil, nil, false
+				return cancelAll()
 			}
 			return failAll("Desktop action failed: " + redact.Text(cerr.Error()))
 		}
@@ -1066,19 +1068,26 @@ func (t *turn) runDesktop(ctx context.Context, r *runRole, input json.RawMessage
 	}
 
 	req := desktop.ExecRequest{
-		Argv: []string{"bash", "-c", in.Command},
+		Argv: []string{"/bin/bash", "-c", in.Command},
 		Dir:  dir,
 		Env: map[string]string{
-			"TEKNOIRBOT_TURN":   t.work.ID,
-			"TEKNOIRBOT_MEMBER": r.wire,
+			"TEKNOIRBOT_TURN":    t.work.ID,
+			"TEKNOIRBOT_MEMBER":  r.wire,
+			"TNCTL_BOT_KEY_FILE": "",
+			"TEKNOIRBOT_API":     "",
+			"TEKNOIRBOT_CLAIM":   "",
+			"TNCTL_PROFILE":      "",
 		},
 		TimeoutSec:     timeoutSec,
 		LoginEnv:       true,
 		RespectPrivacy: true,
 	}
 
+	execCtx, cancelExec := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second+deskExecGrace)
+	defer cancelExec()
+
 	buf := &headBuffer{max: actOutputLimit}
-	exit, execErr := t.d.cfg.Desk.Exec(ctx, req, func(ch desktop.ExecChunk) {
+	exit, execErr := t.d.cfg.Desk.Exec(execCtx, req, func(ch desktop.ExecChunk) {
 		if ch.Out != "" {
 			_, _ = buf.Write([]byte(ch.Out))
 		}
@@ -1088,6 +1097,10 @@ func (t *turn) runDesktop(ctx context.Context, r *runRole, input json.RawMessage
 	})
 	if execErr != nil && ctx.Err() != nil {
 		return tools.Result{}, ctx.Err()
+	}
+	if execErr != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		exit = timeoutExit
+		execErr = nil
 	}
 	if execErr != nil && exit == 1 && len(buf.buf) == 0 {
 		return actError("run_desktop failed: " + redact.Text(execErr.Error())), nil

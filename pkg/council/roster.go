@@ -58,11 +58,12 @@ func legacyMember(slug string) bool {
 // turnCouncil is the council one turn runs: the platform's snapshot, or the embedded Standard
 // council when the platform sent none.
 type turnCouncil struct {
-	snap     *hub.Snapshot // this turn's own snapshot: never shared with another turn; Hash "legacy" on the legacy path
-	botLevel string        // the bot's own access level this turn (its whoami answer, levelOrNone'd)
-	lead     *runRole      // nil on member turns
-	members  []*runRole    // roster order
-	reviewer *runRole      // nil when the council has none
+	snap         *hub.Snapshot // this turn's own snapshot: never shared with another turn; Hash "legacy" on the legacy path
+	botLevel     string        // the bot's own access level this turn (its whoami answer, levelOrNone'd)
+	lead         *runRole      // nil on member turns
+	members      []*runRole    // roster order
+	reviewer     *runRole      // nil when the council has none
+	deskDisabled bool          // true at runtime when the daemon has no Desk client configured
 }
 
 // runRole is one role as it runs in this turn.
@@ -277,9 +278,15 @@ func (r *runRole) hasDesktopTools() bool {
 	return false
 }
 
+// desktopReady reports whether this turn has shared-desktop mode enabled in both the snapshot and
+// the daemon configuration.
+func (c *turnCouncil) desktopReady() bool {
+	return c != nil && c.snap != nil && c.snap.DesktopShared && !c.deskDisabled
+}
+
 // desktopMember returns the first council member that holds desktop tools (e.g. operator), or nil.
 func (c *turnCouncil) desktopMember() *runRole {
-	if c == nil || c.snap == nil || !c.snap.DesktopShared {
+	if !c.desktopReady() {
 		return nil
 	}
 	for _, r := range c.members {
@@ -292,12 +299,12 @@ func (c *turnCouncil) desktopMember() *runRole {
 
 // leadHasDesktop reports whether this turn's lead has shared-desktop tools available.
 func (c *turnCouncil) leadHasDesktop() bool {
-	return c != nil && c.snap != nil && c.snap.DesktopShared && c.lead != nil && c.lead.hasDesktopTools()
+	return c.desktopReady() && c.lead != nil && c.lead.hasDesktopTools()
 }
 
 // leadRunsDesktop reports whether this turn's lead was offered run_desktop at creator.
 func (c *turnCouncil) leadRunsDesktop() bool {
-	return c.leadActs() && c.snap != nil && c.snap.DesktopShared && slices.Contains(c.lead.Tools, toolRunDesktop)
+	return c.leadActs() && c.desktopReady() && slices.Contains(c.lead.Tools, toolRunDesktop)
 }
 
 // convenable reports whether a task may be convened for the role at the level it runs at. A data

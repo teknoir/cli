@@ -854,7 +854,7 @@ func gitEnv(env []string) []string {
 // has a wall time, and Wait does not wait for a grandchild that holds its output.
 func gitCommand(git, dir string, env []string, args ...string) (*exec.Cmd, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
-	full := append([]string{"-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"}, args...)
+	full := append([]string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"}, args...)
 	cmd := exec.CommandContext(ctx, git, full...)
 	cmd.Dir = dir
 	cmd.Env = gitEnv(env)
@@ -915,18 +915,24 @@ func (r *Runner) checkOpenCode(configFile string) error {
 
 // changed is git status --porcelain of the work directory, bounded.
 func (r *Runner) changed(dir string, env []string) []string {
-	changed := []string{}
 	git, err := lookPath("git", env)
 	if err != nil {
-		return changed
+		return []string{}
 	}
 	cmd, cancel := gitCommand(git, dir, env, "status", "--porcelain")
 	defer cancel()
 	out, err := cmd.Output()
 	if err != nil {
-		return changed
+		return []string{}
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	return parsePorcelain(string(out))
+}
+
+// parsePorcelain parses bounded lines from `git status --porcelain`, dropping empty lines and
+// the daemon's own .thread marker.
+func parsePorcelain(out string) []string {
+	changed := []string{}
+	for _, line := range strings.Split(out, "\n") {
 		if strings.TrimSpace(line) == "" || strings.TrimSpace(line) == "?? .thread" {
 			continue
 		}

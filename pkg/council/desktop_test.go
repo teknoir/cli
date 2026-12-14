@@ -229,6 +229,7 @@ func makeDesktopTurn(t *testing.T, level string, shared bool, desk Desk, relayTo
 		t.Fatal(err)
 	}
 	tt := d.newTurn(work)
+	c.deskDisabled = d.cfg.Desk == nil
 	tt.council = c
 	tt.poster = p
 	return tt, p
@@ -274,18 +275,24 @@ func TestComputerToolsetParamPerLevelAndXI2(t *testing.T) {
 		}
 	}
 
-	// At creator with XI2=true, acting members are not disabled and zoom is enabled.
+	// At creator with XI2=true, all 17 members (4 look + 13 act) are explicitly enabled.
 	ttCreator, _ := makeDesktopTurn(t, tools.LevelCreator, true, desk, nil, "")
 	cParams := ttCreator.localToolsFor(ttCreator.council.lead)
 	rawCreator, _ := json.Marshal(cParams[0])
 	var objCreator map[string]any
 	_ = json.Unmarshal(rawCreator, &objCreator)
 	cfgsCreator := objCreator["configs"].(map[string]any)
-	if z, ok := cfgsCreator["zoom"].(map[string]any); !ok || z["enabled"] != true {
-		t.Fatalf("creator config[zoom] = %v, want enabled:true", cfgsCreator["zoom"])
+	all17 := []string{
+		"screenshot", "zoom", "cursor_position", "wait",
+		"left_click", "right_click", "middle_click", "double_click", "triple_click",
+		"left_click_drag", "left_mouse_down", "left_mouse_up", "mouse_move",
+		"scroll", "type", "key", "hold_key",
 	}
-	if _, hasClick := cfgsCreator["left_click"]; hasClick {
-		t.Fatalf("creator with XI2=true should not disable left_click: %v", cfgsCreator)
+	for _, member := range all17 {
+		m, ok := cfgsCreator[member].(map[string]any)
+		if !ok || m["enabled"] != true {
+			t.Errorf("creator config[%s] = %v, want enabled:true", member, cfgsCreator[member])
+		}
 	}
 
 	// At creator with XI2=false, acting members are withheld (look-only fallback).
@@ -508,13 +515,18 @@ func TestRunTnctlSharedModeKeyBoundaryAndRefusedDesktop(t *testing.T) {
 	var seenTok string
 	var tokValidDuring bool
 	desk.execFn = func(ctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (int, error) {
+		if len(req.Argv) == 0 || req.Argv[0] != defaultDeskTnctlBinary {
+			t.Errorf("desk tnctl Argv[0] = %v, want %q", req.Argv, defaultDeskTnctlBinary)
+		}
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			t.Error("runTnctlViaDesk passed context without daemon-side deadline")
+		}
 		seenTok = req.Env["TEKNOIRBOT_TASK_TOKEN"]
 		_, tokValidDuring = tokens.Validate(seenTok)
-		if _, leaked := req.Env["TNCTL_BOT_KEY_FILE"]; leaked {
-			t.Error("TNCTL_BOT_KEY_FILE leaked to desk exec")
-		}
-		if _, leaked := req.Env["TEKNOIRBOT_CLAIM"]; leaked {
-			t.Error("TEKNOIRBOT_CLAIM leaked to desk exec")
+		for _, blanked := range []string{"TNCTL_BOT_KEY_FILE", "TEKNOIRBOT_CLAIM", "TEKNOIRBOT_API", "TNCTL_PROFILE"} {
+			if val, present := req.Env[blanked]; !present || val != "" {
+				t.Errorf("Env[%q] = (%q, present=%v), want explicitly blanked \"\"", blanked, val, present)
+			}
 		}
 		onChunk(desktop.ExecChunk{Out: "PLAY RECAP ok\n"})
 		return 0, nil
@@ -541,10 +553,19 @@ func TestRunTnctlSharedModeKeyBoundaryAndRefusedDesktop(t *testing.T) {
 		t.Fatal("relay task token not revoked after ansible-playbook")
 	}
 
-	// 2. Normal run_tnctl runs locally with cwd in the private 0700 reportDir, NOT under WorkRoot.
+	// 2. Normal run_tnctl runs locally with cwd in the private 0700 reportDir, NOT under WorkRoot,
+	// and redacts secrets in output in shared mode.
+	fakeActExec(t, func(_ context.Context, _ string, _ []string, _ []string, dir string, _ time.Duration) (int, string, bool, error) {
+		calledLocal = true
+		localDir = dir
+		return 0, "ok tbk1.secretkey1234567890", false, nil
+	})
 	resGet := tt.runTnctl(tt.council.lead, json.RawMessage(`{"args":["robots","get"],"why":"list"}`))
 	if resGet.IsError || !calledLocal {
 		t.Fatalf("robots get failed: err=%v local=%v text=%q", resGet.IsError, calledLocal, resGet.Text)
+	}
+	if strings.Contains(resGet.Text, "tbk1.secretkey1234567890") {
+		t.Fatalf("shared-mode run_tnctl output leaked secret: %q", resGet.Text)
 	}
 	if strings.HasPrefix(filepath.Clean(localDir), filepath.Clean(tt.d.cfg.WorkRoot)) {
 		t.Fatalf("shared-mode run_tnctl ran with cwd %q inside WorkRoot %q", localDir, tt.d.cfg.WorkRoot)
@@ -623,7 +644,92 @@ func TestDesktopPromptsOnlyWhenShared(t *testing.T) {
 	if !strings.Contains(opSys, "16-screenshot budget") {
 		t.Fatalf("operator prompt missing screenshot budget guidance: %s", opSys)
 	}
+
+	// Consistency: when snapshot has DesktopShared=true but daemon has Desk=nil, desktop prompt
+	// helpers must all report disabled consistently with desktopEnabled().
+	ttNoDesk, _ := makeDesktopTurn(t, tools.LevelCreator, true, nil, nil, "")
+	if ttNoDesk.council.leadHasDesktop() || ttNoDesk.council.leadRunsDesktop() || ttNoDesk.council.desktopMember() != nil {
+		t.Fatalf("expected desktop helpers disabled when Desk==nil")
+	}
 	_ = errors.New
 	_ = anthropic.Bool
 	_ = model.ModelSonnet
+}
+
+func TestComputerBatchCancelEmitsResultsAndPeekRecoversPanic(t *testing.T) {
+	// 1. Mid-batch context cancellation emits cancelled tool_result for every emitted tool_call.
+	desk := defaultFakeDesk()
+	ctx, cancel := context.WithCancel(context.Background())
+	desk.compFn = func(cctx context.Context, req desktop.ComputerRequest) (desktop.ComputerResponse, error) {
+		cancel()
+		return desktop.ComputerResponse{}, cctx.Err()
+	}
+	tt, poster := makeDesktopTurn(t, tools.LevelCreator, true, desk, nil, "")
+	blocks := []toolUse{
+		{ID: "c1", Name: "left_click", ToolsetName: computerToolsetName, Input: json.RawMessage(`{"coordinate":[10,20]}`)},
+		{ID: "c2", Name: "screenshot", ToolsetName: computerToolsetName, Input: json.RawMessage(`{}`)},
+	}
+	_, _, ok := tt.runToolBlocks(ctx, tt.council.lead, -1, blocks, nil)
+	if ok {
+		t.Fatal("expected runToolBlocks to return ok=false on cancel")
+	}
+	var calls, resCount int
+	for _, e := range poster.events {
+		switch e.Type {
+		case hub.EventToolCall:
+			calls++
+		case hub.EventToolResult:
+			resCount++
+			if m, _ := e.Data.(map[string]any); m["summary"] != "cancelled" {
+				t.Errorf("cancelled tool_result summary = %v, want cancelled", m["summary"])
+			}
+		}
+	}
+	if calls != 2 || resCount != 2 {
+		t.Fatalf("calls=%d results=%d, want 2/2", calls, resCount)
+	}
+
+	// 2. desktop_peek recovers from a panic in Desk.Peek without crashing the daemon.
+	ttPanic, _ := makeDesktopTurn(t, tools.LevelCreator, true, panicPeekDesk{fakeDesk: defaultFakeDesk()}, nil, "")
+	res, _, ok := ttPanic.runToolBlocks(context.Background(), ttPanic.council.lead, -1, []toolUse{
+		{ID: "p1", Name: toolDesktopPeek, Input: json.RawMessage(`{"id":"0x1e00003"}`)},
+	}, nil)
+	if !ok || len(res) != 1 || res[0].OfToolResult == nil || !res[0].OfToolResult.IsError.Value {
+		t.Fatalf("expected recovered error tool_result, got ok=%v res=%+v", ok, res)
+	}
+
+	// 3. run_desktop uses /bin/bash, blanks sensitive env vars, and passes a context deadline.
+	deskRun := defaultFakeDesk()
+	var seenReq desktop.ExecRequest
+	var seenDeadline bool
+	deskRun.execFn = func(cctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (int, error) {
+		seenReq = req
+		_, seenDeadline = cctx.Deadline()
+		onChunk(desktop.ExecChunk{Out: "hi\n"})
+		return 0, nil
+	}
+	ttRun, _ := makeDesktopTurn(t, tools.LevelCreator, true, deskRun, nil, "")
+	resRun, err := ttRun.runDesktop(context.Background(), ttRun.council.lead, json.RawMessage(`{"command":"echo hi","why":"check","timeoutSec":5}`))
+	if err != nil || resRun.IsError {
+		t.Fatalf("runDesktop failed: err=%v res=%+v", err, resRun)
+	}
+	if len(seenReq.Argv) == 0 || seenReq.Argv[0] != "/bin/bash" {
+		t.Errorf("run_desktop Argv[0] = %v, want /bin/bash", seenReq.Argv)
+	}
+	if !seenDeadline {
+		t.Error("run_desktop passed context without daemon-side deadline")
+	}
+	for _, blanked := range []string{"TNCTL_BOT_KEY_FILE", "TEKNOIRBOT_CLAIM", "TEKNOIRBOT_API", "TNCTL_PROFILE"} {
+		if val, present := seenReq.Env[blanked]; !present || val != "" {
+			t.Errorf("run_desktop Env[%q] = (%q, present=%v), want explicitly blanked \"\"", blanked, val, present)
+		}
+	}
+}
+
+type panicPeekDesk struct {
+	*fakeDesk
+}
+
+func (panicPeekDesk) Peek(context.Context, desktop.PeekRequest) (desktop.PeekResponse, error) {
+	panic("simulated peek panic")
 }

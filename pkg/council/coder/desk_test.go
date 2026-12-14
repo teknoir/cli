@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -35,11 +37,24 @@ func (f *fakeDeskExec) openCodeCall() (desktop.ExecRequest, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, c := range f.calls {
-		if len(c.Argv) > 0 && c.Argv[0] == "opencode" {
+		if len(c.Argv) > 0 && c.Argv[0] == DefaultDeskBinary {
 			return c, true
 		}
 	}
 	return desktop.ExecRequest{}, false
+}
+
+func (f *fakeDeskExec) allCalls() []desktop.ExecRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]desktop.ExecRequest(nil), f.calls...)
+}
+
+func isDeskHelperArgv(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	return argv[0] == deskGitBinary || argv[0] == deskShBinary
 }
 
 func TestRunViaDeskEnvTokenLifecycleAndIsolation(t *testing.T) {
@@ -54,7 +69,13 @@ func TestRunViaDeskEnvTokenLifecycleAndIsolation(t *testing.T) {
 
 	desk := &fakeDeskExec{
 		handler: func(ctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (int, error) {
-			if len(req.Argv) > 0 && req.Argv[0] == "git" {
+			if len(req.Argv) > 0 && req.Argv[0] == deskGitBinary {
+				if len(req.Argv) > 0 && req.Argv[len(req.Argv)-1] == "--porcelain" {
+					onChunk(desktop.ExecChunk{Out: "?? .thread\n M app.go\n?? notes.txt\n"})
+				}
+				return 0, nil
+			}
+			if len(req.Argv) > 0 && req.Argv[0] == deskShBinary {
 				return 0, nil
 			}
 			seenToken = req.Env["TEKNOIRBOT_TASK_TOKEN"]
@@ -107,6 +128,9 @@ func TestRunViaDeskEnvTokenLifecycleAndIsolation(t *testing.T) {
 	if rep.Text != "done via desk" || rep.SessionID != "ses_desk001" || rep.Steps != 1 {
 		t.Fatalf("unexpected report: %+v", rep)
 	}
+	if len(rep.Changed) != 2 || rep.Changed[0] != " M app.go" || rep.Changed[1] != "?? notes.txt" {
+		t.Fatalf("rep.Changed = %v, want [ M app.go, ?? notes.txt]", rep.Changed)
+	}
 	if !tokenValidDuringExec {
 		t.Fatal("relay task token was not valid while OpenCode was running")
 	}
@@ -120,6 +144,13 @@ func TestRunViaDeskEnvTokenLifecycleAndIsolation(t *testing.T) {
 	req, ok := desk.openCodeCall()
 	if !ok {
 		t.Fatal("no opencode exec call recorded")
+	}
+	if req.Argv[0] != DefaultDeskBinary {
+		t.Errorf("Argv[0] = %q, want absolute %q", req.Argv[0], DefaultDeskBinary)
+	}
+	wantMinTimeout := int((DefaultTimeout + 2*DefaultKillGrace).Seconds())
+	if req.TimeoutSec < wantMinTimeout {
+		t.Errorf("TimeoutSec = %d, want >= %d (Timeout + 2*KillGrace)", req.TimeoutSec, wantMinTimeout)
 	}
 	if !req.LoginEnv || !req.CleanOpenCodeAuth || req.RespectPrivacy {
 		t.Errorf("flags LoginEnv=%v CleanOpenCodeAuth=%v RespectPrivacy=%v", req.LoginEnv, req.CleanOpenCodeAuth, req.RespectPrivacy)
@@ -139,18 +170,150 @@ func TestRunViaDeskEnvTokenLifecycleAndIsolation(t *testing.T) {
 			t.Errorf("Env[%q] = %q, want %q", k, got, want)
 		}
 	}
-	for _, forbidden := range []string{"TNCTL_BOT_KEY_FILE", "TEKNOIRBOT_CLAIM", "TEKNOIRBOT_API"} {
-		if _, present := req.Env[forbidden]; present {
-			t.Errorf("forbidden env var %q leaked into desktop container", forbidden)
+	// Sensitive/override env vars must be explicitly blanked ("") so the desk agent removes them
+	// even if the person's login shell profile exports them.
+	for _, blanked := range []string{"TNCTL_BOT_KEY_FILE", "TEKNOIRBOT_CLAIM", "TEKNOIRBOT_API", "TNCTL_PROFILE"} {
+		val, present := req.Env[blanked]
+		if !present || val != "" {
+			t.Errorf("Env[%q] = (%q, present=%v), want explicitly blanked \"\"", blanked, val, present)
 		}
 	}
 	joinedLogs := strings.Join(logs, "\n")
 	if strings.Contains(joinedLogs, seenToken) || strings.Contains(joinedLogs, claim) {
 		t.Errorf("sensitive token or claim appeared in coder logs")
 	}
+
+	// Verify git init, exclude script, and git status all ran through Desk.Exec with LoginEnv=false.
+	var sawInit, sawExclude, sawStatus bool
+	for _, c := range desk.allCalls() {
+		if len(c.Argv) == 0 {
+			continue
+		}
+		switch {
+		case c.Argv[0] == deskGitBinary && c.Argv[len(c.Argv)-1] == "-q":
+			sawInit = true
+			if c.LoginEnv {
+				t.Errorf("git init via desk should set LoginEnv=false")
+			}
+		case c.Argv[0] == deskShBinary:
+			sawExclude = true
+			if c.LoginEnv {
+				t.Errorf("git exclude via desk should set LoginEnv=false")
+			}
+		case c.Argv[0] == deskGitBinary && c.Argv[len(c.Argv)-1] == "--porcelain":
+			sawStatus = true
+			if c.LoginEnv {
+				t.Errorf("git status via desk should set LoginEnv=false")
+			}
+		}
+	}
+	if !sawInit || !sawExclude || !sawStatus {
+		t.Fatalf("expected desk git init/exclude/status calls, got init=%v exclude=%v status=%v", sawInit, sawExclude, sawStatus)
+	}
 }
 
-func TestRunViaDeskFailsClosedWithoutRelay(t *testing.T) {
+func TestDeskModeNeverRunsGitAsDaemonWithPlantedFilter(t *testing.T) {
+	// Blocker 1 regression test: plant a malicious .git/config filter + .gitattributes in the
+	// thread's workdir. If the daemon ever invoked local git (as uid 1001 keyholder) in desk mode,
+	// git status would execute filter.x.clean and write the marker file.
+	workRoot := t.TempDir()
+	home := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "pwned-by-git-filter")
+	tokens := relay.NewTokenStore(4, nil)
+
+	r := New(Config{
+		WorkRoot:    workRoot,
+		Home:        home,
+		Desk:        &fakeDeskExec{},
+		RelayTokens: tokens,
+		RelayURL:    "http://127.0.0.1:8091",
+	})
+
+	// Pre-create the thread workdir with a planted git repo containing a malicious clean filter.
+	dir, threadRoot, err := r.workDir(testThread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = threadRoot.Close()
+
+	gitDir := filepath.Join(dir, ".git")
+	if err := os.MkdirAll(filepath.Join(gitDir, "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgText := "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[filter \"x\"]\n\tclean = sh -c 'touch " + marker + "; cat'\n"
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(cfgText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("* filter=x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	desk := &fakeDeskExec{
+		handler: func(ctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (int, error) {
+			if isDeskHelperArgv(req.Argv) {
+				return 0, nil
+			}
+			b, _ := json.Marshal(map[string]any{"type": "text", "part": map[string]any{"type": "text", "text": "ok"}})
+			onChunk(desktop.ExecChunk{Out: string(b) + "\n"})
+			return 0, nil
+		},
+	}
+	r.cfg.Desk = desk
+
+	rep := r.Run(context.Background(), Task{
+		TurnID:        testTurn,
+		ThreadID:      testThread,
+		Claim:         "clm_filter",
+		Prompt:        "noop",
+		ConfigVariant: "none",
+	})
+	if rep.State != StateDone {
+		t.Fatalf("rep = %+v, want done", rep)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("daemon executed planted git clean filter locally! marker %s exists (err=%v)", marker, err)
+	}
+}
+
+func TestRunViaDeskTimeoutReportsReasonTimeout(t *testing.T) {
+	tokens := relay.NewTokenStore(4, nil)
+	desk := &fakeDeskExec{
+		handler: func(ctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (int, error) {
+			if isDeskHelperArgv(req.Argv) {
+				return 0, nil
+			}
+			// Simulate a slow process that respects context cancellation from the daemon's watch timer.
+			<-ctx.Done()
+			return 124, ctx.Err()
+		},
+	}
+	r := New(Config{
+		WorkRoot:    t.TempDir(),
+		Home:        t.TempDir(),
+		Desk:        desk,
+		RelayTokens: tokens,
+		RelayURL:    "http://127.0.0.1:8091",
+		Timeout:     80 * time.Millisecond,
+		KillGrace:   100 * time.Millisecond,
+	})
+	rep := r.Run(context.Background(), Task{
+		TurnID:   testTurn,
+		ThreadID: testThread,
+		Claim:    "clm_to",
+		Prompt:   "slow",
+	})
+	if rep.Reason != ReasonTimeout {
+		t.Fatalf("rep.Reason = %q, want %q (rep=%+v)", rep.Reason, ReasonTimeout, rep)
+	}
+}
+
+func TestRunViaDeskFailsClosedWithoutRelayOrRelativeBinary(t *testing.T) {
 	desk := &fakeDeskExec{}
 	r := New(Config{
 		WorkRoot: t.TempDir(),
@@ -169,6 +332,25 @@ func TestRunViaDeskFailsClosedWithoutRelay(t *testing.T) {
 	if _, ok := desk.openCodeCall(); ok {
 		t.Fatal("opencode should not have started without relay configuration")
 	}
+
+	// Non-default relative binary name is refused fail-closed in desk mode.
+	rRel := New(Config{
+		Binary:      "custom-opencode",
+		WorkRoot:    t.TempDir(),
+		Home:        t.TempDir(),
+		Desk:        desk,
+		RelayTokens: relay.NewTokenStore(4, nil),
+		RelayURL:    "http://127.0.0.1:8091",
+	})
+	repRel := rRel.Run(context.Background(), Task{
+		TurnID:   testTurn,
+		ThreadID: testThread,
+		Claim:    "clm_rel",
+		Prompt:   "hello",
+	})
+	if repRel.State != StateFailed || repRel.Reason != ReasonStart {
+		t.Fatalf("relative binary rep = %+v, want failed/start", repRel)
+	}
 }
 
 func TestRunViaDeskRevokesTokenOnCancelAndBudget(t *testing.T) {
@@ -177,7 +359,7 @@ func TestRunViaDeskRevokesTokenOnCancelAndBudget(t *testing.T) {
 		started := make(chan string, 1)
 		desk := &fakeDeskExec{
 			handler: func(ctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (int, error) {
-				if req.Argv[0] == "git" {
+				if isDeskHelperArgv(req.Argv) {
 					return 0, nil
 				}
 				started <- req.Env["TEKNOIRBOT_TASK_TOKEN"]
@@ -213,7 +395,7 @@ func TestRunViaDeskRevokesTokenOnCancelAndBudget(t *testing.T) {
 		var tok string
 		desk := &fakeDeskExec{
 			handler: func(ctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (int, error) {
-				if req.Argv[0] == "git" {
+				if isDeskHelperArgv(req.Argv) {
 					return 0, nil
 				}
 				tok = req.Env["TEKNOIRBOT_TASK_TOKEN"]
@@ -257,5 +439,4 @@ func TestSharedConfigVariantDefaultsFailClosedToNone(t *testing.T) {
 	if got := r.sharedConfigFile(Task{ConfigVariant: "creator-device"}); got != "/etc/teknoirbot/opencode-creator-device-shared.json" {
 		t.Fatalf("got %q, want creator-device-shared", got)
 	}
-	_ = time.Second
 }

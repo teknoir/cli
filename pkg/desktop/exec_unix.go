@@ -350,7 +350,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		if errMsg == "" {
 			errMsg = ctx.Err().Error()
 		}
-		if exitCode == 0 {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || exitCode == 0 {
 			exitCode = 124
 		}
 	}

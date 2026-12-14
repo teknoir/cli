@@ -692,6 +692,9 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 	}
 	report, hasReport := readActReport(reportPath)
 	verb, isDeviceCheck := actReportVerb(path)
+	if t.d != nil && t.d.cfg.Desk != nil {
+		out = redact.Text(out)
+	}
 	res := tools.Output("tnctl", out)
 	res.ActRead = hasReport && isDeviceCheck && report.Verb == verb && actReportRead(report)
 	lead := fmt.Sprintf("exit %d", exit)
@@ -729,8 +732,19 @@ func isLocalCodeTnctlCommand(path []string) bool {
 	return false
 }
 
+const (
+	// defaultDeskTnctlBinary is the pinned tnctl executable inside the shared desktop container.
+	// Using an absolute path ensures a user-installed binary on login PATH cannot hijack a turn.
+	defaultDeskTnctlBinary = "/usr/local/bin/tnctl"
+	// deskExecGrace is the daemon-side deadline buffer added on top of ExecRequest.TimeoutSec so
+	// a hung desk agent cannot hold a tool call open until the turn deadline.
+	deskExecGrace = 15 * time.Second
+)
+
 // runTnctlViaDesk runs a local-code tnctl command (ansible, ansible-playbook, port-forward) inside
 // the desktop container as uid 1000 via the desk agent with a short-lived relay task token.
+// TNCTL_ACT_REPORT is intentionally omitted here because reportDir is council-private (0700);
+// leaving ActRead=false errs on the safe side so the Critic still inspects ansible/port-forward runs.
 func (t *turn) runTnctlViaDesk(r *runRole, args []string, plan actTimePlan) tools.Result {
 	relayURL := strings.TrimRight(strings.TrimSpace(t.d.cfg.RelayURL), "/")
 	if t.d.cfg.RelayTokens == nil || relayURL == "" {
@@ -759,7 +773,7 @@ func (t *turn) runTnctlViaDesk(r *runRole, args []string, plan actTimePlan) tool
 		timeoutSec = 1
 	}
 	req := desktop.ExecRequest{
-		Argv: append([]string{"tnctl"}, args...),
+		Argv: append([]string{defaultDeskTnctlBinary}, args...),
 		Dir:  dir,
 		Env: map[string]string{
 			"TEKNOIRBOT_RELAY":      relayURL,
@@ -767,13 +781,20 @@ func (t *turn) runTnctlViaDesk(r *runRole, args []string, plan actTimePlan) tool
 			"TEKNOIRBOT_TURN":       t.work.ID,
 			"TEKNOIRBOT_MEMBER":     r.wire,
 			"TNCTL_APPROVAL_WAIT":   plan.wait.String(),
+			"TNCTL_BOT_KEY_FILE":    "",
+			"TEKNOIRBOT_API":        "",
+			"TEKNOIRBOT_CLAIM":      "",
+			"TNCTL_PROFILE":         "",
 		},
 		TimeoutSec:     timeoutSec,
 		LoginEnv:       true,
 		RespectPrivacy: false,
 	}
+	execCtx, cancelExec := context.WithTimeout(t.ctx, time.Duration(timeoutSec)*time.Second+deskExecGrace)
+	defer cancelExec()
+
 	buf := &headBuffer{max: actOutputLimit}
-	exit, execErr := t.d.cfg.Desk.Exec(t.ctx, req, func(ch desktop.ExecChunk) {
+	exit, execErr := t.d.cfg.Desk.Exec(execCtx, req, func(ch desktop.ExecChunk) {
 		if ch.Out != "" {
 			_, _ = buf.Write([]byte(ch.Out))
 		}
@@ -781,6 +802,10 @@ func (t *turn) runTnctlViaDesk(r *runRole, args []string, plan actTimePlan) tool
 			_, _ = buf.Write([]byte(ch.Err))
 		}
 	})
+	if execErr != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) && t.ctx.Err() == nil {
+		exit = timeoutExit
+		execErr = nil
+	}
 	if execErr != nil && exit == 1 && len(buf.buf) == 0 {
 		return actError("tnctl did not run: " + redact.Text(execErr.Error()))
 	}

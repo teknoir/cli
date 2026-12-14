@@ -55,6 +55,15 @@ func TestExecSetsidTimeoutCancelKillsGroupShutdownAndUTF8(t *testing.T) {
 		t.Fatalf("expected non-zero exit or error on setsid timeout, got exit=%d err=%v", exitCode, err)
 	}
 
+	// 1b. A process killed by SIGTERM at the exec deadline must report exitCode 124 (not -1).
+	toExit, _ := c.Exec(ctx, ExecRequest{
+		Argv:       []string{"/bin/sleep", "30"},
+		TimeoutSec: 1,
+	}, nil)
+	if toExit != 124 {
+		t.Fatalf("SIGTERM timeout exitCode = %d, want 124", toExit)
+	}
+
 	// 2. Cancel mid-exec verifies the server actually killed the process group (child PID gone).
 	pidFile := filepath.Join(dir, "child.pid")
 	execCtx, execCancel := context.WithCancel(ctx)

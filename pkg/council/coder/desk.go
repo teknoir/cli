@@ -17,6 +17,60 @@ import (
 	"github.com/teknoir/cli/pkg/redact"
 )
 
+const (
+	// DefaultDeskBinary is the pinned OpenCode executable inside the shared desktop container.
+	// Using an absolute path ensures a user-installed binary in ~/.local/bin or Homebrew cannot
+	// hijack a Coder turn via login PATH.
+	DefaultDeskBinary = "/usr/local/bin/opencode"
+
+	deskGitBinary = "/usr/bin/git"
+	deskShBinary  = "/bin/sh"
+	deskGitGrace  = 5 * time.Second
+)
+
+// deskExcludeScript ensures .git/info/exclude contains the daemon-managed workspace paths when
+// executed as uid 1000 (the owner of .git in shared mode). Uses fixed literals only and refuses
+// symlinks at .git, .git/info or .git/info/exclude.
+const deskExcludeScript = `set -e
+[ -d .git ] && [ ! -L .git ] || exit 0
+mkdir -p .git/info
+[ ! -L .git/info ] && [ ! -L .git/info/exclude ] || exit 0
+if [ ! -e .git/info/exclude ]; then
+  : > .git/info/exclude
+fi
+[ -f .git/info/exclude ] && [ ! -L .git/info/exclude ] || exit 0
+if [ -s .git/info/exclude ] && [ "$(tail -c 1 .git/info/exclude | wc -l)" -eq 0 ]; then
+  printf '\n' >> .git/info/exclude
+fi
+for p in '.thread' 'inbox/' 'outbox/'; do
+  grep -qxF -- "$p" .git/info/exclude || printf '%s\n' "$p" >> .git/info/exclude
+done`
+
+// deskBinary returns the absolute executable path for OpenCode inside the desktop container.
+func (r *Runner) deskBinary() (string, error) {
+	if r.cfg.Binary == "" || r.cfg.Binary == DefaultBinary {
+		return DefaultDeskBinary, nil
+	}
+	if filepath.IsAbs(r.cfg.Binary) {
+		return r.cfg.Binary, nil
+	}
+	return "", fmt.Errorf("council coder: desk mode requires an absolute opencode binary path, got %q", r.cfg.Binary)
+}
+
+// deskGitEnv returns a clean environment override for git/sh helpers run via the desk agent:
+// disables user/system git config and strips bot/personal auth variables.
+func deskGitEnv() map[string]string {
+	return map[string]string{
+		"GIT_CONFIG_GLOBAL":   "/dev/null",
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_OPTIONAL_LOCKS":  "0",
+		"TNCTL_BOT_KEY_FILE":  "",
+		"TEKNOIRBOT_API":      "",
+		"TEKNOIRBOT_CLAIM":    "",
+		"TNCTL_PROFILE":       "",
+	}
+}
+
 // sharedConfigFile is the OpenCode config file for a shared-desktop Coder task:
 // opencode-<variant>-shared.json beside Config.ConfigFile. Empty variant fails closed to "none".
 func (r *Runner) sharedConfigFile(task Task) string {
@@ -42,6 +96,13 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 		r.cfg.Logf("coder: turn %s: desk mode missing relay configuration", turn)
 		return rep
 	}
+	bin, err := r.deskBinary()
+	if err != nil {
+		rep.Reason = ReasonStart
+		rep.Error = cutTotal(sanitize(err.Error()), MaxErrorBytes)
+		r.cfg.Logf("coder: turn %s: %v", turn, err)
+		return rep
+	}
 
 	dir, threadRoot, err := r.workDir(thread)
 	if err != nil {
@@ -56,8 +117,8 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 	}
 	defer func() { _ = threadRoot.Close() }()
 
-	// Initialize git via the desk agent so .git is owned by uid 1000 (matching the person's
-	// terminals and OpenCode), then maintain daemon-managed excludes via os.Root.
+	// Initialize git and excludes via the desk agent as uid 1000; the uid-1001 daemon never runs
+	// git against a uid-1000-controlled repository.
 	r.gitInitDesk(ctx, dir, threadRoot)
 
 	sessions := loadSessions(r.cfg.Home)
@@ -72,12 +133,20 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 	args := r.argv(task, session, effort)
 	configFile := r.sharedConfigFile(task)
 
+	// Give the desk agent Timeout + 2*KillGrace so the daemon's own watch timer always fires first
+	// and reports ReasonTimeout instead of racing the agent into ReasonExit.
+	agentTimeout := r.cfg.Timeout + 2*r.cfg.KillGrace
+	timeoutSec := int(math.Ceil(agentTimeout.Seconds()))
+	if timeoutSec < 1 {
+		timeoutSec = 1
+	}
+
 	// Mint a short-lived task token bound to this turn and claim. Never logged.
 	tok, revoke, err := r.cfg.RelayTokens.Issue(relay.TaskGrant{
 		Turn:     turn,
 		Claim:    task.Claim,
 		Member:   "coder",
-		Deadline: time.Now().Add(r.cfg.Timeout + time.Minute),
+		Deadline: time.Now().Add(agentTimeout + time.Minute),
 	})
 	if err != nil {
 		rep.Reason = ReasonStart
@@ -87,6 +156,8 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 	}
 	defer revoke()
 
+	// Explicitly blank sensitive/override env vars so a person's login profile cannot redirect
+	// tnctl into direct or personal mode during a Coder turn.
 	envMap := map[string]string{
 		"OPENCODE_CONFIG":                 configFile,
 		"XDG_CONFIG_HOME":                 r.cfg.ConfigHome,
@@ -96,17 +167,17 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 		"TEKNOIRBOT_TASK_TOKEN":           tok,
 		"TEKNOIRBOT_MEMBER":               "coder",
 		"TEKNOIRBOT_TURN":                 turn,
+		"TNCTL_BOT_KEY_FILE":              "",
+		"TEKNOIRBOT_API":                  "",
+		"TEKNOIRBOT_CLAIM":                "",
+		"TNCTL_PROFILE":                   "",
 	}
 	if task.ApprovalWait != "" {
 		envMap["TNCTL_APPROVAL_WAIT"] = task.ApprovalWait
 	}
 
-	timeoutSec := int(math.Ceil(r.cfg.Timeout.Seconds()))
-	if timeoutSec < 1 {
-		timeoutSec = 1
-	}
 	req := desktop.ExecRequest{
-		Argv:              append([]string{r.cfg.Binary}, args...),
+		Argv:              append([]string{bin}, args...),
 		Dir:               dir,
 		Env:               envMap,
 		TimeoutSec:        timeoutSec,
@@ -218,7 +289,9 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 	if rep.Reason == "" {
 		rep.State = StateDone
 	}
-	rep.Changed = r.changed(dir, r.cfg.Environ())
+	// Run git status inside the desktop container as uid 1000 so the uid-1001 keyholder daemon
+	// never invokes git on a uid-1000-controlled repository.
+	rep.Changed = r.changedDesk(dir)
 
 	r.cfg.Logf("coder: turn %s: %s in %s, steps %d tools %d, usage %d/%d",
 		turn, outcome(rep), rep.Duration.Round(time.Millisecond), rep.Steps, rep.Tools,
@@ -226,22 +299,70 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 	return rep
 }
 
-// gitInitDesk initializes a git repository in dir via the desk agent (so .git is owned by uid 1000)
-// and appends daemon-managed paths to .git/info/exclude through threadRoot.
+// gitInitDesk initializes a git repository and daemon-managed excludes in dir via the desk agent
+// (as uid 1000). Never executes git locally as the uid-1001 council daemon.
 func (r *Runner) gitInitDesk(ctx context.Context, dir string, threadRoot *os.Root) {
 	if _, err := threadRoot.Lstat(".git"); err != nil {
-		gctx, cancel := context.WithTimeout(ctx, gitTimeout)
+		gctx, cancel := context.WithTimeout(ctx, gitTimeout+deskGitGrace)
 		defer cancel()
 		_, err := r.cfg.Desk.Exec(gctx, desktop.ExecRequest{
-			Argv:       []string{"git", "-c", "safe.directory=*", "init", "-q"},
+			Argv:       []string{deskGitBinary, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "init", "-q"},
 			Dir:        dir,
+			Env:        deskGitEnv(),
 			TimeoutSec: int(gitTimeout.Seconds()),
-			LoginEnv:   true,
+			LoginEnv:   false,
 		}, nil)
 		if err != nil {
 			r.cfg.Logf("coder: desk git init in the work dir failed: %v", err)
 			return
 		}
 	}
-	ensureGitExcludes(threadRoot)
+	r.ensureGitExcludesDesk(ctx, dir)
+}
+
+// ensureGitExcludesDesk adds daemon-managed workspace paths (.thread, inbox/, outbox/) to
+// .git/info/exclude via the desk agent as uid 1000 (which owns .git/info).
+func (r *Runner) ensureGitExcludesDesk(ctx context.Context, dir string) {
+	ectx, cancel := context.WithTimeout(ctx, gitTimeout+deskGitGrace)
+	defer cancel()
+	_, err := r.cfg.Desk.Exec(ectx, desktop.ExecRequest{
+		Argv:       []string{deskShBinary, "-c", deskExcludeScript},
+		Dir:        dir,
+		Env:        deskGitEnv(),
+		TimeoutSec: int(gitTimeout.Seconds()),
+		LoginEnv:   false,
+	}, nil)
+	if err != nil {
+		r.cfg.Logf("coder: desk git exclude update failed: %v", err)
+	}
+}
+
+// changedDesk collects `git status --porcelain` inside the desktop container as uid 1000 and
+// parses the output in the daemon. Never runs git as uid 1001 against uid-1000 repositories.
+func (r *Runner) changedDesk(dir string) []string {
+	gctx, cancel := context.WithTimeout(context.Background(), gitTimeout+deskGitGrace)
+	defer cancel()
+	const maxGitStatusBytes = (MaxChangedLines + 16) * (MaxChangedLine + 16)
+	var out strings.Builder
+	code, err := r.cfg.Desk.Exec(gctx, desktop.ExecRequest{
+		Argv:       []string{deskGitBinary, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--porcelain"},
+		Dir:        dir,
+		Env:        deskGitEnv(),
+		TimeoutSec: int(gitTimeout.Seconds()),
+		LoginEnv:   false,
+	}, func(ch desktop.ExecChunk) {
+		if ch.Out == "" || out.Len() >= maxGitStatusBytes {
+			return
+		}
+		rem := maxGitStatusBytes - out.Len()
+		if len(ch.Out) > rem {
+			out.WriteString(ch.Out[:rem])
+			return
+		}
+		out.WriteString(ch.Out)
+	})
+	if err != nil || code != 0 {
+		return []string{}
+	}
+	return parsePorcelain(out.String())
 }

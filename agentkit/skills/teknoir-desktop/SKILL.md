@@ -3,7 +3,7 @@ name: teknoir-desktop
 description: Work on a TeknoirBot's shared desktop computer with tnctl desktop, Homebrew, inner k3s kubectl, Chromium CDP and the privacy-pause and personal-login rules. Use when inspecting or automating windows, browsers, or local tools on a TeknoirBot's desktop. For platform robots and fleets use teknoir-robots; for deploying apps in the inner k3s apps namespace use teknoir-k3s-apps.
 license: Apache-2.0
 metadata:
-  teknoir-kit-version: "0.5.0"
+  teknoir-kit-version: "0.6.0"
 ---
 
 # The shared TeknoirBot desktop

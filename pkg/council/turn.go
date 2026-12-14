@@ -522,6 +522,7 @@ func (t *turn) orchestrate() outcome {
 		t.d.cfg.Logf("turn=%s %s council: %v", w.ID, src, err)
 		return failedOutcome(codeBadTurn, msgBadTurn)
 	}
+	c.deskDisabled = t.d == nil || t.d.cfg.Desk == nil
 	t.council = c
 	if b := c.snap.Budget; b != nil {
 		t.budget.limitTokens(int64(b.MaxTokens))
@@ -1298,7 +1299,7 @@ func (t *turn) runToolBlocksWithBudget(ctx context.Context, r *runRole, task int
 			res = tools.Result{Text: override.Error(), Digest: override.Error(), IsError: true}
 		} else if b.Name == toolDesktopPeek {
 			var err error
-			res, img, err = t.desktopPeekCall(ctx, r, task, b.Input, imgBudget)
+			res, img, err = t.callDesktopPeek(ctx, r, task, b.Input, imgBudget)
 			if err != nil {
 				return results, ev, false
 			}
@@ -1414,6 +1415,21 @@ func (t *turn) callTool(ctx context.Context, r *runRole, b toolUse) (tools.Resul
 		return t.callLocalTool(r, b, f), nil
 	}
 	return t.d.cfg.Tools.Call(ctx, r.runLevel, r.Tools, b.Name, b.Input)
+}
+
+// callDesktopPeek runs desktopPeekCall under recover so a panic in the desk client or parser
+// becomes an error tool result instead of crashing the council daemon.
+func (t *turn) callDesktopPeek(ctx context.Context, r *runRole, task int, input json.RawMessage, imgBudget *imageBudget) (res tools.Result, img *toolImage, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			t.d.cfg.Logf("turn=%s tool=%s panicked: %v", t.work.ID, toolDesktopPeek, v)
+			msg := "internal error in " + toolDesktopPeek + "; the council logged it"
+			res = tools.Result{Text: msg, Digest: msg, IsError: true}
+			img = nil
+			err = nil
+		}
+	}()
+	return t.desktopPeekCall(ctx, r, task, input, imgBudget)
 }
 
 // callCtxLocalTool runs a context-aware local tool under recover.
