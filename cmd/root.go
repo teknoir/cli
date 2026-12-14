@@ -92,7 +92,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&device, "device", "", "Target device ID")
 	rootCmd.PersistentFlags().StringVar(&asProfile, "as", "", "Act as a named profile on a shared bot computer (\"me\" uses ~/.config/tnctl/personal.yaml)")
 	rootCmd.PersistentFlags().BoolVar(&config.Debug, "debug", false, "Enable debug output")
-	rootCmd.PersistentFlags().StringVarP(&outputFlag, "output", "o", "", "Output format of the commands that support it: table, json or yaml (default table); other commands ignore it. council role export prints YAML only; chat, chat threads, council role list, council roster list, routine list, routine runs and mqtt stream|sample take --json instead. Data goes to stdout, progress to stderr")
+	rootCmd.PersistentFlags().StringVarP(&outputFlag, "output", "o", "", "Output format of the commands that support it: table, json or yaml (default table); other commands ignore it. council role export prints YAML only; chat, chat threads, council role list, council roster list, desktop windows, routine list, routine runs and mqtt stream|sample take --json instead. Data goes to stdout, progress to stderr")
 	rootCmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageErr("%v", err) })
 
 	bindViper()

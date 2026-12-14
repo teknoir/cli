@@ -51,10 +51,15 @@ var rules = []rule{
 		repl: replacement,
 	},
 	{
-		// Authorization Bearer or Basic credentials. Require either >=20 token chars or
-		// >=8 chars containing a digit or non-letter token character so ordinary prose like
-		// "bearer authentication" is not redacted.
-		re:   regexp.MustCompile(`(?i)\b((?:Bearer|Basic)\s+)(?:[A-Za-z0-9._~+/=-]{20,}|[A-Za-z0-9._~+/=-]*[0-9._~+/=-][A-Za-z0-9._~+/=-]{7,})`),
+		// Explicit Authorization: Bearer/Basic headers always redact any non-whitespace token.
+		re:   regexp.MustCompile(`(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+`),
+		repl: "${1}" + replacement,
+	},
+	{
+		// Bare "Bearer <token>" outside an Authorization header. Require either >=20 token chars
+		// or >=8 token chars containing a digit or non-letter token character anywhere so ordinary
+		// prose like "bearer authentication" is not redacted.
+		re:   regexp.MustCompile(`(?i)\b(Bearer\s+)(?:[A-Za-z0-9._~+/=-]{20,}|(?:[A-Za-z0-9._~+/=-]{7,}[0-9._~+/=-][A-Za-z0-9._~+/=-]*|[A-Za-z0-9._~+/=-]*[0-9._~+/=-][A-Za-z0-9._~+/=-]{7,}))`),
 		repl: "${1}" + replacement,
 	},
 }
