@@ -51,10 +51,22 @@ var rules = []rule{
 		repl: replacement,
 	},
 	{
-		// Authorization Bearer or Basic credentials. Require either >=20 token chars or
-		// >=8 chars containing a digit or non-letter token character so ordinary prose like
-		// "bearer authentication" is not redacted.
-		re:   regexp.MustCompile(`(?i)\b((?:Bearer|Basic)\s+)(?:[A-Za-z0-9._~+/=-]{20,}|[A-Za-z0-9._~+/=-]*[0-9._~+/=-][A-Za-z0-9._~+/=-]{7,})`),
+		// Explicit Authorization headers (HTTP, JSON, YAML, or quoted forms) redact any token
+		// value without swallowing surrounding quotes or punctuation delimiters.
+		re:   regexp.MustCompile(`(?i)(["']?Authorization["']?\s*:\s*["']?(?:Bearer|Basic)\s+)(?:\[REDACTED\]|[^\s"',;}\]]+)`),
+		repl: "${1}" + replacement,
+	},
+	{
+		// Bare "Bearer <token>" outside an Authorization header. Require either >=20 token chars
+		// or >=8 token chars containing a digit or non-letter token character anywhere so ordinary
+		// prose like "bearer authentication" is not redacted.
+		re:   regexp.MustCompile(`(?i)\b(Bearer\s+)(?:[A-Za-z0-9._~+/=-]{20,}|(?:[A-Za-z0-9._~+/=-]{7,}[0-9._~+/=-][A-Za-z0-9._~+/=-]*|[A-Za-z0-9._~+/=-]*[0-9._~+/=-][A-Za-z0-9._~+/=-]{7,}))`),
+		repl: "${1}" + replacement,
+	},
+	{
+		// Bare "Basic <base64>" outside an Authorization header. Base64 excludes '-', so ordinary
+		// hyphenated prose like "basic configuration-management" or "basic logging." is untouched.
+		re:   regexp.MustCompile(`(?i)\b(Basic\s+)(?:[A-Za-z0-9+/]{20,}={0,2}|[A-Za-z0-9+/]{8,}={1,2}|[A-Za-z0-9+/]{7,}[0-9+/][A-Za-z0-9+/=]*|[A-Za-z0-9+/]*[0-9+/][A-Za-z0-9+/=]{7,})`),
 		repl: "${1}" + replacement,
 	},
 }

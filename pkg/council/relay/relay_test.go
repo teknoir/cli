@@ -76,6 +76,15 @@ func newTestRig(t *testing.T, rateLimit int) *testRig {
 			if fl != nil {
 				fl.Flush()
 			}
+			select {
+			case <-time.After(150 * time.Millisecond):
+				_, _ = w.Write([]byte("data: fleet-sse-2\n\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+			case <-r.Context().Done():
+				return
+			}
 			<-r.Context().Done()
 			return
 		}
@@ -604,9 +613,24 @@ func TestRelayFleetSSEStreamingAndDuplicateAuthRejection(t *testing.T) {
 	if sseResp.StatusCode != 200 {
 		t.Fatalf("SSE fleet status = %d, want 200", sseResp.StatusCode)
 	}
-	line, err := bufio.NewReader(sseResp.Body).ReadString('\n')
-	if err != nil || strings.TrimSpace(line) != "data: fleet-sse-1" {
-		t.Fatalf("first fleet SSE line = %q (err=%v), want 'data: fleet-sse-1'", line, err)
+	br := bufio.NewReader(sseResp.Body)
+	line1, err := br.ReadString('\n')
+	if err != nil || strings.TrimSpace(line1) != "data: fleet-sse-1" {
+		t.Fatalf("first fleet SSE line = %q (err=%v), want 'data: fleet-sse-1'", line1, err)
+	}
+	// Read past blank separator and require the second event sent at 150ms (>50ms non-streaming timeout).
+	for {
+		line2, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("second fleet SSE line err=%v (expected stream to survive past 50ms regular timeout)", err)
+		}
+		if strings.TrimSpace(line2) == "" {
+			continue
+		}
+		if strings.TrimSpace(line2) != "data: fleet-sse-2" {
+			t.Fatalf("second fleet SSE line = %q, want 'data: fleet-sse-2'", line2)
+		}
+		break
 	}
 	sseCancel()
 

@@ -97,6 +97,48 @@ func TestTextRedactsSecrets(t *testing.T) {
 			want:   "Authorization: Basic [REDACTED]",
 		},
 		{
+			name:   "basic auth letters only",
+			in:     "Authorization: Basic dXNlcjpwYXNz",
+			secret: "dXNlcjpwYXNz",
+			want:   "Authorization: Basic [REDACTED]",
+		},
+		{
+			name:   "json authorization basic preserves closing quote",
+			in:     `{"Authorization":"Basic dXNlcjpwYXNzMTIzNA=="}`,
+			secret: "dXNlcjpwYXNzMTIzNA==",
+			want:   `{"Authorization":"Basic [REDACTED]"}`,
+		},
+		{
+			name:   "yaml authorization basic preserves closing quote",
+			in:     `authorization: "Basic dXNlcjpwYXNz"`,
+			secret: "dXNlcjpwYXNz",
+			want:   `authorization: "Basic [REDACTED]"`,
+		},
+		{
+			name:   "single-quoted authorization basic preserves closing quote",
+			in:     `'authorization:basic X'`,
+			secret: "X",
+			want:   `'authorization:basic [REDACTED]'`,
+		},
+		{
+			name:   "bare basic base64",
+			in:     "hdr Basic dXNlcjpwYXNzMTIzNA== ok",
+			secret: "dXNlcjpwYXNzMTIzNA==",
+			want:   "hdr Basic [REDACTED] ok",
+		},
+		{
+			name:   "bearer short in authorization header",
+			in:     "Authorization: Bearer secretpass1",
+			secret: "secretpass1",
+			want:   "Authorization: Bearer [REDACTED]",
+		},
+		{
+			name:   "bare bearer with trailing digit",
+			in:     "token bearer secretpass1 ok",
+			secret: "secretpass1",
+			want:   "token bearer [REDACTED] ok",
+		},
+		{
 			name:   "aws secret key",
 			in:     "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ok",
 			secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
@@ -121,6 +163,7 @@ func TestTextLeavesBenignContentAlone(t *testing.T) {
 	cases := []string{
 		"pod teknoir-desktop-abc123 Running in namespace teknoir-demo (exit 0)",
 		"The API uses bearer authentication for requests and basic logging.",
+		"Uses basic configuration-management without auth headers.",
 	}
 	for _, in := range cases {
 		if got := Text(in); got != in {
