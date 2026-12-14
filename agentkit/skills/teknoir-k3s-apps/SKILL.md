@@ -1,6 +1,6 @@
 ---
 name: teknoir-k3s-apps
-description: Build and run your own apps on a TeknoirBot computer. It covers the inner k3s, the apps namespace and its admission rules, direct k3s containerd image builds with buildctl and teknoirbot-build, Deployments and Services, keyless live MQTT streaming, checking an app with curl or Chromium, and cleanup. Use when asked to build an image, write a Dockerfile, deploy, run, restart, scale or debug an app inside a TeknoirBot, or to view a service on the bot computer. For a robot configuration use teknoir-config; for device telemetry use teknoir-mqtt-streams.
+description: Build and run your own apps on a TeknoirBot computer. It covers the inner k3s, the apps namespace and its admission rules, streaming OCI image builds with buildctl and teknoirbot-build (through the scoped image-importer into k3s containerd), Deployments and Services, keyless live MQTT streaming, checking an app with curl or Chromium, and cleanup. Use when asked to build an image, write a Dockerfile, deploy, run, restart, scale or debug an app inside a TeknoirBot, or to view a service on the bot computer. For a robot configuration use teknoir-config; for device telemetry use teknoir-mqtt-streams.
 license: Apache-2.0
 metadata:
   teknoir-kit-version: "0.6.0"
@@ -39,15 +39,19 @@ the person's terminals). Do not use `run_host` to build or deploy apps: the bare
   `tcp://buildkitd.teknoir-build:1234` (`$BUILDKIT_HOST`). Pods in `apps` cannot connect to it
   (`connection refused`): run builds from the desktop container (Coder, `run_desktop`, or a
   desktop terminal).
-- **Direct K3s image streaming (shared-desktop bots):** `buildkitd` runs with k3s's containerd
-  worker (`namespace = k8s.io`), so `scripts/teknoirbot-build` streams and unpacks your image
-  **straight into k3s's local containerd image store** as `teknoir.local/<app>:<tag>` — no local
-  registry push/pull hop, no double image storage, and `.local` never falls back to Docker Hub.
-  Deploy with `image: teknoir.local/<app>:<tag>` and `imagePullPolicy: Never`.
-- **Legacy two-pod bots:** `scripts/teknoirbot-build` auto-detects an OCI worker and falls back to
-  pushing to `registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>` and printing
-  `localhost:5000/<app>:<tag>`. Always use the exact `image: ...` line `scripts/teknoirbot-build`
-  prints last.
+- **Streaming OCI image import (shared-desktop bots):** `buildkitd` runs an isolated OCI worker
+  (keeping builds off the VM host network and containerd socket) and `scripts/teknoirbot-build`
+  streams the built OCI archive straight into the scoped `image-importer` service in
+  `teknoir-build` (`$IMAGE_IMPORTER_URL`), which validates and unpacks **only**
+  `teknoir.local/<app>:<tag>` into k3s's containerd (`namespace = k8s.io`) — no local registry PVC,
+  no double image storage, and `.local` never falls back to Docker Hub. Deploy with
+  `image: teknoir.local/<app>:<tag>` and `imagePullPolicy: Never`. Rebuilding any older
+  `localhost:5000/<app>:<tag>` app with `scripts/teknoirbot-build` migrates it to
+  `teknoir.local/<app>:<tag>`.
+- **Legacy two-pod bots:** when `$IMAGE_IMPORTER_URL` is unset, `scripts/teknoirbot-build` pushes
+  to `registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>` and prints
+  `localhost:5000/<app>:<tag>` (deploy with `imagePullPolicy: IfNotPresent`). Always use the exact
+  `image: ...` line `scripts/teknoirbot-build` prints last.
 
 ## Build
 
@@ -76,8 +80,8 @@ on legacy two-pod bots).
 - Start from `templates/Dockerfile.python`: a pinned slim Python base, a non-root user 10001, and
   `CMD` to replace. Copy it as `Dockerfile` next to your code.
 
-Under the hood on shared-desktop bots, `scripts/teknoirbot-build` runs:
-`buildctl --addr "$BUILDKIT_HOST" build --frontend dockerfile.v0 --progress plain --local context=<dir> --local dockerfile=<dir> --opt filename=Dockerfile --output type=image,name=teknoir.local/<app>:<tag>,unpack=true`
+Under the hood on shared-desktop bots, `scripts/teknoirbot-build` streams:
+`buildctl --addr "$BUILDKIT_HOST" build --frontend dockerfile.v0 --progress plain --local context=<dir> --local dockerfile=<dir> --opt filename=Dockerfile --output type=oci,dest=- | curl --fail-with-body -sS -X PUT -T - "$IMAGE_IMPORTER_URL/v1/import?name=teknoir.local/<app>:<tag>"`
 (and on legacy two-pod bots it pushes to `registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>`).
 
 ## Deploy
@@ -138,12 +142,14 @@ no longer need.
 | A Deployment and Service | `kubectl delete deploy/<app> svc/<app> -n apps` |
 | A volume | `kubectl delete pvc/<name> -n apps` |
 | The builder's cache | `buildctl du`, then `buildctl prune --keep-storage 2000` |
+| Imported `teknoir.local/*` tags (shared-desktop bots) | `scripts/teknoirbot-build --list`, then `scripts/teknoirbot-build --delete <app>:<tag>` |
 | Old image tags (legacy two-pod registry only) | Put `R=http://registry.teknoir-build.svc.cluster.local:5000;` in front of each command; list `curl -s $R/v2/_catalog` and `curl -s $R/v2/<app>/tags/list`; delete by digest with `curl -s -X DELETE $R/v2/<app>/manifests/<digest>` |
 
 - **The builder keeps its cache under 8 GB by itself** (it does not grow without bound), so a
   prune is for when a build fails for space, not a routine.
-- On shared-desktop bots (direct containerd worker), k3s's kubelet garbage-collects unreferenced
-  images automatically when disk usage rises. Delete old Deployments you no longer need.
+- On shared-desktop bots (`image-importer` mode), up to 64 distinct `teknoir.local/*` tags are kept
+  at once; delete old tags with `scripts/teknoirbot-build --delete <app>:<tag>` (which frees their
+  containerd snapshots synchronously) and delete old Deployments you no longer need.
 - Watch `df -h /work` and `kubectl get events -n apps` before a big build: a full work volume stops
   the Coder, and a full VM disk puts the node under disk pressure, new pods stay `Pending`, and
   recovering needs a person.
@@ -194,7 +200,7 @@ of at most `10m`).
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `ErrImageNeverPull` or `ImagePullBackOff` on `teknoir.local/<app>:<tag>` | image tag missing, kubelet GC'd an unused image, or not built with `unpack=true` | rebuild with `scripts/teknoirbot-build` and use `imagePullPolicy: Never` with the exact `image:` line it prints |
+| `ErrImageNeverPull` or `ImagePullBackOff` on `teknoir.local/<app>:<tag>` | image tag missing, deleted, or kubelet GC'd an unused image | rebuild with `scripts/teknoirbot-build` and use `imagePullPolicy: Never` with the exact `image:` line it prints |
 | `ImagePullBackOff`, `lookup registry.teknoir-build.svc.cluster.local: no such host` | the legacy registry Service name in the image | use the `image:` line `scripts/teknoirbot-build` printed (`teknoir.local/<app>:<tag>` on shared-desktop bots, `localhost:5000/<app>:<tag>` on legacy bots) |
 | The pod runs the old code, no error | a reused tag with `Never` or `IfNotPresent` | build a new tag and set it in the Deployment (`kubectl set image deploy/<app> <app>=<new-image> -n apps`) |
 | `dial tcp 10.53.x.x:1234: connect: connection refused` | building from a pod in `apps`, which may not reach the builder | build from the shared desktop container (Coder, `run_desktop`, or a desktop terminal) |

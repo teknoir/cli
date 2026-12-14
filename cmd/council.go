@@ -48,7 +48,7 @@ inside its computer).`,
 		RunE: func(cmd *cobra.Command, args []string) error { return cmd.Help() },
 		Args: councilGroupArgs,
 	}
-	c.AddCommand(newCouncilServeCmd(e), newCouncilRoleCmd(e), newCouncilApplyCmd(e), newCouncilRosterCmd(e), newCouncilHostAgentCmd(e))
+	c.AddCommand(newCouncilServeCmd(e), newCouncilRoleCmd(e), newCouncilApplyCmd(e), newCouncilRosterCmd(e), newCouncilHostAgentCmd(e), newCouncilImageImporterCmd(e))
 	return c
 }
 

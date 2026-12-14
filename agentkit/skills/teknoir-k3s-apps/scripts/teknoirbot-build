@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # teknoirbot-build — build an image on a TeknoirBot's own computer for its inner k3s cluster.
 #
-# The build runs on the bot's builder (buildkitd in the guest namespace teknoir-build), reached
-# with buildctl and BUILDKIT_HOST:
-#   - containerd mode (default on shared-desktop bots): buildkitd uses k3s's containerd worker
-#     (namespace k8s.io) and unpacks the image straight into k3s as teknoir.local/<app>:<tag>.
-#   - registry mode (legacy two-pod bots): buildkitd pushes to the in-VM registry and k3s pulls
+# The build runs on the bot's isolated OCI builder (buildkitd in guest namespace teknoir-build),
+# reached with buildctl and BUILDKIT_HOST:
+#   - importer mode (shared-desktop bots with IMAGE_IMPORTER_URL set): buildctl streams an OCI
+#     tarball straight into the scoped image-importer service in teknoir-build, which validates
+#     and unpacks only teknoir.local/<app>:<tag> into k3s's containerd (namespace k8s.io).
+#   - registry mode (legacy two-pod bots): buildctl pushes to the in-VM registry and k3s pulls
 #     the image as localhost:5000/<app>:<tag>.
 set -euo pipefail
 
 BUILDCTL="${BUILDCTL:-buildctl}"
+CURL="${CURL:-curl}"
+DEFAULT_IMPORTER_URL="http://image-importer.teknoir-build.svc.cluster.local:5000"
 
 usage() {
   cat <<'EOF'
 Build an image on the TeknoirBot's computer for its inner k3s cluster.
 
 Usage:
-  teknoirbot-build <context-dir> <app> [--tag T] [--file Dockerfile] [--mode auto|containerd|registry]
+  teknoirbot-build <context-dir> <app> [--tag T] [--file Dockerfile] [--mode auto|importer|registry]
+  teknoirbot-build --list
+  teknoirbot-build --delete <app>:<tag>
 
 Arguments:
   <context-dir>   the build context; everything in it is sent to the builder
@@ -24,16 +29,18 @@ Arguments:
   --tag T         the tag (default: the UTC time, YYYYmmdd-HHMMSS); use a new one for
                   every build, since the Deployment uses imagePullPolicy Never / IfNotPresent
   --file PATH     the Dockerfile (default: <context-dir>/Dockerfile)
-  --mode M        auto (default, or $TEKNOIRBOT_BUILD_MODE), containerd, or registry
+  --mode M        auto (default, or $TEKNOIRBOT_BUILD_MODE), importer, or registry
+  --list          list teknoir.local/* images imported on this bot (importer mode)
+  --delete REF    delete one teknoir.local/<app>:<tag> (or <app>:<tag>) image (importer mode)
 
 Options:
   -h, --help      print this help
 
-In containerd mode (shared-desktop bots), the image is unpacked directly into k3s's containerd
-(k8s.io) and printed as teknoir.local/<app>:<tag> (deploy with imagePullPolicy: Never; the
-.local host never resolves to Docker Hub). In registry mode (legacy bots), it is pushed to
-registry.teknoir-build.svc.cluster.local:5000/<app>:<tag> and printed as
-localhost:5000/<app>:<tag>.
+In importer mode (shared-desktop bots, when $IMAGE_IMPORTER_URL is set), the OCI archive streams
+from buildkitd into the scoped image-importer (which accepts only teknoir.local/<app>:<tag>) and
+prints image: teknoir.local/<app>:<tag> (deploy with imagePullPolicy: Never). In registry mode
+(legacy bots), it is pushed to registry.teknoir-build.svc.cluster.local:5000/<app>:<tag> and
+prints image: localhost:5000/<app>:<tag> (deploy with imagePullPolicy: IfNotPresent).
 EOF
 }
 
@@ -47,12 +54,29 @@ app=""
 tag=""
 dockerfile=""
 mode="${TEKNOIRBOT_BUILD_MODE:-auto}"
+action="build"
+delete_ref=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)
       usage
       exit 0
+      ;;
+    --list)
+      action="list"
+      shift
+      ;;
+    --delete)
+      [ $# -ge 2 ] || die "--delete needs <app>:<tag>"
+      action="delete"
+      delete_ref="$2"
+      shift 2
+      ;;
+    --delete=*)
+      action="delete"
+      delete_ref="${1#*=}"
+      shift
       ;;
     --tag)
       [ $# -ge 2 ] || die "--tag needs a value"
@@ -97,13 +121,32 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+importer_url="${IMAGE_IMPORTER_URL:-}"
+
+if [ "$action" = "list" ]; then
+  url="${importer_url:-$DEFAULT_IMPORTER_URL}"
+  "$CURL" --fail-with-body -sS "${url%/}/v1/images"
+  exit 0
+fi
+
+if [ "$action" = "delete" ]; then
+  url="${importer_url:-$DEFAULT_IMPORTER_URL}"
+  ref="$delete_ref"
+  case "$ref" in
+    teknoir.local/*) ;;
+    *) ref="teknoir.local/$ref" ;;
+  esac
+  "$CURL" --fail-with-body -sS -X DELETE "${url%/}/v1/images?name=${ref}"
+  exit 0
+fi
+
 [ -n "$context" ] || die "name the context directory (see --help)"
 [ -n "$app" ] || die "name the app (see --help)"
 [ -d "$context" ] || die "$context is not a directory"
 
 case "$mode" in
-  auto|containerd|registry) ;;
-  *) die "unknown --mode $mode: use auto, containerd or registry" ;;
+  auto|importer|registry) ;;
+  *) die "unknown --mode $mode: use auto, importer or registry" ;;
 esac
 
 if [ -n "$dockerfile" ]; then
@@ -146,22 +189,24 @@ context="$(cd "$context" && pwd)"
 dockerfile="$(cd "$(dirname "$dockerfile")" && pwd)/$(basename "$dockerfile")"
 
 if [ "$mode" = "auto" ]; then
-  workers="$("$BUILDCTL" --addr "$BUILDKIT_HOST" debug workers 2>/dev/null || true)"
-  if printf '%s\n' "$workers" | grep -q 'org\.mobyproject\.buildkit\.worker\.executor=containerd'; then
-    mode="containerd"
+  if [ -n "$importer_url" ]; then
+    mode="importer"
   else
     mode="registry"
   fi
 fi
 
-if [ "$mode" = "containerd" ]; then
+if [ "$mode" = "importer" ]; then
+  url="${importer_url:-$DEFAULT_IMPORTER_URL}"
   "$BUILDCTL" --addr "$BUILDKIT_HOST" build \
     --frontend dockerfile.v0 \
     --progress plain \
     --local "context=$context" \
     --local "dockerfile=$(dirname "$dockerfile")" \
     --opt "filename=$(basename "$dockerfile")" \
-    --output "type=image,name=teknoir.local/$app:$tag,unpack=true"
+    --output "type=oci,dest=-" \
+  | "$CURL" --fail-with-body -sS -X PUT -T - \
+      "${url%/}/v1/import?name=teknoir.local/$app:$tag" >/dev/null
 
   echo "image: teknoir.local/$app:$tag"
 else

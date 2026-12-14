@@ -179,6 +179,17 @@ func TestChangeAskedAndFollowUpIntent(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "OK thanks after prior change turn is refused",
+			work: &hub.WorkTurn{
+				Prompt: "OK, thanks",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "Build a GPS map app", Final: "Deployed!", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
 			name: "Thanks observation after prior change turn is refused",
 			work: &hub.WorkTurn{
 				Prompt: "Thanks, r2 seems slow now",

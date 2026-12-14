@@ -245,7 +245,7 @@ var changeAskedRe = regexp.MustCompile(`(?i)\b(code|script|program|re-?build|bui
 // followUpAffirmRe matches ONLY a short bare affirmation or option selection (anchored end-to-end,
 // no question mark) in a follow-up turn by the same author, e.g. "Yes, go ahead", "OK, do it",
 // "Option 1". Never matches "OK, and what about r3?", "Sure, but why did it fail?", or "Yesterday...".
-var followUpAffirmRe = regexp.MustCompile(`(?i)^\s*(yes|yep|yeah|ok|okay|sure|go\s+ahead|do\s+it|proceed|sounds\s+good|please\s+do|let'?s\s+do\s+it|option\s*[1-9])(\s*,?\s*(please|go\s+ahead|do\s+it|proceed|thanks|thank\s+you))?\s*[.!]?\s*$`)
+var followUpAffirmRe = regexp.MustCompile(`(?i)^\s*(yes|yep|yeah|ok|okay|sure|go\s+ahead|do\s+it|proceed|sounds\s+good|please\s+do|let'?s\s+do\s+it|option\s*[1-9])(\s*,?\s*(please|go\s+ahead|do\s+it|proceed))?\s*[.!]?\s*$`)
 
 // followUpDirectiveRe matches an explicit imperative selection in a follow-up turn by the same
 // author (no question mark), such as "Use the kitti metrics GPS instead...", "Switch to ...", or

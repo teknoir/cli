@@ -31,7 +31,7 @@ These are set for the agent's process:
 | `TEKNOIR_DOMAIN` | The platform's domain. Informational: it appears in `-o json`, and nothing is reached through it. |
 | `TNCTL_BOT_KEY_FILE` | The file holding the bot's key (`/run/teknoirbot/key`, present only in the keyholder `council` container on shared-desktop bots). |
 | `BUILDKIT_HOST` | The in-VM builder: `tcp://buildkitd.teknoir-build:1234`. |
-| `TEKNOIRBOT_BUILD_MODE` | Build mode (`containerd` on shared-desktop bots for direct k3s `k8s.io` unpacking; `auto` detects the worker). |
+| `IMAGE_IMPORTER_URL` | On shared-desktop bots, the scoped in-VM OCI importer (`http://image-importer.teknoir-build.svc.cluster.local:5000`) that unpacks only `teknoir.local/<app>:<tag>` into k3s's containerd (`k8s.io`). |
 
 Never change `TEKNOIRBOT_RELAY`, `TEKNOIRBOT_API`, `TEKNOIRBOT_NAMESPACE` or `TNCTL_BOT_KEY_FILE`.
 They are what make `tnctl` a bot's tnctl; a command that sets or exports them is a command that
@@ -89,15 +89,16 @@ and what happens there is rebuilt when the bot's computer is reset.
 | Where | What it is |
 |---|---|
 | `apps` | Where you deploy what you build. Baseline pod security, and the agent may manage workloads there. |
-| `teknoir-build` | The BuildKit builder (`buildkitd`). The agent has no write rights there. |
+| `teknoir-build` | The BuildKit OCI builder (`buildkitd`) and scoped `image-importer` (or `registry` on legacy bots). The agent has no write rights there. |
 | `kube-system` | k3s, TOE and the local MQTT broker. The agent has no write rights there. |
 | `teknoir-desktop` | The shared desktop + council sidecar pod, plus the read-only `teknoirbot-mqtt-relay` Service for `apps`. Not yours to change. |
 
 The builder and how images reach k3s are covered in the `teknoir-k3s-apps` skill: read it before
-your first build. `buildctl` talks to `BUILDKIT_HOST`; on shared-desktop bots `buildkitd` uses
-k3s's containerd worker (`k8s.io`) and unpacks `teknoir.local/<app>:<tag>` directly into k3s
-(deploy with `imagePullPolicy: Never`; on legacy two-pod bots it pushes to the local registry and
-k3s pulls `localhost:5000/<app>:<tag>`). Never use `:latest`.
+your first build. `buildctl` talks to `BUILDKIT_HOST`; on shared-desktop bots `teknoirbot-build`
+streams the OCI archive into the scoped `image-importer` service (`$IMAGE_IMPORTER_URL`), which
+unpacks `teknoir.local/<app>:<tag>` into k3s's `k8s.io` namespace (deploy with
+`imagePullPolicy: Never`; on legacy two-pod bots it pushes to the local registry and k3s pulls
+`localhost:5000/<app>:<tag>` with `imagePullPolicy: IfNotPresent`). Never use `:latest`.
 
 The computer has a local MQTT broker with no authentication, at `mqtt.kube-system:1883`. TOE
 republishes what apps publish there under `toe/events/<stream>` and `toe/state/<stream>` to the

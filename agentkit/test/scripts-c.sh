@@ -96,17 +96,23 @@ STUB
 
 cat > "$bin/buildctl" <<'STUB'
 #!/usr/bin/env bash
-if [ "${3:-}" = "debug" ] && [ "${4:-}" = "workers" ]; then
-  if [ "${BUILDCTL_WORKER:-oci}" = "containerd" ]; then
-    printf 'ID\tPLATFORMS\ncontainerd-worker\tlinux/amd64\n\torg.mobyproject.buildkit.worker.executor=containerd\n'
-  else
-    printf 'ID\tPLATFORMS\noci-worker\tlinux/amd64\n\torg.mobyproject.buildkit.worker.executor=oci\n'
-  fi
-  exit 0
-fi
 printf '%s\n' "$@" > "${BUILDCTL_LOG:?}"
+if printf '%s\n' "$@" | grep -q 'type=oci,dest=-'; then
+  printf 'FAKE_OCI_TAR_STREAM'
+fi
 exit 0
 STUB
+
+cat > "$bin/curl-stub" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "${CURL_LOG:?}"
+if printf '%s\n' "$@" | grep -qx -- '-T'; then
+  cat > "${CURL_STDIN:?}"
+fi
+printf '{"ok":true}\n'
+exit 0
+STUB
+chmod +x "$bin/curl-stub"
 
 cat > "$bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
@@ -1110,24 +1116,33 @@ fi
 env -u BUILDKIT_HOST "$build" "$work/ctx" hello > /dev/null 2>&1
 check_eq "build: no BUILDKIT_HOST exits 2" 2 "$?"
 
-# containerd mode: auto-detected from buildctl debug workers (shared-desktop Option A)
+# importer mode: auto-detected when IMAGE_IMPORTER_URL is set (shared-desktop Option B)
 : > "$BUILDCTL_LOG"
-out="$(BUILDCTL_WORKER=containerd "$build" "$work/ctx" hello --tag c-tag 2>"$work/build-c.err")"
+CURL_LOG="$work/curl.log"
+CURL_STDIN="$work/curl.stdin"
+export CURL_LOG CURL_STDIN
+out="$(CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" "$work/ctx" hello --tag imp-tag 2>"$work/build-imp.err")"
 rc=$?
-check_eq "build containerd auto: exits 0" 0 "$rc"
-check_eq "build containerd auto: prints teknoir.local image" "image: teknoir.local/hello:c-tag" \
+check_eq "build importer auto: exits 0" 0 "$rc"
+check_eq "build importer auto: prints teknoir.local image" "image: teknoir.local/hello:imp-tag" \
   "$(printf '%s\n' "$out" | tail -n 1)"
 output_arg="$(awk '/^--output$/ { getline; print; exit }' "$BUILDCTL_LOG")"
-check_eq "build containerd auto: unpacks straight into containerd" \
-  "type=image,name=teknoir.local/hello:c-tag,unpack=true" "$output_arg"
+check_eq "build importer auto: buildctl streams OCI tar to stdout" "type=oci,dest=-" "$output_arg"
+check_contains "build importer auto: curl PUTs to /v1/import?name=teknoir.local/hello:imp-tag" \
+  "$CURL_LOG" "http://127.0.0.1:5000/v1/import?name=teknoir.local/hello:imp-tag"
+check_eq "build importer auto: tar bytes streamed to curl stdin" "FAKE_OCI_TAR_STREAM" "$(cat "$CURL_STDIN")"
 
-# containerd mode: explicit via TEKNOIRBOT_BUILD_MODE=containerd (zero probe)
-: > "$BUILDCTL_LOG"
-out="$(TEKNOIRBOT_BUILD_MODE=containerd "$build" "$work/ctx" hello --tag env-tag 2>/dev/null)"
-rc=$?
-check_eq "build containerd env: exits 0" 0 "$rc"
-check_eq "build containerd env: prints teknoir.local image" "image: teknoir.local/hello:env-tag" \
-  "$(printf '%s\n' "$out" | tail -n 1)"
+# importer mode: --list and --delete
+: > "$CURL_LOG"
+CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" --list >/dev/null
+check_eq "build --list: exits 0" 0 "$?"
+check_contains "build --list: GETs /v1/images" "$CURL_LOG" "http://127.0.0.1:5000/v1/images"
+
+: > "$CURL_LOG"
+CURL="$bin/curl-stub" IMAGE_IMPORTER_URL="http://127.0.0.1:5000" "$build" --delete hello:imp-tag >/dev/null
+check_eq "build --delete: exits 0" 0 "$?"
+check_contains "build --delete: DELETEs teknoir.local/hello:imp-tag" "$CURL_LOG" \
+  "http://127.0.0.1:5000/v1/images?name=teknoir.local/hello:imp-tag"
 
 export HOME="$orig_home"
 unset BUILDKIT_HOST
