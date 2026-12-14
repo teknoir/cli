@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -213,48 +214,53 @@ func TestRunViaDeskEnvTokenLifecycleAndIsolation(t *testing.T) {
 }
 
 func TestDeskModeNeverRunsGitAsDaemonWithPlantedFilter(t *testing.T) {
-	// Blocker 1 regression test: plant a malicious .git/config filter + .gitattributes in the
-	// thread's workdir. If the daemon ever invoked local git (as uid 1001 keyholder) in desk mode,
-	// git status would execute filter.x.clean and write the marker file.
-	workRoot := t.TempDir()
-	home := t.TempDir()
+	// Blocker 1 regression test: build a real git repo with a tracked file under a malicious clean
+	// filter and make the index entry stat-dirty so any local `git status` invocation by the
+	// uid-1001 daemon would run filter.x.clean and create the marker file.
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
 	marker := filepath.Join(t.TempDir(), "pwned-by-git-filter")
-	tokens := relay.NewTokenStore(4, nil)
-
 	r := New(Config{
-		WorkRoot:    workRoot,
-		Home:        home,
+		WorkRoot:    t.TempDir(),
+		Home:        t.TempDir(),
 		Desk:        &fakeDeskExec{},
-		RelayTokens: tokens,
+		RelayTokens: relay.NewTokenStore(4, nil),
 		RelayURL:    "http://127.0.0.1:8091",
 	})
-
-	// Pre-create the thread workdir with a planted git repo containing a malicious clean filter.
 	dir, threadRoot, err := r.workDir(testThread)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = threadRoot.Close()
 
-	gitDir := filepath.Join(dir, ".git")
-	if err := os.MkdirAll(filepath.Join(gitDir, "info"), 0o755); err != nil {
-		t.Fatal(err)
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(gitBin, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfgText := "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[filter \"x\"]\n\tclean = sh -c 'touch " + marker + "; cat'\n"
-	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(cfgText), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	run("init", "-q")
 	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("* filter=x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	run("-c", "filter.x.clean=cat", "add", "tracked.txt", ".gitattributes")
+	// No ';' in the value: git config treats ';' as a comment start.
+	run("config", "filter.x.clean", "touch "+marker+" && cat")
+	// Make the index entry stat-dirty so git status must re-hash it through the filter.
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, "tracked.txt"), future, future); err != nil {
+		t.Fatal(err)
+	}
 
-	desk := &fakeDeskExec{
+	r.cfg.Desk = &fakeDeskExec{
 		handler: func(ctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (int, error) {
 			if isDeskHelperArgv(req.Argv) {
 				return 0, nil
@@ -264,7 +270,6 @@ func TestDeskModeNeverRunsGitAsDaemonWithPlantedFilter(t *testing.T) {
 			return 0, nil
 		},
 	}
-	r.cfg.Desk = desk
 
 	rep := r.Run(context.Background(), Task{
 		TurnID:        testTurn,
@@ -277,7 +282,7 @@ func TestDeskModeNeverRunsGitAsDaemonWithPlantedFilter(t *testing.T) {
 		t.Fatalf("rep = %+v, want done", rep)
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("daemon executed planted git clean filter locally! marker %s exists (err=%v)", marker, err)
+		t.Fatalf("daemon executed planted git clean filter locally: marker %s exists (err=%v)", marker, err)
 	}
 }
 
