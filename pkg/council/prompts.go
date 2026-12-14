@@ -101,6 +101,9 @@ const onlyCoderWhenAsked = " Convene the Coder only for what the person asked; n
 // onlyCoderTask is what a council that may run code adds to a convene rule.
 const onlyCoderTask = " (at most one for coder)"
 
+// stageRule explains optional multi-stage chaining in convene_council.
+const stageRule = " Use stage (1, 2 or 3; default 1) when a task depends on an earlier member's result: same-stage tasks run in parallel, and higher stages receive earlier stages' reports (for example Fleet at stage 1 before Coder at stage 2, or Coder at stage 1 before a desktop operator at stage 2)."
+
 // modeRule is the paragraph that tells the lead what a turn in mode allows, for this turn's council.
 // An unknown mode is auto.
 func modeRule(mode string, c *turnCouncil) string {
@@ -113,9 +116,9 @@ func modeRule(mode string, c *turnCouncil) string {
 	case "quick":
 		rule = "Answer yourself, using the read tools when you need a fact (at most 6 tool rounds)."
 	case "council":
-		rule = "Call convene_council with 1 to 3 tasks" + coderPart(coder) + " before you answer; you may use read tools first to plan (at most 6 tool rounds). Each task must stand on its own: the member sees only its task and the question."
+		rule = "Call convene_council with 1 to 3 tasks" + coderPart(coder) + " before you answer; you may use read tools first to plan (at most 6 tool rounds). Each stage-1 task must stand on its own: the member sees only its task and the question." + stageRule
 	default:
-		rule = "Answer a quick question yourself, using the read tools when you need a fact (at most 6 tool rounds). When the question needs an investigation across several sources, or code, call convene_council with 1 to 3 tasks" + coderPart(coder) + " instead of answering. Each task must stand on its own: the member sees only its task and the question."
+		rule = "Answer a quick question yourself, using the read tools when you need a fact (at most 6 tool rounds). When the question needs an investigation across several sources, or code, call convene_council with 1 to 3 tasks" + coderPart(coder) + " instead of answering. Each stage-1 task must stand on its own: the member sees only its task and the question." + stageRule
 	}
 	if mode != "quick" {
 		if coder {
@@ -240,10 +243,14 @@ func (c *turnCouncil) leadRunsHost() bool {
 func (c *turnCouncil) actToolsClause() string {
 	parts := []string{"run_tnctl for tnctl commands"}
 	if c.leadRunsDesktop() {
-		parts = append(parts, "run_desktop for commands on the shared desktop")
+		parts = append(parts, "run_desktop for commands on the shared desktop (where /work, kubectl, buildctl and tnctl live)")
 	}
 	if c.leadRunsHost() {
-		parts = append(parts, "run_host for commands as root on this bot's own computer")
+		if c.leadRunsDesktop() {
+			parts = append(parts, "run_host for commands as root on the VM host only (k3s/systemd/OS admin; no buildctl or tnctl)")
+		} else {
+			parts = append(parts, "run_host for commands as root on this bot's own computer")
+		}
 	}
 	if c.hasCoder() {
 		parts = append(parts, "convene the Coder for code and work of many steps")
@@ -407,7 +414,7 @@ func leadDesktopLine(c *turnCouncil) string {
 	if op := c.desktopMember(); op != nil {
 		s += " Convene " + op.Slug + " for GUI work on the desktop"
 		if c.hasCoder() {
-			s += " and the Coder for code"
+			s += " and the Coder for code (you can chain Coder at stage 1 and " + op.Slug + " at stage 2 to deploy and visually verify an app in Chromium)"
 		}
 		s += "."
 	} else if c.hasCoder() {

@@ -35,12 +35,13 @@ The desktop container has no `sudo` or root access. Install CLI tools and browse
 - **Homebrew:** run `teknoir-brew-setup` once to initialize `/home/linuxbrew/.linuxbrew` (persisted on the bot's disk across restarts), then `brew install <package>`.
 - **User tools:** binaries in `~/.local/bin`, Python virtual environments, Node packages, and standalone browser tarballs under `~/.local/opt/` persist across pod restarts.
 
-## Inner k3s `kubectl` scope
+## Inner k3s `kubectl` scope and verifying apps
 
 `kubectl` is on `PATH` and pointed at the bot's inner k3s cluster via `/etc/teknoir/kubeconfig`:
 
 - **Cluster-wide read:** `kubectl get` / `describe` / `logs` / `top` across namespaces (pods, deployments, services, nodes, events, ingresses, metrics). Secrets and ConfigMaps outside `apps` are denied.
-- **Full control in `apps`:** deploy, exec, port-forward, scale, and debug workloads in namespace `apps`. See `teknoir-k3s-apps` for building and deploying apps.
+- **Full control in `apps`:** deploy, exec, port-forward, scale, and debug workloads in namespace `apps`. See `teknoir-k3s-apps` for building images directly into k3s containerd (`teknoirbot-build`) and deploying apps.
+- **Verifying deployed web apps:** Chromium runs in the same cluster as `apps`, so `desktop_open` (or `tnctl desktop open`) opens `http://<app>.apps.svc.cluster.local:<port>/` directly. In a chained council turn (`Coder` stage 1 -> `operator` stage 2), open the URL Coder reported and take a screenshot to confirm the page loads without errors.
 
 ## Bot mode
 

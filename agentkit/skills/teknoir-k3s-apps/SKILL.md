@@ -1,6 +1,6 @@
 ---
 name: teknoir-k3s-apps
-description: Build and run your own apps on a TeknoirBot computer. It covers the inner k3s, the apps namespace and its admission rules, buildctl to the bot builder, the bot registry, Deployments and Services, checking an app from the council pod, and cleanup. Use when asked to build an image, write a Dockerfile, deploy, run, restart, scale or debug an app inside a TeknoirBot, or to view a service on the bot computer. For a robot configuration use teknoir-config; for device telemetry use teknoir-mqtt-streams.
+description: Build and run your own apps on a TeknoirBot computer. It covers the inner k3s, the apps namespace and its admission rules, direct k3s containerd image builds with buildctl and teknoirbot-build, Deployments and Services, keyless live MQTT streaming, checking an app with curl or Chromium, and cleanup. Use when asked to build an image, write a Dockerfile, deploy, run, restart, scale or debug an app inside a TeknoirBot, or to view a service on the bot computer. For a robot configuration use teknoir-config; for device telemetry use teknoir-mqtt-streams.
 license: Apache-2.0
 metadata:
   teknoir-kit-version: "0.6.0"
@@ -12,9 +12,12 @@ Paths in this skill are relative to this skill's directory.
 
 ## What exists
 
-A TeknoirBot's computer is a virtual Device (`tb-<bot>`) with its own single-node k3s. You reach
-it with the in-cluster `kubectl` of the council pod you run in (`teknoirbot-council` in
-`teknoir-desktop`).
+A TeknoirBot's computer is a virtual Device (`tb-<bot>`) with its own single-node k3s. On a
+shared-desktop TeknoirBot, you run inside the shared desktop container (`teknoir-desktop` in
+namespace `teknoir-desktop`) with `kubectl`, `buildctl`, `tnctl`, `/work`, and Chromium all
+available in the same workstation (both for Coder and for Captain's `run_desktop` tool, as well as
+the person's terminals). Do not use `run_host` to build or deploy apps: the bare VM host has no
+`buildctl` or `tnctl`.
 
 - **The `apps` namespace** is yours: PodSecurity **baseline** enforced (with a restricted
   warning). Baseline refuses a privileged container, host namespaces, `hostPath`, `hostPort`,
@@ -26,20 +29,25 @@ it with the in-cluster `kubectl` of the council pod you run in (`teknoirbot-coun
   ReplicaSets, Jobs and CronJobs; read `pods/log`; `pods/exec` and `pods/portforward`;
   `deployments/scale` and `statefulsets/scale`, so `kubectl scale` works.
 - **What it may not do**, anywhere: RBAC, namespaces, service accounts, HelmCharts, CRDs,
-  ingresses, network policies, HPAs, PDBs. Nothing in `kube-system` or `teknoir-build`. Reads
-  outside `apps`: `nodes`, `namespaces` and `events`.
-- **There is no kubeconfig context.** `kubectl` runs in-cluster as the agent's service account,
-  `teknoirbot-agent`, whose default namespace is `teknoir-desktop` — the namespace of the council
-  pod you run in, where you have no role: **every call passes `-n apps`**. Never `kubectl
-  config set-context`. Put `-n apps` after the verb (`kubectl get pods -n apps`).
-- **The builder** is `buildkitd` in `teknoir-build`, reached as
-  `tcp://buildkitd.teknoir-build:1234` (`$BUILDKIT_HOST`). Only the council pod may connect to
-  it: building from a pod in `apps` is refused with `connection refused`.
-- **The registry** is `registry.teknoir-build:5000`. Push to
-  `registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>`; the node pulls the same image as
-  `localhost:5000/<app>:<tag>`. Use the push name in the build and the pull name in the
-  Deployment — **never** the Service name in an image: kubelet does not resolve cluster DNS there
-  and the pod sits in `ImagePullBackOff`.
+  ingresses, network policies, HPAs, PDBs. Nothing writeable in `kube-system` or `teknoir-build`.
+  Cluster-wide reads (`kubectl get`/`describe`/`logs`/`top` on workloads, pods, services, nodes,
+  events, ingresses) work on shared-desktop bots; Secrets and ConfigMaps outside `apps` are denied.
+- **Default namespace:** `kubectl` runs in-cluster as `teknoirbot-agent` (via
+  `/etc/teknoir/kubeconfig`), whose default namespace is `teknoir-desktop` — **every command for
+  your apps must pass `-n apps`** (`kubectl get pods -n apps`). Never `kubectl config set-context`.
+- **The builder** is `buildkitd` in `teknoir-build`, reached from the desktop pod as
+  `tcp://buildkitd.teknoir-build:1234` (`$BUILDKIT_HOST`). Pods in `apps` cannot connect to it
+  (`connection refused`): run builds from the desktop container (Coder, `run_desktop`, or a
+  desktop terminal).
+- **Direct K3s image streaming (shared-desktop bots):** `buildkitd` runs with k3s's containerd
+  worker (`namespace = k8s.io`), so `scripts/teknoirbot-build` streams and unpacks your image
+  **straight into k3s's local containerd image store** as `docker.io/local/<app>:<tag>` — no local
+  registry push/pull hop and no double image storage. Deploy with `image: docker.io/local/<app>:<tag>`
+  and `imagePullPolicy: Never` (or `IfNotPresent`).
+- **Legacy two-pod bots:** `scripts/teknoirbot-build` auto-detects an OCI worker and falls back to
+  pushing to `registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>` and printing
+  `localhost:5000/<app>:<tag>`. Always use the exact `image: ...` line `scripts/teknoirbot-build`
+  prints last.
 
 ## Build
 
@@ -48,16 +56,18 @@ scripts/teknoirbot-build ./app hello
 scripts/teknoirbot-build ./app hello --tag 20261109-1200 --file app/Dockerfile.pi
 ```
 
-It prints, as its last line, the pull name to put in the Deployment: `image: localhost:5000/...`.
+It prints, as its last line, the exact image reference to put in the Deployment:
+`image: docker.io/local/<app>:<tag>` on shared-desktop bots (or `image: localhost:5000/<app>:<tag>`
+on legacy two-pod bots).
 
-- **A new tag for every build.** The Deployment uses `imagePullPolicy: IfNotPresent`; with a
+- **A new tag for every build.** Deployments use `imagePullPolicy: Never` or `IfNotPresent`; with a
   reused tag (or `:latest`) the pod keeps running the old image and nothing tells you.
-- **`HOME` must be writable** for buildctl; the script sets a temporary `DOCKER_CONFIG` when it is
-  not. In the council pod it is `/work/home`.
+- **`HOME` must be writable** for `buildctl`; the script sets a temporary `DOCKER_CONFIG` when it
+  is not.
 - **Check the disk** with `df -h /work` before a big install or build: the work volume is a
-  local-path volume on the VM's own disk — the same 20 GiB as the builder cache, the registry and
-  the images — and its 5Gi size is not enforced. A full disk stops the Coder and puts the node under
-  disk pressure. `/tmp` is 2 GiB and goes with the pod: keep what you need under `/work`.
+  local-path volume on the VM's own disk — the same 20 GiB as containerd images and BuildKit cache
+  — and its 5Gi size is not enforced. A full disk stops the Coder and puts the node under disk
+  pressure. `/tmp` is bounded and goes with the pod: keep what you need under `/work`.
 - **Keep the context small** and add a `.dockerignore`: the whole context is streamed to the
   builder.
 - The base image is pulled by the builder from upstream, not through the platform's Harbor mirror.
@@ -66,9 +76,9 @@ It prints, as its last line, the pull name to put in the Deployment: `image: loc
 - Start from `templates/Dockerfile.python`: a pinned slim Python base, a non-root user 10001, and
   `CMD` to replace. Copy it as `Dockerfile` next to your code.
 
-For anything else, the command is
-`buildctl --addr "$BUILDKIT_HOST" build --frontend dockerfile.v0 --local context=<dir> --local dockerfile=<dir> --opt filename=Dockerfile --output type=image,name=registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>,push=true,registry.insecure=true`,
-which is what the script runs.
+Under the hood on shared-desktop bots, `scripts/teknoirbot-build` runs:
+`buildctl --addr "$BUILDKIT_HOST" build --frontend dockerfile.v0 --progress plain --local context=<dir> --local dockerfile=<dir> --opt filename=Dockerfile --output type=image,name=docker.io/local/<app>:<tag>,unpack=true`
+(and on legacy two-pod bots it pushes to `registry.teknoir-build.svc.cluster.local:5000/<app>:<tag>`).
 
 ## Deploy
 
@@ -81,16 +91,15 @@ kubectl logs deploy/<app> -n apps --tail 100
 kubectl get pods,events -n apps
 ```
 
-- **A new image** (a new tag): put the new `image:` in deployment.yaml and run
-  `kubectl apply -f deployment.yaml -n apps` again, or
-  `kubectl set image deploy/<app> <app>=localhost:5000/<app>:<tag> -n apps`. A changed image rolls
-  the pods by itself. `kubectl rollout restart deploy/<app> -n apps` restarts the same image, for
-  example after a ConfigMap or Secret change.
+- **A new image** (a new tag): put the new `image:` from `scripts/teknoirbot-build` in
+  `deployment.yaml` and run `kubectl apply -f deployment.yaml -n apps`, or
+  `kubectl set image deploy/<app> <app>=<image> -n apps`. A changed image rolls the pods by itself.
+  `kubectl rollout restart deploy/<app> -n apps` restarts the same image, for example after a
+  ConfigMap or Secret change.
 - `kubectl scale deploy/<app> --replicas 2 -n apps` works; `statefulsets/scale` too.
 - **Resources**: the template asks for 25m CPU and 64Mi and limits 500m and 256Mi. Keep limits
-  small: the VM is 4 GiB or 8 GiB and shares it with the council pod (it requests 512Mi), the
-  desktop, the browser, the builder and the registry. A limit sum above the VM's memory gets
-  something OOM-killed, possibly k3s.
+  small: the VM is 4 GiB, 8 GiB or 16 GiB and shares memory with the desktop, Chromium, the
+  council sidecar, and the builder. A limit sum above the VM's memory gets something OOM-killed.
 - **`readOnlyRootFilesystem: true`** is in the template; mount an `emptyDir` at `/tmp` for
   anything that writes there (Python does).
 - **A PVC** works (`persistentvolumeclaims` is allowed, class `local-path`); its size is not
@@ -108,33 +117,33 @@ curl -s http://<app>.apps.svc.cluster.local:<port>/
 ```
 
 There is no ingress controller and no NodePort, and nothing outside the VM reaches an app, so that
-in-cluster URL is how you check one: each Service is `<app>.apps.svc.cluster.local` on its port.
-There is no browser, no X server and no screenshot tool in the council pod, so you cannot look at a
-page yourself: check what you can with `curl` (the status, the HTML, an API answer), and give the
-person the URL to open in the bot's desktop browser — the desktop runs in the same cluster.
+in-cluster URL is how you reach one: each Service is `<app>.apps.svc.cluster.local` on its port.
+
+- Always verify the HTTP status, HTML, or API response with `curl` first.
+- On a shared-desktop bot, Chromium runs inside the same cluster and can open
+  `http://<app>.apps.svc.cluster.local:<port>/` directly. Include the exact URL and port in your
+  summary so the person (or a stage-2 Desktop operator via `desktop_open` and a screenshot) can
+  open and visually inspect it right away.
 
 ## Clean up
 
-The VM's disk is 20 GiB by default (40 GiB on a test bot). The builder's cache, the registry's
-volume and the containerd copy of every image all live on it. Your own files live at `/work`
-(`HOME=/work/home`, and one directory per chat at `/work/chat-<id>`), a local-path volume on that
-same disk: they share its free space, and the volume's 5Gi size is not enforced. `df -h /work` shows
-the VM disk's free space. A full disk stops the Coder and puts the node under disk pressure, so
-clean up builds and images you no longer need.
+The VM's disk is 20 GiB by default (40 GiB or 80 GiB on larger bots). BuildKit's cache, containerd
+images, and your files under `/work` (one directory per chat at `/work/chat-<id>`) all share that
+disk, and the work volume's 5Gi size is not enforced. `df -h /work` shows the VM disk's free space.
+A full disk stops the Coder and puts the node under disk pressure, so clean up builds and apps you
+no longer need.
 
 | What | Command |
 | --- | --- |
 | A Deployment and Service | `kubectl delete deploy/<app> svc/<app> -n apps` |
 | A volume | `kubectl delete pvc/<name> -n apps` |
-| Old image tags in the registry | Put `R=http://registry.teknoir-build.svc.cluster.local:5000;` in front of each command (a variable does not reach the next command); list `curl -s $R/v2/_catalog` and `curl -s $R/v2/<app>/tags/list`; digest `curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' $R/v2/<app>/manifests/<tag>` (read `Docker-Content-Digest`); delete `curl -s -X DELETE $R/v2/<app>/manifests/<digest>` (202; it removes every tag on that digest) |
 | The builder's cache | `buildctl du`, then `buildctl prune --keep-storage 2000` |
+| Old image tags (legacy two-pod registry only) | Put `R=http://registry.teknoir-build.svc.cluster.local:5000;` in front of each command; list `curl -s $R/v2/_catalog` and `curl -s $R/v2/<app>/tags/list`; delete by digest with `curl -s -X DELETE $R/v2/<app>/manifests/<digest>` |
 
-- **Delete a tag after every successful redeploy**, and keep one known-good tag.
-- **Deleting a tag frees no disk until the registry runs garbage collection**, which happens when
-  its pod starts (that is, when the VM restarts or a person restarts it). Say so when the disk
-  keeps filling; do not promise the space back.
 - **The builder keeps its cache under 8 GB by itself** (it does not grow without bound), so a
   prune is for when a build fails for space, not a routine.
+- On shared-desktop bots (direct containerd worker), k3s's kubelet garbage-collects unreferenced
+  images automatically when disk usage rises. Delete old Deployments you no longer need.
 - Watch `df -h /work` and `kubectl get events -n apps` before a big build: a full work volume stops
   the Coder, and a full VM disk puts the node under disk pressure, new pods stay `Pending`, and
   recovering needs a person.
@@ -185,12 +194,11 @@ of at most `10m`).
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `ImagePullBackOff`, `lookup registry.teknoir-build.svc.cluster.local: no such host` | the Service name in the image | use `localhost:5000/<app>:<tag>` |
-| `ImagePullBackOff` … `127.0.0.1:5000: connect: connection refused` right after the computer restarted | the registry is still starting (it cleans up first) | wait a minute and check again; do not rebuild |
-| a tag changed under you | the registry has no login; anything in `apps` can push | pin what you deploy by digest (`<image>@sha256:…`) when it matters, and never run untrusted images in `apps` |
-| The pod runs the old code, no error | a reused tag with `IfNotPresent` | build a new tag and set it in the Deployment (`kubectl set image deploy/<app> <app>=localhost:5000/<app>:<new-tag> -n apps`) |
-| `dial tcp 10.53.x.x:1234: connect: connection refused` | building from a pod in `apps`, which may not reach the builder | build from the council pod (the Coder) |
-| `#2 ERROR: mkdir /.docker: permission denied` | `HOME` unset or unwritable | `export HOME=/work/home`, or let the script set `DOCKER_CONFIG` |
+| `ImagePullBackOff` or `ErrImageNeverPull` on `docker.io/local/<app>:<tag>` | image name/tag mismatch or not built with `unpack=true` | build with `scripts/teknoirbot-build` and use the exact `image:` line it prints |
+| `ImagePullBackOff`, `lookup registry.teknoir-build.svc.cluster.local: no such host` | the legacy registry Service name in the image | use the `image:` line `scripts/teknoirbot-build` printed (`docker.io/local/<app>:<tag>` on shared-desktop bots, `localhost:5000/<app>:<tag>` on legacy bots) |
+| The pod runs the old code, no error | a reused tag with `Never` or `IfNotPresent` | build a new tag and set it in the Deployment (`kubectl set image deploy/<app> <app>=<new-image> -n apps`) |
+| `dial tcp 10.53.x.x:1234: connect: connection refused` | building from a pod in `apps`, which may not reach the builder | build from the shared desktop container (Coder, `run_desktop`, or a desktop terminal) |
+| `#2 ERROR: mkdir /.docker: permission denied` | `HOME` unset or unwritable | let `scripts/teknoirbot-build` set `DOCKER_CONFIG`, or use a writable `HOME` |
 | `violates PodSecurity "baseline:latest": privileged (...)` | a privileged or host-level pod | follow the template's security context; the ReplicaSet carries the refusal, so read `kubectl get rs,events -n apps` |
 | `ValidatingAdmissionPolicy 'teknoirbot-apps' ... denied request: only ClusterIP Services are allowed` | a NodePort, LoadBalancer or ExternalName Service | `type: ClusterIP` |
 | `Forbidden ... cannot list resource "pods" in the namespace "teknoir-build"` | a call outside `apps` | stay in `apps`; the builder and registry are not yours |
@@ -210,8 +218,8 @@ of at most `10m`).
   differences), and `kubectl apply -f <file> -n apps --dry-run=server` shows whether admission
   accepts it.
 - Keep every name in `apps` prefixed with your app so cleanup is obvious.
-- In the council pod nothing asks before a write: read first (`kubectl diff`, `--dry-run=server`)
-  and keep every change in the `apps` namespace.
+- Nothing asks before a write in `apps`: read first (`kubectl diff`, `--dry-run=server`) and keep
+  every change in the `apps` namespace.
 
 ## Bot mode
 
@@ -243,13 +251,13 @@ else in this skill applies to the bot's own computer only.
 - `Forbidden` from `kubectl` comes from the Role in `apps` (see the hazards table), never from the
   bot's key. For `tnctl`, read `.bot.access` in `tnctl whoami -o json`: `none` means the bot's
   access is off, so ask its creator to turn it back on.
-- An app that must read the platform's MQTT stream needs the bot key in `apps`, copied there by
-  `../teknoir-mqtt-streams/scripts/teknoirbot-app-key`. The copy is as sensitive as the key itself
-  and stays inside the bot's own computer. Never `kubectl get` or `kubectl describe` that Secret
-  with `-o yaml`, `-o json` or `-o jsonpath`; nor with any other output format (`-o go-template`,
-  `-o template`, `-o custom-columns`), nor by listing the Secrets of `apps` with an output format,
-  nor with `kubectl edit`: list Secrets only with the default table or `-o name`. Never
-  `kubectl exec` into a pod that mounts it; never print its env or files. Mount it read-only only
-  into the relay. Delete it (`kubectl delete secret <name> -n apps`) when the relay is gone.
+- **Live MQTT from an app in `apps`:** on a shared-desktop bot, use the read-only in-cluster MQTT
+  relay `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1` (via
+  `../teknoir-mqtt-streams/scripts/mqtt-relay.py --sse --relay ...` or directly via SSE
+  `GET .../v1/fleet/<teamspace>/mqtt/stream?topic=...`). **No bot key copy or Secret is needed**,
+  and `teknoirbot-app-key` is not used on shared-desktop bots (the key stays isolated in the
+  council sidecar). On legacy two-pod bots only, `../teknoir-mqtt-streams/scripts/teknoirbot-app-key`
+  copies the key into an `apps` Secret — never read that Secret with `-o yaml`/`json`/`jsonpath`,
+  never exec into a pod mounting it, and delete it when the relay is gone.
 - The bot's own VM detail, and what a bot may not do at all, is in
   [bot-vm.md](../teknoir-platform/references/bot-vm.md).

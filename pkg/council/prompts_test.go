@@ -20,9 +20,9 @@ func testFacts(name, namespace string) json.RawMessage {
 
 // theModeRules are the mode rules, for the tests that look for one.
 var theModeRules = map[string]string{
-	"auto":    "Answer a quick question yourself, using the read tools when you need a fact (at most 6 tool rounds). When the question needs an investigation across several sources, or code, call convene_council with 1 to 3 tasks (at most one for coder) instead of answering. Each task must stand on its own: the member sees only its task and the question.",
+	"auto":    "Answer a quick question yourself, using the read tools when you need a fact (at most 6 tool rounds). When the question needs an investigation across several sources, or code, call convene_council with 1 to 3 tasks (at most one for coder) instead of answering. Each stage-1 task must stand on its own: the member sees only its task and the question." + stageRule,
 	"quick":   "Answer yourself, using the read tools when you need a fact (at most 6 tool rounds).",
-	"council": "Call convene_council with 1 to 3 tasks (at most one for coder) before you answer; you may use read tools first to plan (at most 6 tool rounds). Each task must stand on its own: the member sees only its task and the question.",
+	"council": "Call convene_council with 1 to 3 tasks (at most one for coder) before you answer; you may use read tools first to plan (at most 6 tool rounds). Each stage-1 task must stand on its own: the member sees only its task and the question." + stageRule,
 }
 
 func TestCaptainRouteSystemValues(t *testing.T) {

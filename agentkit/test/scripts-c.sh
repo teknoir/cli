@@ -96,6 +96,14 @@ STUB
 
 cat > "$bin/buildctl" <<'STUB'
 #!/usr/bin/env bash
+if [ "${3:-}" = "debug" ] && [ "${4:-}" = "workers" ]; then
+  if [ "${BUILDCTL_WORKER:-oci}" = "containerd" ]; then
+    printf 'ID\tPLATFORMS\ncontainerd-worker\tlinux/amd64\n\torg.mobyproject.buildkit.worker.executor=containerd\n'
+  else
+    printf 'ID\tPLATFORMS\noci-worker\tlinux/amd64\n\torg.mobyproject.buildkit.worker.executor=oci\n'
+  fi
+  exit 0
+fi
 printf '%s\n' "$@" > "${BUILDCTL_LOG:?}"
 exit 0
 STUB
@@ -861,6 +869,24 @@ for mode in bigline bigutf8; do
   check_contains "relay --sse: $mode is capped at 1 MiB" "$err" "larger than 1 MiB"
 done
 
+# Keyless in-cluster MQTT relay mode (--relay): needs no --key-file and sends no Authorization header.
+: > "$work/auth"
+start_server ok
+out="$work/sse-relay.out"
+err="$work/sse-relay.err"
+PYTHONPATH="$work/nopaho" env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE TEKNOIRBOT_NAMESPACE=teknoir-demo \
+  timeout 3 "$PYTHON" "$relay" --sse --dry-run --relay "$api" \
+  --topic '/devices/+/state/#' > "$out" 2> "$err"
+stop_server
+check_contains "relay --sse --relay: delivers messages without a key file" "$out" "in/devices/d1/state"
+check_eq "relay --sse --relay: sends no Authorization header" "" "$(cat "$work/auth")"
+
+# --relay refuses arbitrary non-relay http hosts.
+env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE TEKNOIRBOT_NAMESPACE=teknoir-demo \
+  "$PYTHON" "$relay" --sse --dry-run --relay "http://evil.example.com:8092/v1" \
+  --topic '/devices/+/state/#' > /dev/null 2> "$work/sse-relay-bad.err"
+check_eq "relay --sse --relay: rejects non-relay http host" 2 "$?"
+
 # ---------------------------------------------------------------- mqtt-relay.py: broker
 
 for variant in v2 v1; do
@@ -1074,6 +1100,25 @@ fi
 
 env -u BUILDKIT_HOST "$build" "$work/ctx" hello > /dev/null 2>&1
 check_eq "build: no BUILDKIT_HOST exits 2" 2 "$?"
+
+# containerd mode: auto-detected from buildctl debug workers (shared-desktop Option A)
+: > "$BUILDCTL_LOG"
+out="$(BUILDCTL_WORKER=containerd "$build" "$work/ctx" hello --tag c-tag 2>"$work/build-c.err")"
+rc=$?
+check_eq "build containerd auto: exits 0" 0 "$rc"
+check_eq "build containerd auto: prints docker.io/local image" "image: docker.io/local/hello:c-tag" \
+  "$(printf '%s\n' "$out" | tail -n 1)"
+output_arg="$(awk '/^--output$/ { getline; print; exit }' "$BUILDCTL_LOG")"
+check_eq "build containerd auto: unpacks straight into containerd" \
+  "type=image,name=docker.io/local/hello:c-tag,unpack=true" "$output_arg"
+
+# containerd mode: explicit via TEKNOIRBOT_BUILD_MODE=containerd (zero probe)
+: > "$BUILDCTL_LOG"
+out="$(TEKNOIRBOT_BUILD_MODE=containerd "$build" "$work/ctx" hello --tag env-tag 2>/dev/null)"
+rc=$?
+check_eq "build containerd env: exits 0" 0 "$rc"
+check_eq "build containerd env: prints docker.io/local image" "image: docker.io/local/hello:env-tag" \
+  "$(printf '%s\n' "$out" | tail -n 1)"
 
 export HOME="$orig_home"
 unset BUILDKIT_HOST

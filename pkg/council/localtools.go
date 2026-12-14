@@ -26,9 +26,10 @@ const (
 	// than one (find the Coder by Runtime == runtimeCoder, never by this slug).
 	memberCoder = "coder"
 
-	maxConveneTasks = 3
-	maxConveneTask  = 4000
-	maxConveneWhy   = 1000
+	maxConveneTasks  = 3
+	maxConveneStages = 3
+	maxConveneTask   = 4000
+	maxConveneWhy    = 1000
 
 	// tasksKey is the input's single key.
 	tasksKey = "tasks"
@@ -61,6 +62,11 @@ func conveneTool(enum []string) anthropic.ToolUnionParam {
 							"member": map[string]any{"type": "string", "enum": enum},
 							"task":   map[string]any{"type": "string"},
 							"why":    map[string]any{"type": "string"},
+							"stage": map[string]any{
+								"type":        "integer",
+								"enum":        []int{1, 2, 3},
+								"description": "Execution stage (1, 2 or 3; optional, default 1). Tasks in the same stage run in parallel; higher stages run after earlier stages finish and receive their reports.",
+							},
 						},
 						"required": []string{"member", "task", "why"},
 					},
@@ -114,6 +120,32 @@ type conveneTask struct {
 	Member string
 	Task   string
 	Why    string
+	// Stage is the 1-based execution wave (1..maxConveneStages; 0 means 1).
+	Stage int
+}
+
+// stageOf normalizes a task's stage to 1..maxConveneStages.
+func stageOf(t conveneTask) int {
+	if t.Stage <= 1 {
+		return 1
+	}
+	if t.Stage > maxConveneStages {
+		return maxConveneStages
+	}
+	return t.Stage
+}
+
+// hasEarlierStage reports whether plan contains any task that runs in an earlier stage than stage.
+func hasEarlierStage(plan []conveneTask, stage int) bool {
+	if stage <= 1 {
+		return false
+	}
+	for _, t := range plan {
+		if stageOf(t) < stage {
+			return true
+		}
+	}
+	return false
 }
 
 // parseConvene validates a convene_council input against this turn's council: a JSON object
@@ -136,6 +168,7 @@ func parseConvene(input json.RawMessage, c *turnCouncil) ([]conveneTask, error) 
 		Member string `json:"member"`
 		Task   string `json:"task"`
 		Why    string `json:"why"`
+		Stage  *int   `json:"stage"`
 	}
 	d := json.NewDecoder(bytes.NewReader(list))
 	d.DisallowUnknownFields()
@@ -181,7 +214,14 @@ func parseConvene(input json.RawMessage, c *turnCouncil) ([]conveneTask, error) 
 			}
 			return nil, errors.New("at access level none only " + orList(conv) + " tasks may be convened")
 		}
-		out = append(out, conveneTask{Member: it.Member, Task: task, Why: it.Why})
+		stage := 1
+		if it.Stage != nil {
+			if *it.Stage < 1 || *it.Stage > maxConveneStages {
+				return nil, fmt.Errorf("stage must be 1, 2 or %d", maxConveneStages)
+			}
+			stage = *it.Stage
+		}
+		out = append(out, conveneTask{Member: it.Member, Task: task, Why: it.Why, Stage: stage})
 	}
 	if coders > 1 {
 		return nil, errors.New("at most one coder task")
@@ -199,7 +239,17 @@ func codeAsked(prompt string) bool {
 
 // changeAsked matches a prompt that asks for code or for a change of the platform. Unlike
 // codeAsked it has no "app": "why is the app on r2 slow" is a question, not a request.
-var changeAskedRe = regexp.MustCompile(`(?i)\b(code|script|program|build|deploy|install|write|create|make|fix|change|update|set|configure|add|remove|edit|patch|dashboard|python|html)\b`)
+var changeAskedRe = regexp.MustCompile(`(?i)\b(code|coder|script|program|re-?build|build|re-?deploy|deploy|re-?install|install|re-?write|write|re-?create|create|make|fix|change|modify|update|upgrade|replace|switch|swap|refactor|implement|set|configure|add|remove|delete|drop|edit|patch|re-?start|restart|re-?run|dashboard|python|html)\b`)
+
+// followUpDirectiveRe matches an affirmative reply or directive in a follow-up turn by the same
+// person (e.g. answering a lead's offer with "Use the kitti metrics GPS instead", "Yes, go ahead",
+// "Option 1", "Let the coder do it"). Never matches pure diagnostic questions like "and r3?" or
+// "why is r2 slow?".
+var followUpDirectiveRe = regexp.MustCompile(`(?i)^\s*(yes|yep|yeah|ok|okay|sure|go\s+ahead|do\s+it|proceed|sounds\s+good|please\s+(do|go|use|run|let|try)|let'?s\s+(do|use|go|try)|let\s+the\s+|option\s*\d|use\b|run\s+it\b)`)
+
+// readOnlyQuestionRe matches prompts that start as a pure lookup/diagnostic question so an earlier
+// change turn in the thread does not auto-authorize an unrelated read-only query later.
+var readOnlyQuestionRe = regexp.MustCompile(`(?i)^\s*(why|what|where|when|who|how|which|is|are|was|were|does|do|did|can\s+you\s+(check|show|list|tell|explain)|show|list|check|tell|explain|and\s+)`)
 
 // changeAsked reports whether the person's prompt asks for code or a change. It gates a Coder
 // task the Captain convenes after it has read platform data: the person must have asked, not a

@@ -24,29 +24,33 @@ These are set for the agent's process:
 
 | Variable | Meaning |
 |---|---|
-| `TEKNOIRBOT_API` | The bot API's base. `tnctl` takes its fleet root and identity from it. |
+| `TEKNOIRBOT_RELAY` | Shared-desktop loopback relay (`http://127.0.0.1:8091`). `tnctl` uses it in the desktop container without holding the bot key. |
+| `TEKNOIRBOT_API` | The bot API's base (set in the council container and on legacy two-pod bots). |
 | `TEKNOIRBOT_NAMESPACE` | The bot's teamspace. It is the only one the bot works in. |
 | `TEKNOIRBOT_NAME` | The bot's name; the computer is `tb-` + this. |
 | `TEKNOIR_DOMAIN` | The platform's domain. Informational: it appears in `-o json`, and nothing is reached through it. |
-| `TNCTL_BOT_KEY_FILE` | The file holding the bot's key. On a bot's computer: `/run/teknoirbot/key`. |
+| `TNCTL_BOT_KEY_FILE` | The file holding the bot's key (`/run/teknoirbot/key`, present only in the keyholder `council` container on shared-desktop bots). |
 | `BUILDKIT_HOST` | The in-VM builder: `tcp://buildkitd.teknoir-build:1234`. |
+| `TEKNOIRBOT_BUILD_MODE` | Build mode (`containerd` on shared-desktop bots for direct k3s `k8s.io` unpacking; `auto` detects the worker). |
 
-Never change `TEKNOIRBOT_API`, `TEKNOIRBOT_NAMESPACE` or `TNCTL_BOT_KEY_FILE`. They are what make
-`tnctl` a bot's tnctl; a command that sets or exports them is a command that lies to the platform.
+Never change `TEKNOIRBOT_RELAY`, `TEKNOIRBOT_API`, `TEKNOIRBOT_NAMESPACE` or `TNCTL_BOT_KEY_FILE`.
+They are what make `tnctl` a bot's tnctl; a command that sets or exports them is a command that
+lies to the platform.
 
-## The key file
+## The key file and relays
 
-The bot's key is in the file at `$TNCTL_BOT_KEY_FILE`. `tnctl` re-reads it on every request and never
-prints it. It is the bot's whole identity on the platform: anyone who copies it acts as this bot.
+On shared-desktop bots, the bot key lives **only** in the `council` container (uid 1001,
+`/run/teknoirbot/key`). Processes in the shared `desktop` container (uid 1000: Coder and the
+person's terminals) never hold the key file and talk to the platform through `TEKNOIRBOT_RELAY`
+(`127.0.0.1:8091`). Apps in namespace `apps` read live teamspace MQTT telemetry through the
+strictly read-only in-cluster relay `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1`
+— no bot key copy or Secret is needed.
 
-- Never read, print, copy, echo, encode or move it — not with `cat`, `head`, `base64`, `xxd`, `cp`,
-  `grep`, `jq`, a redirect or a command substitution.
+- Never read, print, copy, echo, encode or move the bot key — not with `cat`, `head`, `base64`,
+  `xxd`, `cp`, `grep`, `jq`, a redirect or a command substitution.
 - Never pass it as an argument or an environment value of another program.
-- The only exceptions are two helpers of the `teknoir-mqtt-streams` skill. `teknoirbot-app-key` copies
-  the key into a Kubernetes Secret in the `apps` namespace, so that a pod there can read the platform
-  stream. `mqtt-relay.py --sse` reads the key file it is given (`--key-file`, by default
-  `$TNCTL_BOT_KEY_FILE`; in a pod, the mounted Secret). Neither prints the value. Use them; do not do
-  their job by hand.
+- On legacy two-pod bots only (where `teknoirbot-mqtt-relay` is absent and `$TNCTL_BOT_KEY_FILE`
+  is set), `teknoirbot-app-key` copies the key into an `apps` Secret for `mqtt-relay.py --sse`.
 - If a command says the key is missing or empty, the bot's computer predates the agent. A person must
   re-create the bot; you cannot fix it.
 
@@ -85,14 +89,15 @@ and what happens there is rebuilt when the bot's computer is reset.
 | Where | What it is |
 |---|---|
 | `apps` | Where you deploy what you build. Baseline pod security, and the agent may manage workloads there. |
-| `teknoir-build` | The builder and the registry. The agent has no rights there. |
-| `kube-system` | k3s, TOE and the local MQTT broker. The agent has no rights there. |
-| `teknoir-desktop` | The desktop itself. Not yours to change. |
+| `teknoir-build` | The BuildKit builder (`buildkitd`). The agent has no write rights there. |
+| `kube-system` | k3s, TOE and the local MQTT broker. The agent has no write rights there. |
+| `teknoir-desktop` | The shared desktop + council sidecar pod, plus the read-only `teknoirbot-mqtt-relay` Service for `apps`. Not yours to change. |
 
-The builder, the registry and how to get an image from one to the other are the subject of the
-`teknoir-k3s-apps` skill: read it before your first build. `buildctl` talks to `BUILDKIT_HOST`; a
-service in `apps` pulls the image by `localhost:5000/<app>:<tag>`, never by the registry's service
-name, and never by `:latest`.
+The builder and how images reach k3s are covered in the `teknoir-k3s-apps` skill: read it before
+your first build. `buildctl` talks to `BUILDKIT_HOST`; on shared-desktop bots `buildkitd` uses
+k3s's containerd worker (`k8s.io`) and unpacks `docker.io/local/<app>:<tag>` directly into k3s
+(on legacy two-pod bots it pushes to the local registry and k3s pulls `localhost:5000/<app>:<tag>`).
+Never use `:latest`.
 
 The computer has a local MQTT broker with no authentication, at `mqtt.kube-system:1883`. TOE
 republishes what apps publish there under `toe/events/<stream>` and `toe/state/<stream>` to the

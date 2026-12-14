@@ -1,32 +1,39 @@
 #!/usr/bin/env bash
-# teknoirbot-build — build an image on a TeknoirBot's own computer and push it to its registry.
+# teknoirbot-build — build an image on a TeknoirBot's own computer for its inner k3s cluster.
 #
-# The build runs on the bot's builder (buildkitd in the guest namespace teknoir-build), which the
-# agent reaches with buildctl and BUILDKIT_HOST; the image is pushed to the bot's own registry,
-# where the bot's k3s pulls it back as localhost:5000/<app>:<tag>.
+# The build runs on the bot's builder (buildkitd in the guest namespace teknoir-build), reached
+# with buildctl and BUILDKIT_HOST:
+#   - containerd mode (default on shared-desktop bots): buildkitd uses k3s's containerd worker
+#     (namespace k8s.io) and unpacks the image straight into k3s as docker.io/local/<app>:<tag>.
+#   - registry mode (legacy two-pod bots): buildkitd pushes to the in-VM registry and k3s pulls
+#     the image as localhost:5000/<app>:<tag>.
 set -euo pipefail
 
 BUILDCTL="${BUILDCTL:-buildctl}"
 
 usage() {
   cat <<'EOF'
-Build an image on the TeknoirBot's computer and push it to the bot's registry.
+Build an image on the TeknoirBot's computer for its inner k3s cluster.
 
 Usage:
-  teknoirbot-build <context-dir> <app> [--tag T] [--file Dockerfile]
+  teknoirbot-build <context-dir> <app> [--tag T] [--file Dockerfile] [--mode auto|containerd|registry]
 
 Arguments:
   <context-dir>   the build context; everything in it is sent to the builder
   <app>           the image name: a DNS label (lowercase letters, digits and '-')
   --tag T         the tag (default: the UTC time, YYYYmmdd-HHMMSS); use a new one for
-                  every build, since the Deployment pulls with imagePullPolicy IfNotPresent
+                  every build, since the Deployment uses imagePullPolicy Never / IfNotPresent
   --file PATH     the Dockerfile (default: <context-dir>/Dockerfile)
+  --mode M        auto (default, or $TEKNOIRBOT_BUILD_MODE), containerd, or registry
 
 Options:
   -h, --help      print this help
 
-The image is pushed to registry.teknoir-build.svc.cluster.local:5000/<app>:<tag> and printed as
-localhost:5000/<app>:<tag>, the name a Deployment in `apps` uses.
+In containerd mode (shared-desktop bots), the image is unpacked directly into k3s's containerd
+(k8s.io) and printed as docker.io/local/<app>:<tag> (deploy with imagePullPolicy: Never or
+IfNotPresent). In registry mode (legacy bots), it is pushed to
+registry.teknoir-build.svc.cluster.local:5000/<app>:<tag> and printed as
+localhost:5000/<app>:<tag>.
 EOF
 }
 
@@ -39,6 +46,7 @@ context=""
 app=""
 tag=""
 dockerfile=""
+mode="${TEKNOIRBOT_BUILD_MODE:-auto}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -64,6 +72,15 @@ while [ $# -gt 0 ]; do
       dockerfile="${1#*=}"
       shift
       ;;
+    --mode)
+      [ $# -ge 2 ] || die "--mode needs a value"
+      mode="$2"
+      shift 2
+      ;;
+    --mode=*)
+      mode="${1#*=}"
+      shift
+      ;;
     -*)
       die "unknown option $1 (see --help)"
       ;;
@@ -83,6 +100,11 @@ done
 [ -n "$context" ] || die "name the context directory (see --help)"
 [ -n "$app" ] || die "name the app (see --help)"
 [ -d "$context" ] || die "$context is not a directory"
+
+case "$mode" in
+  auto|containerd|registry) ;;
+  *) die "unknown --mode $mode: use auto, containerd or registry" ;;
+esac
 
 if [ -n "$dockerfile" ]; then
   [ -f "$dockerfile" ] || die "$dockerfile is not a file"
@@ -123,12 +145,33 @@ fi
 context="$(cd "$context" && pwd)"
 dockerfile="$(cd "$(dirname "$dockerfile")" && pwd)/$(basename "$dockerfile")"
 
-"$BUILDCTL" --addr "$BUILDKIT_HOST" build \
-  --frontend dockerfile.v0 \
-  --progress plain \
-  --local "context=$context" \
-  --local "dockerfile=$(dirname "$dockerfile")" \
-  --opt "filename=$(basename "$dockerfile")" \
-  --output "type=image,name=registry.teknoir-build.svc.cluster.local:5000/$app:$tag,push=true,registry.insecure=true"
+if [ "$mode" = "auto" ]; then
+  workers="$("$BUILDCTL" --addr "$BUILDKIT_HOST" debug workers 2>/dev/null || true)"
+  if printf '%s\n' "$workers" | grep -q 'org\.mobyproject\.buildkit\.worker\.executor=containerd'; then
+    mode="containerd"
+  else
+    mode="registry"
+  fi
+fi
 
-echo "image: localhost:5000/$app:$tag"
+if [ "$mode" = "containerd" ]; then
+  "$BUILDCTL" --addr "$BUILDKIT_HOST" build \
+    --frontend dockerfile.v0 \
+    --progress plain \
+    --local "context=$context" \
+    --local "dockerfile=$(dirname "$dockerfile")" \
+    --opt "filename=$(basename "$dockerfile")" \
+    --output "type=image,name=docker.io/local/$app:$tag,unpack=true"
+
+  echo "image: docker.io/local/$app:$tag"
+else
+  "$BUILDCTL" --addr "$BUILDKIT_HOST" build \
+    --frontend dockerfile.v0 \
+    --progress plain \
+    --local "context=$context" \
+    --local "dockerfile=$(dirname "$dockerfile")" \
+    --opt "filename=$(basename "$dockerfile")" \
+    --output "type=image,name=registry.teknoir-build.svc.cluster.local:5000/$app:$tag,push=true,registry.insecure=true"
+
+  echo "image: localhost:5000/$app:$tag"
+fi

@@ -78,6 +78,7 @@ type Server struct {
 	desktopRate  *rateWindow
 	client       *http.Client
 	streamClient *http.Client
+	now          func() time.Time
 	logf         func(format string, args ...any)
 	httpServer   *http.Server
 }
@@ -127,14 +128,19 @@ func New(cfg Config) (*Server, error) {
 		cp.CheckRedirect = hostagent.NoRedirect
 		sc = &cp
 	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	s := &Server{
 		apiBase:      apiBase,
 		keyFile:      keyFile,
 		hostAgentURL: hostURL,
 		tokens:       tokens,
-		desktopRate:  newRateWindow(cfg.DesktopRateLimit, time.Minute, cfg.Now),
+		desktopRate:  newRateWindow(cfg.DesktopRateLimit, time.Minute, nowFn),
 		client:       hc,
 		streamClient: sc,
+		now:          nowFn,
 		logf:         logf,
 	}
 	s.httpServer = &http.Server{
@@ -277,9 +283,14 @@ func (s *Server) authenticate(r *http.Request) (grant TaskGrant, revoked <-chan 
 	return g, rev, true, false
 }
 
-// bindTokenContext returns a child context bound to both grant.Deadline and token revocation.
-func bindTokenContext(parent context.Context, deadline time.Time, revoked <-chan struct{}) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithDeadline(parent, deadline)
+// bindTokenContext returns a child context bound to both grant.Deadline (relative to the server's
+// clock) and token revocation.
+func (s *Server) bindTokenContext(parent context.Context, deadline time.Time, revoked <-chan struct{}) (context.Context, context.CancelFunc) {
+	ttl := deadline.Sub(s.now())
+	if ttl < 0 {
+		ttl = 0
+	}
+	ctx, cancel := context.WithTimeout(parent, ttl)
 	if revoked == nil {
 		return ctx, cancel
 	}
@@ -439,7 +450,7 @@ func (s *Server) proxyBotAPI(w http.ResponseWriter, r *http.Request, routeClass,
 	ctx := r.Context()
 	var cancel context.CancelFunc
 	if hasToken {
-		ctx, cancel = bindTokenContext(ctx, grant.Deadline, revoked)
+		ctx, cancel = s.bindTokenContext(ctx, grant.Deadline, revoked)
 		defer cancel()
 	}
 	upReq, err := http.NewRequestWithContext(ctx, r.Method, target, body)
@@ -495,7 +506,7 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, upstreamPath
 	}
 
 	// Bind request lifetime to caller context, task token deadline, and immediate revocation.
-	ctx, cancel := bindTokenContext(r.Context(), grant.Deadline, revoked)
+	ctx, cancel := s.bindTokenContext(r.Context(), grant.Deadline, revoked)
 	defer cancel()
 
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.apiBase+upstreamPath, bytes.NewReader(data))
@@ -554,7 +565,7 @@ func (s *Server) proxyHostRun(w http.ResponseWriter, r *http.Request, grant Task
 		return http.StatusInternalServerError
 	}
 
-	ctx, cancel := bindTokenContext(r.Context(), grant.Deadline, revoked)
+	ctx, cancel := s.bindTokenContext(r.Context(), grant.Deadline, revoked)
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.hostAgentURL+"/v1/run", bytes.NewReader(encoded))
 	if err != nil {
@@ -601,7 +612,7 @@ func (s *Server) proxyDeviceCheck(w http.ResponseWriter, r *http.Request, grant 
 		return http.StatusInternalServerError
 	}
 
-	ctx, cancel := bindTokenContext(r.Context(), grant.Deadline, revoked)
+	ctx, cancel := s.bindTokenContext(r.Context(), grant.Deadline, revoked)
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.apiBase+"/council/device/check", bytes.NewReader(encoded))
 	if err != nil {

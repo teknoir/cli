@@ -317,29 +317,33 @@ Read the logs. When the trial is over, stop the whole relay pipeline with
 `kill -- -"$(cat relay.pid)"` (killing only the `sh` leaves tnctl streaming and holding one of
 your 4 streams), and the processor with `kill "$(cat processor.pid)"`.
 
-**(b) As Deployments in `apps`.** For something that must survive a desktop restart, the same two
-pieces are two Deployments built with the `teknoir-k3s-apps` skill:
+**(b) As Deployments in `apps`.** For something that must survive a desktop restart, deploy the
+app (or relay + processor) in `apps` with the `teknoir-k3s-apps` skill:
 
-1. The relay runs with `--sse`: it reads the stream route itself with the bot key, which needs
-   the key in the `apps` namespace. `scripts/teknoirbot-app-key <name>` copies it into the Secret
-   `apps/<name>` without printing it.
-2. The processor runs as its own Deployment and subscribes to the local broker.
+1. **Shared-desktop bots (no bot key needed):** the council sidecar exposes a strictly read-only
+   MQTT stream relay inside the bot's k3s at
+   `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1` (reachable only from
+   namespace `apps`). Pass `--relay` to `scripts/mqtt-relay.py --sse` — **no Secret and no
+   `teknoirbot-app-key` copy are needed** (and `teknoirbot-app-key` is unavailable in shared mode
+   because the bot key stays isolated in the council sidecar). Your web app or dashboard in `apps`
+   can also consume SSE directly from
+   `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1/fleet/<teamspace>/mqtt/stream?topic=...`
+   or subscribe to the local broker after `mqtt-relay.py` republishes under `in/<topic>`.
+2. The processor runs as its own Deployment and subscribes to the local broker (`mqtt.kube-system:1883`).
 
 A relay Deployment holds one of the bot's 4 streams for as long as it runs.
 
 ```yaml
-# relay: needs the key Secret, mounted read-only
-args: ["--sse", "--key-file", "/run/teknoirbot-app/key", "--topic", "/devices/+/state/#"]
+# relay on a shared-desktop bot: no bot key Secret needed
+args:
+  - "--sse"
+  - "--relay"
+  - "http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1"
+  - "--topic"
+  - "/devices/+/state/#"
 env:
-  # copy the values from your environment; none of them is secret
-  - {name: TEKNOIRBOT_API, value: "<the value of $TEKNOIRBOT_API>"}
   - {name: TEKNOIRBOT_NAMESPACE, value: "<teamspace>"}
   - {name: TEKNOIRBOT_NAME, value: "<bot>"}
-volumeMounts:
-  - {name: bot-key, mountPath: /run/teknoirbot-app, readOnly: true}
-# at the relay pod's level (not the processor's)
-volumes:
-  - {name: bot-key, secret: {secretName: <name>}}
 
 # processor: no key at all, only the local broker
 env:
@@ -347,6 +351,12 @@ env:
   - {name: INPUT_TOPIC, value: "in/devices/+/state"}
   - {name: OUTPUT_STREAM, value: "cpu-summary"}
 ```
+
+*(Legacy two-pod bots only: where `teknoirbot-mqtt-relay` is absent and `$TNCTL_BOT_KEY_FILE` is
+present, `scripts/teknoirbot-app-key <name>` copies the key into Secret `apps/<name>`, mounted
+read-only at `/run/teknoirbot-app` with `--key-file /run/teknoirbot-app/key` and `TEKNOIRBOT_API`.
+Never print or `-o yaml` that Secret, never `kubectl exec` into its pod, and delete it when the
+relay is gone.)*
 
 The relay keeps reconnecting by itself, also through a portal restart (the gateway's `502`, `503`
 or `504`), except after the platform ends the stream with an error (`access_lost`,
