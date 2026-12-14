@@ -181,6 +181,13 @@ func TestRelayModeHostRunRequiresTaskTokenAndBindsTurn(t *testing.T) {
 	if req.Turn != "trn_real" || req.Claim != "clm_real" || req.Member != "coder" {
 		t.Fatalf("relay did not overwrite host run turn/claim/member: %+v", req)
 	}
+
+	// Non-loopback TEKNOIRBOT_RELAY is refused by host run before sending task token.
+	t.Setenv(envBotRelay, "http://10.0.0.5:8091")
+	_, _, err = runRealRoot(t, "host", "run", "--", "uptime")
+	if err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("host run with non-loopback relay: got %v, want loopback refusal", err)
+	}
 }
 
 func TestRelayModeRefusesCouncilServeAndBadRelayAddr(t *testing.T) {
@@ -279,13 +286,31 @@ func TestRelayModePersonalLoginOptInAndProfiles(t *testing.T) {
 		t.Fatalf("unexpected personal.yaml contents: %s", string(data))
 	}
 
-	// 6. Normal command still uses relay mode; --as me and TNCTL_PROFILE=me turn off relay mode.
+	// 6. `tnctl --as me login` in relay mode routes through the personal login flow (warning +
+	//    confirmation + forced noBrowser), never opening the shared browser.
+	flowCalled = false
+	seenNoBrowser = false
+	_, stderrAsLogin, err := runRealRootWithIn(t, "no\n", "--as", "me", "login")
+	if err == nil || exitCodeOf(err) != codeUsage || !strings.Contains(stderrAsLogin, personalLoginWarning) || flowCalled {
+		t.Fatalf("--as me login cancel: err=%v flowCalled=%v stderr=%q", err, flowCalled, stderrAsLogin)
+	}
+	_, _, err = runRealRootWithIn(t, "yes\n", "--as", "me", "login")
+	if err != nil || !flowCalled || !seenNoBrowser {
+		t.Fatalf("--as me login yes: err=%v flowCalled=%v seenNoBrowser=%v", err, flowCalled, seenNoBrowser)
+	}
+
+	// 7. Normal command still uses relay mode; --as me and TNCTL_PROFILE=me turn off relay mode.
 	if on, _, _, _ := relayEnabled(); !on {
 		t.Fatalf("expected relayEnabled() true by default")
 	}
 	t.Setenv(envProfile, "me")
 	if on, _, _, _ := relayEnabled(); on {
 		t.Fatalf("expected relayEnabled() false with TNCTL_PROFILE=me")
+	}
+	// Invalid TNCTL_PROFILE does not break `tnctl version`.
+	t.Setenv(envProfile, "bogus")
+	if _, _, err := runRealRoot(t, "version"); err != nil {
+		t.Fatalf("version with invalid TNCTL_PROFILE failed: %v", err)
 	}
 
 	// 7. Invalid --as value and --as me + --config are refused.

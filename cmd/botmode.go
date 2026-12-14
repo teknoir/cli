@@ -274,13 +274,17 @@ func inCouncilTurn() bool {
 // It runs as rootCmd's PersistentPreRunE, so it sees the command that was found before any of it
 // runs.
 func botPreRun(cmd *cobra.Command, args []string) error {
+	path := commandPath(cmd)
+	first, _, _ := strings.Cut(path, " ")
+	if first == "version" || first == "help" {
+		return nil
+	}
+
 	personal, err := personalProfileActive()
 	if err != nil {
 		cmd.SilenceUsage = true
 		return err
 	}
-	path := commandPath(cmd)
-	first, _, _ := strings.Cut(path, " ")
 
 	// A council turn may not manage the bot, whatever flags come first: cobra has already found the
 	// command, so the check is on its path, not on the first argument.
@@ -300,7 +304,7 @@ func botPreRun(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
 			return usageErr("--as me uses ~/.config/tnctl/personal.yaml; --config cannot be combined with it")
 		}
-		if !(first == "login" && loginPersonal) {
+		if first != "login" || (!loginPersonal && strings.TrimSpace(os.Getenv(envBotRelay)) == "") {
 			p, err := personalConfigPath()
 			if err != nil {
 				return err

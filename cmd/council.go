@@ -90,7 +90,10 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 	logf := func(format string, args ...any) {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "council: "+format+"\n", args...)
 	}
+	ctx, cancelCouncil := context.WithCancel(ctx)
+	defer cancelCouncil()
 	var relayTokens *relay.TokenStore
+	var relayErrCh chan error
 	if strings.TrimSpace(relayAddr) != "" {
 		relaySrv, err := relay.New(relay.Config{
 			APIBase: apiBase,
@@ -107,10 +110,13 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 			return fmt.Errorf("council relay: %w", err)
 		}
 		relayTokens = relaySrv.Tokens()
+		relayErrCh = make(chan error, 1)
 		logf("relay listening on %s", ln.Addr().String())
 		go func() {
 			if err := relaySrv.Serve(ln); err != nil {
-				logf("relay stopped: %v", err)
+				logf("relay stopped unexpectedly: %v", err)
+				relayErrCh <- err
+				cancelCouncil()
 			}
 		}()
 		defer func() {
@@ -171,7 +177,17 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 	if err := h.SetCaps(councilCaps(ts, d)); err != nil {
 		logf("caps not sent: %v", err)
 	}
-	if err := d.Serve(ctx); err != nil {
+	err = d.Serve(ctx)
+	if relayErrCh != nil {
+		select {
+		case rerr := <-relayErrCh:
+			if err == nil {
+				return fmt.Errorf("council relay stopped: %w", rerr)
+			}
+		default:
+		}
+	}
+	if err != nil {
 		return classify(err)
 	}
 	return nil

@@ -68,7 +68,10 @@ func runLogin(cmd *cobra.Command, args []string) error {
 	if loginCheckOnly {
 		return runLoginCheck(cmd)
 	}
-	if loginPersonal {
+	// Whenever --personal is passed OR the terminal is on a shared bot computer ($TEKNOIRBOT_RELAY
+	// set, e.g. `tnctl --as me login` after token expiry), always run the personal login flow so
+	// the warning, confirmation, forced --no-browser, and personal.yaml target are never bypassed.
+	if loginPersonal || strings.TrimSpace(os.Getenv(envBotRelay)) != "" {
 		return runPersonalLogin(cmd)
 	}
 	ctx := cmd.Context()

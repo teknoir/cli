@@ -23,6 +23,7 @@ import (
 
 	"github.com/teknoir/cli/pkg/council/internal/botapi"
 	"github.com/teknoir/cli/pkg/hostagent"
+	"golang.org/x/net/netutil"
 )
 
 const (
@@ -30,10 +31,15 @@ const (
 	MaxModelBodyBytes = 20 << 20
 	// MaxFleetBodyBytes caps /v1/fleet/** request bodies.
 	MaxFleetBodyBytes = 8 << 20
-	// MaxControlBodyBytes caps /v1/host/run and /v1/council/device/check JSON bodies.
+	// MaxControlBodyBytes caps /v1/host/run, /v1/council/device/check, and approval result bodies.
 	MaxControlBodyBytes = 256 << 10
 	// MaxIntentLen caps the forwarded x-teknoir-intent header length.
 	MaxIntentLen = 1000
+	// MaxConcurrentConns bounds simultaneous loopback connections so a desktop process
+	// cannot exhaust the council process's file descriptors or goroutines.
+	MaxConcurrentConns = 64
+	// BodyReadTimeout bounds how long a caller may take to send a request body.
+	BodyReadTimeout = 30 * time.Second
 )
 
 var approvalIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -134,6 +140,7 @@ func New(cfg Config) (*Server, error) {
 	s.httpServer = &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	return s, nil
 }
@@ -141,7 +148,9 @@ func New(cfg Config) (*Server, error) {
 // Tokens returns the server's TokenStore for issuing and revoking task tokens.
 func (s *Server) Tokens() *TokenStore { return s.tokens }
 
-// ListenLoopback validates that addr targets a loopback host and binds a TCP listener.
+// ListenLoopback validates that addr targets a loopback host, binds a TCP listener,
+// and verifies that the actually bound address is loopback (guarding against a custom
+// /etc/hosts entry for localhost).
 func ListenLoopback(addr string) (net.Listener, error) {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
@@ -150,7 +159,15 @@ func ListenLoopback(addr string) (net.Listener, error) {
 	if !isLoopbackHost(host) {
 		return nil, fmt.Errorf("%w: got host %q", ErrNonLoopback, host)
 	}
-	return net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if ta, ok := ln.Addr().(*net.TCPAddr); !ok || ta.IP == nil || !ta.IP.IsLoopback() {
+		_ = ln.Close()
+		return nil, fmt.Errorf("%w: bound non-loopback address %s", ErrNonLoopback, ln.Addr())
+	}
+	return ln, nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -164,9 +181,9 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// Serve serves requests on ln until Shutdown or Close is called.
+// Serve serves requests on ln (bounded to MaxConcurrentConns) until Shutdown or Close is called.
 func (s *Server) Serve(ln net.Listener) error {
-	err := s.httpServer.Serve(ln)
+	err := s.httpServer.Serve(netutil.LimitListener(ln, MaxConcurrentConns))
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -226,6 +243,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // authenticate extracts an optional task token from X-Api-Key or Authorization: Bearer.
 // If a credential header is present but invalid/expired, badToken=true (never silently downgraded).
 func (s *Server) authenticate(r *http.Request) (grant TaskGrant, revoked <-chan struct{}, hasToken bool, badToken bool) {
+	if len(r.Header.Values("X-Api-Key")) > 1 || len(r.Header.Values("Authorization")) > 1 {
+		return TaskGrant{}, nil, false, true
+	}
 	apiKey := strings.TrimSpace(r.Header.Get("X-Api-Key"))
 	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
 
@@ -448,13 +468,19 @@ func (s *Server) proxyBotAPI(w http.ResponseWriter, r *http.Request, routeClass,
 		upReq.Header.Set("X-Teknoir-Member", "desktop")
 	}
 
-	resp, err := s.client.Do(upReq)
+	wantStream := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+	hc := s.client
+	if wantStream {
+		hc = s.streamClient
+	}
+	resp, err := hc.Do(upReq)
 	if err != nil {
 		s.writeJSONError(w, http.StatusBadGateway, "upstream_unreachable", "Could not reach the platform API.")
 		return http.StatusBadGateway
 	}
 	defer func() { _ = resp.Body.Close() }()
-	return writeUpstreamResponse(w, resp, false)
+	isSSE := wantStream || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	return writeUpstreamResponse(w, resp, isSSE)
 }
 
 func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, upstreamPath string, grant TaskGrant, revoked <-chan struct{}) int {
@@ -592,22 +618,36 @@ func (s *Server) proxyDeviceCheck(w http.ResponseWriter, r *http.Request, grant 
 		upReq.Header.Set("X-Teknoir-Intent", intent)
 	}
 
-	resp, err := s.client.Do(upReq)
+	wantStream := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+	hc := s.client
+	if wantStream {
+		hc = s.streamClient
+	}
+	resp, err := hc.Do(upReq)
 	if err != nil {
 		s.writeJSONError(w, http.StatusBadGateway, "upstream_unreachable", "Could not reach the platform API.")
 		return http.StatusBadGateway
 	}
 	defer func() { _ = resp.Body.Close() }()
-	return writeUpstreamResponse(w, resp, false)
+	isSSE := wantStream || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	return writeUpstreamResponse(w, resp, isSSE)
 }
 
 func (s *Server) readLimited(w http.ResponseWriter, body io.ReadCloser, maxBytes int64) ([]byte, int, bool) {
 	if body == nil {
 		return nil, 0, true
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(BodyReadTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	lr := io.LimitReader(body, maxBytes+1)
 	data, err := io.ReadAll(lr)
 	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			s.writeJSONError(w, http.StatusRequestTimeout, "read_timeout", "Timed out reading request body.")
+			return nil, http.StatusRequestTimeout, false
+		}
 		s.writeJSONError(w, http.StatusBadRequest, "read_error", "Failed to read request body.")
 		return nil, http.StatusBadRequest, false
 	}
@@ -665,7 +705,7 @@ func sanitizeIntent(v string) string {
 		if count >= MaxIntentLen {
 			break
 		}
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		b.WriteRune(r)

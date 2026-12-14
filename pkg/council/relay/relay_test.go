@@ -3,6 +3,7 @@ package relay
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -66,6 +67,18 @@ func newTestRig(t *testing.T, rateLimit int) *testRig {
 			Body:    string(bodyBytes),
 		})
 		rig.mu.Unlock()
+
+		if r.URL.Path == "/api/device/bot/v1/fleet/teknoir-demo/mqtt/stream" && r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: fleet-sse-1\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+			return
+		}
 
 		if r.URL.Path == "/api/device/bot/v1/model/v1/messages" && r.Header.Get("Accept") == "text/event-stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -488,7 +501,7 @@ func TestTokenLifecycleAndStreamCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	line, err := bufio.NewReader(resp.Body).ReadString('\n')
 	if err != nil || strings.TrimSpace(line) != "data: chunk1" {
@@ -556,6 +569,50 @@ func TestDesktopRateBucket(t *testing.T) {
 	_ = resp2.Body.Close()
 	if resp2.StatusCode != 200 {
 		t.Fatalf("call after window expiry status = %d, want 200", resp2.StatusCode)
+	}
+}
+
+func TestRelayFleetSSEStreamingAndDuplicateAuthRejection(t *testing.T) {
+	rig := newTestRig(t, 100)
+
+	// Duplicate X-Api-Key headers must be rejected with 401.
+	dupReq, _ := http.NewRequest("GET", rig.relaySrv.URL+"/v1/whoami", nil)
+	dupReq.Header.Add("X-Api-Key", "tbt_a")
+	dupReq.Header.Add("X-Api-Key", "tbt_b")
+	dupResp, err := http.DefaultClient.Do(dupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("duplicate X-Api-Key status = %d, want 401", dupResp.StatusCode)
+	}
+
+	// Unauthenticated SSE stream on /v1/fleet/** streams via streamClient and flushes immediately.
+	// Use a short timeout on the non-streaming client to prove SSE uses streamClient.
+	rig.relay.client.Timeout = 50 * time.Millisecond
+	sseReq, _ := http.NewRequest("GET", rig.relaySrv.URL+"/v1/fleet/teknoir-demo/mqtt/stream", nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq = sseReq.WithContext(sseCtx)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != 200 {
+		t.Fatalf("SSE fleet status = %d, want 200", sseResp.StatusCode)
+	}
+	line, err := bufio.NewReader(sseResp.Body).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "data: fleet-sse-1" {
+		t.Fatalf("first fleet SSE line = %q (err=%v), want 'data: fleet-sse-1'", line, err)
+	}
+	sseCancel()
+
+	// Bidi override characters (U+202E RLO) are stripped from X-Teknoir-Intent.
+	if got := sanitizeIntent("restart \u202eservice"); got != "restart service" {
+		t.Fatalf("sanitizeIntent kept bidi override: %q", got)
 	}
 }
 

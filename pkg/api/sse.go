@@ -212,7 +212,9 @@ func (f *Fleet) openSSE(ctx context.Context, rawURL string, header http.Header) 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("User-Agent", UserAgent())
 	for name, values := range header {

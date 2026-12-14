@@ -96,14 +96,14 @@ func NewRelayFleet(relayBase, namespace, taskToken string) *Fleet {
 		},
 		bot: true,
 	}
-	if !relayAllowed(relayBase) {
+	if !RelayAllowed(relayBase) {
 		f.Token = func(context.Context) (string, error) { return "", ErrRelayInsecure }
 	}
 	return f
 }
 
-// relayAllowed reports whether relayBase is a loopback HTTP address with no credentials or query.
-func relayAllowed(relayBase string) bool {
+// RelayAllowed reports whether relayBase is a loopback HTTP address with no credentials or query.
+func RelayAllowed(relayBase string) bool {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(relayBase), "/"))
 	if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return false

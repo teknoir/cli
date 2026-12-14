@@ -72,6 +72,36 @@ func TestTextRedactsSecrets(t *testing.T) {
 			secret: "abc123",
 			want:   "before\n[REDACTED]\nafter",
 		},
+		{
+			name:   "truncated pem key",
+			in:     "before\n-----BEGIN RSA PRIVATE KEY-----\nabc123\ndef456",
+			secret: "abc123",
+			want:   "before\n[REDACTED]",
+		},
+		{
+			name:   "glued url-encoded bot key",
+			in:     "url=%22tbk1.abcdef0123456789_XYZ%22",
+			secret: "tbk1.abcdef0123456789_XYZ",
+			want:   "url=%22[REDACTED]%22",
+		},
+		{
+			name:   "prefixed task token",
+			in:     "KEY_tbt_0123456789abcdef0123456789abcdef done",
+			secret: "tbt_0123456789abcdef0123456789abcdef",
+			want:   "KEY_[REDACTED] done",
+		},
+		{
+			name:   "basic auth",
+			in:     "Authorization: Basic dXNlcjpwYXNzMTIzNA==",
+			secret: "dXNlcjpwYXNzMTIzNA==",
+			want:   "Authorization: Basic [REDACTED]",
+		},
+		{
+			name:   "aws secret key",
+			in:     "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ok",
+			secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			want:   "aws_secret_access_key=[REDACTED] ok",
+		},
 	}
 
 	for _, tc := range cases {
@@ -88,11 +118,16 @@ func TestTextRedactsSecrets(t *testing.T) {
 }
 
 func TestTextLeavesBenignContentAlone(t *testing.T) {
-	in := "pod teknoir-desktop-abc123 Running in namespace teknoir-demo (exit 0)"
-	if got := Text(in); got != in {
-		t.Fatalf("benign text changed: got %q, want %q", got, in)
+	cases := []string{
+		"pod teknoir-desktop-abc123 Running in namespace teknoir-demo (exit 0)",
+		"The API uses bearer authentication for requests and basic logging.",
 	}
-	if got := string(Bytes([]byte(in))); got != in {
-		t.Fatalf("Bytes changed benign text: got %q, want %q", got, in)
+	for _, in := range cases {
+		if got := Text(in); got != in {
+			t.Fatalf("benign text changed: got %q, want %q", got, in)
+		}
+		if got := string(Bytes([]byte(in))); got != in {
+			t.Fatalf("Bytes changed benign text: got %q, want %q", got, in)
+		}
 	}
 }

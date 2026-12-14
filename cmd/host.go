@@ -137,6 +137,9 @@ func (e *cliEnv) runHost(ctx context.Context, req hostagent.RunRequest) (hostage
 	}
 	var client hostagent.Client
 	if on, relayBase, _, taskToken := relayEnabled(); on {
+		if !api.RelayAllowed(relayBase) {
+			return hostagent.RunResult{}, api.ErrRelayInsecure
+		}
 		client = hostagent.Client{
 			BaseURL: relayBase,
 			RunPath: "/v1/host/run",

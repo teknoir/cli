@@ -10,41 +10,51 @@ type rule struct {
 	repl string
 }
 
-// rules are applied in order: multi-line PEM blocks first, then structured bearer/token patterns.
+// rules are applied in order: multi-line (including truncated) PEM blocks first,
+// then distinctive prefixed tokens, AWS secrets, JWTs, and Bearer/Basic auth headers.
 var rules = []rule{
 	{
-		re:   regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+		// Full or truncated PEM private key block (output caps may cut off the END footer).
+		re:   regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*$)`),
 		repl: replacement,
 	},
 	{
 		// Teknoir keys and tokens: bot keys (tbk1.), approval replay tokens (tbx_),
-		// relay task tokens (tbt_), and device grants (tbg_).
-		re:   regexp.MustCompile(`\b(?:tbk1\.[A-Za-z0-9._-]{6,}|tb[xtg]_[A-Za-z0-9._-]{6,})`),
+		// relay task tokens (tbt_), and device grants (tbg_). No leading \b so URL-encoded
+		// or prefixed forms like %22tbk1.... or KEY_tbt_... are still masked.
+		re:   regexp.MustCompile(`(?:tbk1\.[A-Za-z0-9._-]{6,}|tb[xtg]_[A-Za-z0-9._-]{6,})`),
 		repl: replacement,
 	},
 	{
 		// Anthropic API keys.
-		re:   regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{12,}`),
+		re:   regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{12,}`),
 		repl: replacement,
 	},
 	{
 		// GitHub personal access / fine-grained / app tokens.
-		re:   regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`),
+		re:   regexp.MustCompile(`(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`),
 		repl: replacement,
 	},
 	{
 		// AWS access key IDs.
-		re:   regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+		re:   regexp.MustCompile(`(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
 		repl: replacement,
+	},
+	{
+		// AWS secret access key assignments (env/ini/json).
+		re:   regexp.MustCompile(`(?i)(aws_secret_access_key["']?\s*[:=]\s*["']?)[A-Za-z0-9/+=]{32,48}`),
+		repl: "${1}" + replacement,
 	},
 	{
 		// JWTs (three base64url segments starting with {"...").
-		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
+		re:   regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`),
 		repl: replacement,
 	},
 	{
-		// Authorization Bearer headers or inline bearer tokens.
-		re:   regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`),
+		// Authorization Bearer or Basic credentials. Require either >=20 token chars or
+		// >=8 chars containing a digit or non-letter token character so ordinary prose like
+		// "bearer authentication" is not redacted.
+		re:   regexp.MustCompile(`(?i)\b((?:Bearer|Basic)\s+)(?:[A-Za-z0-9._~+/=-]{20,}|[A-Za-z0-9._~+/=-]*[0-9._~+/=-][A-Za-z0-9._~+/=-]{7,})`),
 		repl: "${1}" + replacement,
 	},
 }
