@@ -317,6 +317,10 @@ func params(req Request) (anthropic.MessageNewParams, error) {
 			tool := *p.Tools[last].OfTool
 			tool.CacheControl = ephem()
 			p.Tools[last].OfTool = &tool
+		} else if p.Tools[last].OfComputerToolset20260801 != nil {
+			ts := *p.Tools[last].OfComputerToolset20260801
+			ts.CacheControl = ephem()
+			p.Tools[last].OfComputerToolset20260801 = &ts
 		}
 		// Never "any" or "tool": the two models the proxy allows reject forced tool use.
 		if req.ToolChoiceNone {

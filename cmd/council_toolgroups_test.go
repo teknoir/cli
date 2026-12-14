@@ -114,7 +114,7 @@ func TestCouncilCapsAreValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("council.New: %v", err)
 	}
-	caps := councilCaps(set, d)
+	caps := councilCaps(set, d, false)
 	if len(caps.Tools) == 0 {
 		t.Fatal("the caps announce no tools")
 	}
@@ -129,13 +129,21 @@ func TestCouncilCapsAreValid(t *testing.T) {
 			t.Errorf("the caps do not announce %s", name)
 		}
 	}
-	if got := len(caps.Skills); got != 7 {
-		t.Errorf("the caps announce %d guides, want the embedded kit's seven", got)
+	for _, name := range council.SharedDesktopToolNames() {
+		if advertised[name] {
+			t.Errorf("non-desktop caps should not announce %s", name)
+		}
+	}
+	if got := len(caps.Skills); got != 8 {
+		t.Errorf("the caps announce %d guides, want the embedded kit's eight", got)
 	}
 	foundFiles := false
 	for _, f := range caps.Features {
 		if f == "files" {
 			foundFiles = true
+		}
+		if f == "desktop" {
+			t.Errorf("non-desktop caps should not announce feature desktop")
 		}
 	}
 	if !foundFiles {
@@ -143,6 +151,30 @@ func TestCouncilCapsAreValid(t *testing.T) {
 	}
 	if err := new(hub.Client).SetCaps(caps); err != nil {
 		t.Fatalf("the daemon's own caps are refused, so every bot would run proto 1: %v", err)
+	}
+
+	// With a live desk agent, shared-desktop tools and the "desktop" feature are advertised too.
+	deskCaps := councilCaps(set, d, true)
+	deskAdv := map[string]bool{}
+	for _, name := range deskCaps.Tools {
+		deskAdv[name] = true
+	}
+	for _, name := range council.SharedDesktopToolNames() {
+		if !deskAdv[name] {
+			t.Errorf("desktop caps do not announce %s", name)
+		}
+	}
+	foundDesktop := false
+	for _, f := range deskCaps.Features {
+		if f == "desktop" {
+			foundDesktop = true
+		}
+	}
+	if !foundDesktop {
+		t.Errorf("desktop caps features %v do not announce desktop", deskCaps.Features)
+	}
+	if err := new(hub.Client).SetCaps(deskCaps); err != nil {
+		t.Fatalf("desktop caps are refused: %v", err)
 	}
 }
 

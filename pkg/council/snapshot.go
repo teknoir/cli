@@ -147,17 +147,17 @@ func validateSnapshot(s *hub.Snapshot, work *hub.WorkTurn, names func(level stri
 	}
 
 	if s.Lead != nil {
-		if err := validateRole(s.Lead, s.Level, names, skills); err != nil {
+		if err := validateRole(s.Lead, s.Level, s.DesktopShared, names, skills); err != nil {
 			return err
 		}
 	}
 	for i := range s.Members {
-		if err := validateRole(&s.Members[i], s.Level, names, skills); err != nil {
+		if err := validateRole(&s.Members[i], s.Level, s.DesktopShared, names, skills); err != nil {
 			return err
 		}
 	}
 	if s.Reviewer != nil {
-		if err := validateRole(s.Reviewer, s.Level, names, skills); err != nil {
+		if err := validateRole(s.Reviewer, s.Level, s.DesktopShared, names, skills); err != nil {
 			return err
 		}
 	}
@@ -212,7 +212,7 @@ func roleLabel(kind string, r *hub.RoleSnapshot) string {
 
 // validateRole checks one role of a snapshot: its slug, model, effort, level, runtime, tools,
 // skills, results and budget, and its text.
-func validateRole(r *hub.RoleSnapshot, snapshotLevel string, names func(level string) []string, skills []string) error {
+func validateRole(r *hub.RoleSnapshot, snapshotLevel string, desktopShared bool, names func(level string) []string, skills []string) error {
 	label := roleLabel(r.Kind, r)
 	if !roleSlug.MatchString(r.Slug) {
 		return fmt.Errorf("%s: slug is not valid (a lower-case letter, then 1 to 23 lower-case letters, digits and '-')", label)
@@ -268,10 +268,11 @@ func validateRole(r *hub.RoleSnapshot, snapshotLevel string, names func(level st
 			return fmt.Errorf("%s: tools names %q twice", label, cutUTF8(name, 64, "…"))
 		}
 		tools[name] = true
-		// The act tools are the daemon's own, not the MCP server's: a role names them beside its MCP
-		// tools, and only at the level that may run them.
-		actOK := isActTool(name) && r.Level == "creator"
-		if !allowed[name] && !actOK {
+		// The act and desktop tools are the daemon's own, not the MCP server's: a role names them
+		// beside its MCP tools, and only at the level (and desktopShared mode) that may run them.
+		actOK := isActTool(name) && r.Level == "creator" && (name != toolRunDesktop || desktopShared)
+		desktopOK := desktopShared && desktopLevelAllows(r.Level, name)
+		if !allowed[name] && !actOK && !desktopOK {
 			return fmt.Errorf("%s: tools names %q, which is not a tool at level %q", label, cutUTF8(name, 64, "…"), r.Level)
 		}
 	}

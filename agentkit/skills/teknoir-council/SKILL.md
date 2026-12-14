@@ -3,7 +3,7 @@ name: teknoir-council
 description: "Lead a TeknoirBot's council from your own agent with the council_* MCP tools (tnctl mcp --council): give any of its members a task (council_roles lists them), or ask one of its councils (council_run, roster). Use it when the council_* tools are available and a task needs a bot's members, its computer or its view of the fleet. A TeknoirBot's own members do not have these tools."
 license: Apache-2.0
 metadata:
-  teknoir-kit-version: "0.5.0"
+  teknoir-kit-version: "0.6.0"
 ---
 
 # Leading a TeknoirBot's council

@@ -55,6 +55,8 @@ type Server struct {
 	lastStatusJSON string
 	activeCancel   context.CancelFunc
 
+	execMu     sync.Mutex
+	execClosed bool
 	execCtx    context.Context
 	execCancel context.CancelFunc
 	execWG     sync.WaitGroup
@@ -167,6 +169,9 @@ func (s *Server) Handler() http.Handler { return s.httpServer.Handler }
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
+		s.execMu.Lock()
+		s.execClosed = true
+		s.execMu.Unlock()
 		s.execCancel()
 	})
 	_ = s.backend.ReleaseAll(context.Background())

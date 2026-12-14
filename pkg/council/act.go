@@ -21,8 +21,11 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 
 	"github.com/teknoir/cli/pkg/council/coder"
+	"github.com/teknoir/cli/pkg/council/relay"
 	"github.com/teknoir/cli/pkg/council/tools"
+	"github.com/teknoir/cli/pkg/desktop"
 	"github.com/teknoir/cli/pkg/hostagent"
+	"github.com/teknoir/cli/pkg/redact"
 )
 
 // The act tools, by name.
@@ -36,7 +39,9 @@ const (
 func ActToolNames() []string { return []string{toolRunTnctl, toolRunHost} }
 
 // isActTool reports whether name is one of the act tools.
-func isActTool(name string) bool { return name == toolRunTnctl || name == toolRunHost }
+func isActTool(name string) bool {
+	return name == toolRunTnctl || name == toolRunHost || name == toolRunDesktop
+}
 
 // The limits of an act call.
 const (
@@ -72,8 +77,9 @@ const (
 )
 
 // refusedActCommands are the tnctl commands a council never runs through run_tnctl: they manage the
-// bot itself — its council, routines, MCP server, agents, login or chat — which is the person's.
-var refusedActCommands = []string{"council", "routine", "mcp", "agent", "login", "chat", "completion"}
+// bot itself — its council, routines, MCP server, agents, login, chat or desktop agent — which is
+// either the person's step or served by the dedicated desktop tools.
+var refusedActCommands = []string{"council", "routine", "mcp", "agent", "login", "chat", "completion", "desktop"}
 
 // readVerbs are the leaf verbs of a tnctl command that only reads: a run_tnctl of one changes
 // nothing, so it asks for no Critic. approval get and approval wait are get and wait.
@@ -345,21 +351,28 @@ func runHostTool() anthropic.ToolUnionParam {
 }
 
 // offersAct reports whether a role may call one of the act tools this turn: it runs at creator, its
-// own tools name the tool, and run_host also needs the hub's host access.
+// own tools name the tool, run_host also needs the hub's host access, and run_desktop needs a
+// shared desktop.
 func (t *turn) offersAct(r *runRole, name string) bool {
 	if r == nil || !isActTool(name) || r.runLevel != tools.LevelCreator || !slices.Contains(r.Tools, name) {
 		return false
 	}
-	if name == toolRunHost {
+	switch name {
+	case toolRunHost:
 		return t != nil && t.council != nil && t.council.snap != nil && t.council.snap.HostAccess
+	case toolRunDesktop:
+		return t != nil && t.desktopEnabled()
 	}
 	return true
 }
 
+// allActToolNames is every act tool in request order (ActToolNames plus shared-desktop run_desktop).
+var allActToolNames = []string{toolRunTnctl, toolRunHost, toolRunDesktop}
+
 // memberActs reports whether this turn offers a member at least one act tool: only then does its
 // prompt say it may make the changes its task asks for.
 func (t *turn) memberActs(r *runRole) bool {
-	for _, name := range ActToolNames() {
+	for _, name := range allActToolNames {
 		if t.offersAct(r, name) {
 			return true
 		}
@@ -367,10 +380,10 @@ func (t *turn) memberActs(r *runRole) bool {
 	return false
 }
 
-// actToolParams are the act tools a role was offered, in ActToolNames' order.
+// actToolParams are the act tools a role was offered, in allActToolNames' order.
 func (t *turn) actToolParams(r *runRole) []anthropic.ToolUnionParam {
 	var out []anthropic.ToolUnionParam
-	for _, name := range ActToolNames() {
+	for _, name := range allActToolNames {
 		if !t.offersAct(r, name) {
 			continue
 		}
@@ -379,15 +392,24 @@ func (t *turn) actToolParams(r *runRole) []anthropic.ToolUnionParam {
 			out = append(out, runTnctlTool())
 		case toolRunHost:
 			out = append(out, runHostTool())
+		case toolRunDesktop:
+			out = append(out, runDesktopTool())
 		}
 	}
 	return out
 }
 
-// localToolsFor is a role's own tools in the request order: the act tools it was offered first,
-// then read_skill and read_result.
+// localToolsFor is a role's own tools in the request order: desktop tools first (with the
+// computer_toolset_20260801 entry before custom tools so the last tool carries the cache
+// breakpoint), then act tools, then read_skill and read_result.
 func (t *turn) localToolsFor(r *runRole) []anthropic.ToolUnionParam {
-	return append(t.actToolParams(r), localReadTools(r)...)
+	ctx := context.Background()
+	if t != nil && t.ctx != nil {
+		ctx = t.ctx
+	}
+	out := t.desktopToolsFor(ctx, r)
+	out = append(out, t.actToolParams(r)...)
+	return append(out, localReadTools(r)...)
 }
 
 // actInput is one run_tnctl input.
@@ -625,16 +647,13 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 	if plan.noTime {
 		return actError("the turn has no time left for a command")
 	}
-	dir, err := t.actWorkDir()
-	if err != nil {
-		if errors.Is(err, coder.ErrWorkdirConflict) {
-			t.cancel(coder.ErrWorkdirConflict)
-		}
-		return actError(err.Error())
-	}
-	exe, err := actExe()
-	if err != nil {
-		return actError("the council cannot find its own tnctl")
+	// In shared-desktop mode, /work is writable by uid 1000 (the desktop container) while council
+	// runs as uid 1001 holding /run/teknoirbot/key. Commands that execute local code/plugins
+	// (ansible, ansible-playbook, port-forward) MUST run inside the desktop container via the desk
+	// agent with a short-lived relay task token (zero bot key), and all other run_tnctl commands
+	// run with cwd in a council-private 0700 temp dir rather than /work.
+	if t.d != nil && t.d.cfg.Desk != nil && isLocalCodeTnctlCommand(path) {
+		return t.runTnctlViaDesk(r, in.Args, plan)
 	}
 	// The act report is tnctl's own: a fresh 0700 directory the daemon owns, gone again with this
 	// call. PassthroughEnv drops a value the daemon inherited, so the one below is the only one.
@@ -643,6 +662,22 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 		return actError("the act report cannot be made: " + err.Error())
 	}
 	defer func() { _ = os.RemoveAll(reportDir) }()
+	var dir string
+	if t.d != nil && t.d.cfg.Desk != nil {
+		dir = reportDir
+	} else {
+		dir, err = t.actWorkDir()
+		if err != nil {
+			if errors.Is(err, coder.ErrWorkdirConflict) {
+				t.cancel(coder.ErrWorkdirConflict)
+			}
+			return actError(err.Error())
+		}
+	}
+	exe, err := actExe()
+	if err != nil {
+		return actError("the council cannot find its own tnctl")
+	}
 	reportPath := filepath.Join(reportDir, "report.json")
 	env := append(coder.PassthroughEnv(os.Environ()),
 		"TEKNOIRBOT_TURN="+t.work.ID,
@@ -657,6 +692,9 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 	}
 	report, hasReport := readActReport(reportPath)
 	verb, isDeviceCheck := actReportVerb(path)
+	if t.d != nil && t.d.cfg.Desk != nil {
+		out = redact.Text(out)
+	}
 	res := tools.Output("tnctl", out)
 	res.ActRead = hasReport && isDeviceCheck && report.Verb == verb && actReportRead(report)
 	lead := fmt.Sprintf("exit %d", exit)
@@ -667,6 +705,122 @@ func (t *turn) runTnctl(r *runRole, input json.RawMessage) tools.Result {
 	case 10:
 		if t.unattendedTurn() {
 			// Nobody is in the chat: the owner reads the approval in Notices, when they choose to.
+			lead += "\nWaiting for the owner's OK: the owner decides in Notices, not in the chat."
+		} else {
+			lead += "\nWaiting for the person's OK: the person decides in the bot's chat."
+		}
+	case 11:
+		lead += "\nThe person said no, or the approval expired."
+	}
+	res.Lead = lead
+	res.Exit = &exit
+	return res
+}
+
+// isLocalCodeTnctlCommand reports whether a resolved tnctl command executes arbitrary local code
+// or plugins from the work directory (ansible, ansible-playbook, port-forward). In shared-desktop
+// mode these run as uid 1000 via the desk agent + relay task token so uid-1001 council never loads
+// untrusted code from /work while holding the bot key.
+func isLocalCodeTnctlCommand(path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	switch path[0] {
+	case "ansible", "ansible-playbook", "port-forward":
+		return true
+	}
+	return false
+}
+
+const (
+	// defaultDeskTnctlBinary is the pinned tnctl executable inside the shared desktop container.
+	// Using an absolute path ensures a user-installed binary on login PATH cannot hijack a turn.
+	defaultDeskTnctlBinary = "/usr/local/bin/tnctl"
+	// deskExecGrace is the daemon-side deadline buffer added on top of ExecRequest.TimeoutSec so
+	// a hung desk agent cannot hold a tool call open until the turn deadline.
+	deskExecGrace = 15 * time.Second
+)
+
+// runTnctlViaDesk runs a local-code tnctl command (ansible, ansible-playbook, port-forward) inside
+// the desktop container as uid 1000 via the desk agent with a short-lived relay task token.
+// TNCTL_ACT_REPORT is intentionally omitted here because reportDir is council-private (0700);
+// leaving ActRead=false errs on the safe side so the Critic still inspects ansible/port-forward runs.
+func (t *turn) runTnctlViaDesk(r *runRole, args []string, plan actTimePlan) tools.Result {
+	relayURL := strings.TrimRight(strings.TrimSpace(t.d.cfg.RelayURL), "/")
+	if t.d.cfg.RelayTokens == nil || relayURL == "" {
+		return actError("shared desktop relay is not configured for local-code tnctl commands")
+	}
+	dir, err := t.actWorkDir()
+	if err != nil {
+		if errors.Is(err, coder.ErrWorkdirConflict) {
+			t.cancel(coder.ErrWorkdirConflict)
+		}
+		return actError(err.Error())
+	}
+	tok, revoke, err := t.d.cfg.RelayTokens.Issue(relay.TaskGrant{
+		Turn:     t.work.ID,
+		Claim:    t.work.ClaimID,
+		Member:   r.wire,
+		Deadline: t.d.cfg.Now().Add(plan.timeout + time.Minute),
+	})
+	if err != nil {
+		return actError("failed to issue relay task token for tnctl")
+	}
+	defer revoke()
+
+	timeoutSec := int(plan.timeout.Seconds())
+	if timeoutSec < 1 {
+		timeoutSec = 1
+	}
+	req := desktop.ExecRequest{
+		Argv: append([]string{defaultDeskTnctlBinary}, args...),
+		Dir:  dir,
+		Env: map[string]string{
+			"TEKNOIRBOT_RELAY":      relayURL,
+			"TEKNOIRBOT_TASK_TOKEN": tok,
+			"TEKNOIRBOT_TURN":       t.work.ID,
+			"TEKNOIRBOT_MEMBER":     r.wire,
+			"TNCTL_APPROVAL_WAIT":   plan.wait.String(),
+			"TNCTL_BOT_KEY_FILE":    "",
+			"TEKNOIRBOT_API":        "",
+			"TEKNOIRBOT_CLAIM":      "",
+			"TNCTL_PROFILE":         "",
+		},
+		TimeoutSec:     timeoutSec,
+		LoginEnv:       true,
+		RespectPrivacy: false,
+	}
+	execCtx, cancelExec := context.WithTimeout(t.ctx, time.Duration(timeoutSec)*time.Second+deskExecGrace)
+	defer cancelExec()
+
+	buf := &headBuffer{max: actOutputLimit}
+	exit, execErr := t.d.cfg.Desk.Exec(execCtx, req, func(ch desktop.ExecChunk) {
+		if ch.Out != "" {
+			_, _ = buf.Write([]byte(ch.Out))
+		}
+		if ch.Err != "" {
+			_, _ = buf.Write([]byte(ch.Err))
+		}
+	})
+	if execErr != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) && t.ctx.Err() == nil {
+		exit = timeoutExit
+		execErr = nil
+	}
+	if execErr != nil && exit == 1 && len(buf.buf) == 0 {
+		return actError("tnctl did not run: " + redact.Text(execErr.Error()))
+	}
+	out := buf.String()
+	if buf.dropped > 0 {
+		out += fmt.Sprintf("\n(the output was cut: %d more bytes)", buf.dropped)
+	}
+	res := tools.Output("tnctl", redact.Text(out))
+	lead := fmt.Sprintf("exit %d", exit)
+	if exit == timeoutExit {
+		lead = fmt.Sprintf("exit %d (timed out)", exit)
+	}
+	switch exit {
+	case 10:
+		if t.unattendedTurn() {
 			lead += "\nWaiting for the owner's OK: the owner decides in Notices, not in the chat."
 		} else {
 			lead += "\nWaiting for the person's OK: the person decides in the bot's chat."
@@ -798,6 +952,12 @@ func actEvidenceCommand(name string, input json.RawMessage) string {
 			return ""
 		}
 		return cutUTF8(in.Command, actEvidenceHead, "")
+	case toolRunDesktop:
+		var in desktopInput
+		if json.Unmarshal(input, &in) != nil {
+			return ""
+		}
+		return cutUTF8(redact.Text(in.Command), actEvidenceHead, "")
 	}
 	return ""
 }

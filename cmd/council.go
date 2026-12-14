@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/teknoir/cli/pkg/council/model"
 	"github.com/teknoir/cli/pkg/council/relay"
 	"github.com/teknoir/cli/pkg/council/tools"
+	"github.com/teknoir/cli/pkg/desktop"
 )
 
 // councilWorkDir is where the Coder works by default.
@@ -55,6 +57,7 @@ func newCouncilServeCmd(e *cliEnv) *cobra.Command {
 	var workDir string
 	var kitDir string
 	var relayAddr string
+	var deskSock string
 	cmd := &cobra.Command{
 		Use:          "serve",
 		Short:        "Take chat turns from the platform and answer them",
@@ -74,25 +77,41 @@ func newCouncilServeCmd(e *cliEnv) *cobra.Command {
 			}
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
-			return serveCouncil(ctx, e, cmd, apiBase, ns, keyFile, maxTurns, workDir, kitDir, relayAddr)
+			return serveCouncil(ctx, e, cmd, apiBase, ns, keyFile, maxTurns, workDir, kitDir, relayAddr, deskSock)
 		},
 	}
 	cmd.Flags().IntVar(&maxTurns, "max-turns", 2, "how many turns to run at once: 1 or 2")
 	cmd.Flags().StringVar(&workDir, "work-dir", councilWorkDir, "the directory the Coder works in")
 	cmd.Flags().StringVar(&kitDir, "kit-dir", council.DefaultKitDir, "the directory the agent kit's guides are installed in")
 	cmd.Flags().StringVar(&relayAddr, "relay", "", "loopback address for the desktop relay (e.g. 127.0.0.1:8091)")
+	cmd.Flags().StringVar(&deskSock, "desk", os.Getenv("TEKNOIRBOT_DESK"), "Unix socket path of the shared desktop desk agent (e.g. /run/teknoir-council/desk.sock)")
 	_ = cmd.Flags().MarkHidden("kit-dir")
 	return cmd
 }
 
+// deskReadyWait is how long serveCouncil waits at startup for the sibling desktop container's
+// desk agent socket to answer GET /v1/info before starting non-desktop polls with a background watch.
+const (
+	deskReadyWait      = 15 * time.Second
+	deskReadyPollEvery = 250 * time.Millisecond
+	deskWatchPollEvery = 2 * time.Second
+)
+
 // serveCouncil builds the council's clients and serves until ctx ends.
-func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, ns, keyFile string, maxTurns int, workDir, kitDir, relayAddr string) error {
+func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, ns, keyFile string, maxTurns int, workDir, kitDir, relayAddr, deskSock string) error {
 	logf := func(format string, args ...any) {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "council: "+format+"\n", args...)
+	}
+	deskSock = strings.TrimSpace(deskSock)
+	if deskSock != "" {
+		// In shared-desktop mode council runs as uid 1001 and shares /work with uid 1000 via
+		// group 1000 + setgid: unmask group rwX so new chat dirs and files are readable by OpenCode.
+		setSharedUmask()
 	}
 	ctx, cancelCouncil := context.WithCancel(ctx)
 	defer cancelCouncil()
 	var relayTokens *relay.TokenStore
+	var relayURL string
 	var relayErrCh chan error
 	if strings.TrimSpace(relayAddr) != "" {
 		relaySrv, err := relay.New(relay.Config{
@@ -110,6 +129,7 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 			return fmt.Errorf("council relay: %w", err)
 		}
 		relayTokens = relaySrv.Tokens()
+		relayURL = "http://" + ln.Addr().String()
 		relayErrCh = make(chan error, 1)
 		logf("relay listening on %s", ln.Addr().String())
 		go func() {
@@ -135,18 +155,36 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 	}
 	// The council cuts results itself, at 16 KiB with a reference for the rest: this server must not
 	// cut in front of it, or a whole answer reaches the council as a wrapper cut twice, with counts
-	// that disagree. Its captures are its own, and go with the session.
-	captures := newCouncilCaptureStore(filepath.Join(workDir, "captures"))
+	// that disagree. Its captures are its own, and go with the session. In shared-desktop mode,
+	// keep captures in council-private TempDir rather than /work shared with uid 1000.
+	capturesDir := filepath.Join(workDir, "captures")
+	if deskSock != "" {
+		capturesDir = filepath.Join(os.TempDir(), "tnctl-council-captures")
+	}
+	captures := newCouncilCaptureStore(capturesDir)
 	defer captures.removeAll()
 	ts, err := tools.New(ctx, newMCPServerOpts(e, mcpCouncilOptions(captures)))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = ts.Close() }()
+
+	var deskClient *desktop.Client
+	var coderDesk coder.DeskExecutor
+	var councilDesk council.Desk
+	if deskSock != "" {
+		deskClient = desktop.NewClient(deskSock)
+		coderDesk = deskClient
+		councilDesk = deskClient
+	}
+
 	runner := coder.New(coder.Config{
-		WorkRoot: workDir,
-		Home:     workDir + "/home",
-		Logf:     logf,
+		WorkRoot:    workDir,
+		Home:        workDir + "/home",
+		Desk:        coderDesk,
+		RelayTokens: relayTokens,
+		RelayURL:    relayURL,
+		Logf:        logf,
 	})
 	whoami := func(ctx context.Context) (string, json.RawMessage, error) {
 		who, raw, err := botFleet(apiBase, ns, keyFile).BotWhoami(ctx)
@@ -165,6 +203,8 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 		WorkRoot:       workDir,
 		KeyFile:        keyFile,
 		RelayTokens:    relayTokens,
+		RelayURL:       relayURL,
+		Desk:           councilDesk,
 		MaxTurns:       maxTurns,
 		Logf:           logf,
 		ResolveCommand: resolveTnctlCommand,
@@ -172,10 +212,47 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 	if err != nil {
 		return err
 	}
+	// In shared-desktop mode the council container can come up a second before the desktop
+	// container creates desk.sock. Wait briefly for GET /v1/info so the first K1 advertises the
+	// desktop feature; if still coming up, start without it and promote caps once ready.
+	desktopReady := false
+	if deskClient != nil {
+		if info, ok := waitDeskReady(ctx, deskClient, deskReadyWait, deskReadyPollEvery); ok {
+			desktopReady = true
+			logf("desktop ready (%dx%d xi2=%v composite=%v)", info.Width, info.Height, info.XI2, info.Composite)
+		} else if ctx.Err() == nil {
+			logf("desk agent at %s not ready after %s; starting without desktop feature and watching in background", deskSock, deskReadyWait)
+		}
+	}
 	// The platform checks a turn's council against what this computer can do before it queues the
 	// turn. A bot that cannot announce its capabilities runs the Standard council, as it does today.
-	if err := h.SetCaps(councilCaps(ts, d)); err != nil {
+	if err := h.SetCaps(councilCaps(ts, d, desktopReady)); err != nil {
 		logf("caps not sent: %v", err)
+	}
+	if deskClient != nil && !desktopReady && ctx.Err() == nil {
+		go func() {
+			ticker := time.NewTicker(deskWatchPollEvery)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					ictx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					info, err := deskClient.Info(ictx)
+					cancel()
+					if err != nil {
+						continue
+					}
+					if err := h.SetCaps(councilCaps(ts, d, true)); err != nil {
+						logf("caps update failed: %v", err)
+						return
+					}
+					logf("desktop ready (%dx%d xi2=%v composite=%v)", info.Width, info.Height, info.XI2, info.Composite)
+					return
+				}
+			}
+		}()
 	}
 	err = d.Serve(ctx)
 	if relayErrCh != nil {
@@ -193,16 +270,46 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 	return nil
 }
 
+// waitDeskReady polls GET /v1/info until it succeeds, wait elapses, or ctx ends.
+func waitDeskReady(ctx context.Context, client *desktop.Client, wait, every time.Duration) (desktop.Info, bool) {
+	deadline := time.Now().Add(wait)
+	for {
+		ictx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		info, err := client.Info(ictx)
+		cancel()
+		if err == nil {
+			return info, true
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return desktop.Info{}, false
+		}
+		timer := time.NewTimer(every)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return desktop.Info{}, false
+		case <-timer.C:
+		}
+	}
+}
+
 // councilCaps is what this computer announces on every K1: the tools its MCP server offers, the
 // act tools it runs itself, the guides its own book carries, the kit it installed, and optional
-// features supported by this daemon.
-func councilCaps(ts *tools.Set, d *council.Daemon) hub.Caps {
+// features supported by this daemon. Shared desktop tools and the "desktop" feature are announced
+// only after a live desk agent has answered GET /v1/info.
+func councilCaps(ts *tools.Set, d *council.Daemon, desktopReady bool) hub.Caps {
+	toolNames := append(ts.Names(tools.LevelCreator), council.ActToolNames()...)
+	features := []string{"files"}
+	if desktopReady {
+		toolNames = append(toolNames, council.SharedDesktopToolNames()...)
+		features = append(features, "desktop")
+	}
 	return hub.Caps{
 		Proto:    2,
 		Kit:      agentkit.Version,
-		Tools:    append(ts.Names(tools.LevelCreator), council.ActToolNames()...),
+		Tools:    toolNames,
 		Skills:   d.SkillNames(),
-		Features: []string{"files"},
+		Features: features,
 	}
 }
 

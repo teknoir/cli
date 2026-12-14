@@ -17,8 +17,10 @@ var strictUnsupported = map[string]bool{
 
 func TestStrictToolSchemasUseSupportedKeywords(t *testing.T) {
 	tools := []anthropic.ToolUnionParam{
-		runTnctlTool(), runHostTool(), readResultTool(),
+		runTnctlTool(), runHostTool(), runDesktopTool(), readResultTool(),
 		conveneTool([]string{"coder"}), readSkillTool([]string{"guide"}),
+		desktopWindowsTool(), desktopPeekTool(), desktopWindowTool(),
+		desktopOpenTool(), desktopClipboardTool(),
 	}
 	for _, tool := range tools {
 		p := tool.OfTool

@@ -147,7 +147,7 @@ func (t *turn) prepareInboxFiles() error {
 	}
 	defer func() { _ = threadRoot.Close() }()
 
-	if err := threadRoot.Mkdir(inboxDirName, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := threadRoot.Mkdir(inboxDirName, 0o770); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("make inbox: %s", safeOSErr(err))
 	}
 	info, err := threadRoot.Lstat(inboxDirName)
@@ -217,7 +217,7 @@ func existingMatches(inboxRoot *os.Root, f hub.WorkFile) bool {
 func emptyOutbox(threadRoot *os.Root) error {
 	st, err := threadRoot.Lstat(outboxDirName)
 	if errors.Is(err, os.ErrNotExist) {
-		if err := threadRoot.Mkdir(outboxDirName, 0o700); err != nil {
+		if err := threadRoot.Mkdir(outboxDirName, 0o770); err != nil {
 			return fmt.Errorf("make outbox: %s", safeOSErr(err))
 		}
 		return nil
