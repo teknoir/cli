@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -10,11 +11,15 @@ import (
 	"github.com/teknoir/cli/pkg/api"
 )
 
-// Environment variables of bot mode. Bot mode is on when both of the first two are set: the computer
-// runs a TeknoirBot, whose AI agent uses tnctl with the bot's own key instead of a user's login.
+// Environment variables of bot mode and shared-desktop relay mode.
+// Direct bot mode is on when TEKNOIRBOT_API and TNCTL_BOT_KEY_FILE are set.
+// Relay mode is on when TEKNOIRBOT_RELAY is set (and direct bot mode and --as me are off).
 const (
 	envBotKeyFile   = "TNCTL_BOT_KEY_FILE"
 	envBotAPI       = "TEKNOIRBOT_API"
+	envBotRelay     = "TEKNOIRBOT_RELAY"
+	envBotTaskToken = "TEKNOIRBOT_TASK_TOKEN"
+	envProfile      = "TNCTL_PROFILE"
 	envBotNamespace = "TEKNOIRBOT_NAMESPACE"
 	envBotName      = "TEKNOIRBOT_NAME"
 	envBotDomain    = "TEKNOIR_DOMAIN"
@@ -31,14 +36,75 @@ const (
 	envActReport = "TNCTL_ACT_REPORT"
 )
 
-// botEnabled reports whether this tnctl runs in bot mode, and its settings: the bot API's base, the
-// bot's teamspace and the file the bot's key is read from. Bot mode is on when both the bot API and
-// the key file are configured; the teamspace is then required (botMode checks it).
-func botEnabled() (on bool, apiBase, ns, keyFile string) {
+// personalProfileActive reports whether the caller explicitly opted into their personal login
+// (~/.config/tnctl/personal.yaml) via --as me or TNCTL_PROFILE=me (decision D2).
+// Inside a council turn, TNCTL_PROFILE inherited from a user's shell profile is ignored so the
+// Coder stays on the bot relay, and an explicit --as flag is refused.
+func personalProfileActive() (bool, error) {
+	flagVal := strings.TrimSpace(asProfile)
+	if inCouncilTurn() {
+		if flagVal != "" {
+			return false, usageErr("--as is not allowed inside a council turn")
+		}
+		return false, nil
+	}
+	v := flagVal
+	if v == "" {
+		v = strings.TrimSpace(os.Getenv(envProfile))
+	}
+	switch strings.ToLower(v) {
+	case "":
+		return false, nil
+	case "me":
+		return true, nil
+	default:
+		return false, usageErr("invalid profile %q (only \"me\" is supported)", v)
+	}
+}
+
+// personalConfigPath is the path where `tnctl login --personal` stores opt-in user credentials.
+func personalConfigPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "tnctl", "personal.yaml"), nil
+}
+
+// directBotEnabled reports whether direct bot mode (with the bot key file) is configured.
+func directBotEnabled() (on bool, apiBase, ns, keyFile string) {
 	apiBase = strings.TrimRight(strings.TrimSpace(os.Getenv(envBotAPI)), "/")
 	keyFile = strings.TrimSpace(os.Getenv(envBotKeyFile))
 	ns = strings.TrimSpace(os.Getenv(envBotNamespace))
 	return apiBase != "" && keyFile != "", apiBase, ns, keyFile
+}
+
+// relayEnabled reports whether shared-desktop relay mode is active (TEKNOIRBOT_RELAY set, direct
+// bot mode off, and --as me / TNCTL_PROFILE=me not active).
+func relayEnabled() (on bool, relayBase, ns, taskToken string) {
+	if direct, _, _, _ := directBotEnabled(); direct {
+		return false, "", "", ""
+	}
+	if personal, err := personalProfileActive(); err == nil && personal {
+		return false, "", "", ""
+	}
+	relayBase = strings.TrimRight(strings.TrimSpace(os.Getenv(envBotRelay)), "/")
+	ns = strings.TrimSpace(os.Getenv(envBotNamespace))
+	taskToken = strings.TrimSpace(os.Getenv(envBotTaskToken))
+	return relayBase != "", relayBase, ns, taskToken
+}
+
+// botEnabled reports whether this tnctl runs in bot mode (direct key mode or shared-desktop relay
+// mode), and its settings: the bot API's base, the bot's teamspace and the key file (empty in relay
+// mode).
+func botEnabled() (on bool, apiBase, ns, keyFile string) {
+	if direct, apiBase, ns, keyFile := directBotEnabled(); direct {
+		return true, apiBase, ns, keyFile
+	}
+	if relay, relayBase, ns, _ := relayEnabled(); relay {
+		return true, relayBase + "/v1", ns, ""
+	}
+	return false, "", "", ""
 }
 
 // botMode is botEnabled with the teamspace required: a bot works only in its own, and a command that
@@ -54,9 +120,14 @@ func botMode() (on bool, apiBase, ns, keyFile string, err error) {
 	return true, apiBase, ns, keyFile, nil
 }
 
-// botFleet is the fleet client of a bot: the bot API's fleet routes for the bot's own teamspace,
-// authenticated with the bot's key. It reads no login and no config file.
+// botFleet is the fleet client of a bot: direct bot API with keyFile, or the council loopback relay
+// when running in shared-desktop relay mode (keyFile == ""). It reads no login and no config file.
 func botFleet(apiBase, ns, keyFile string) *api.Fleet {
+	if keyFile == "" {
+		if on, relayBase, _, taskToken := relayEnabled(); on {
+			return api.NewRelayFleet(relayBase, ns, taskToken)
+		}
+	}
 	return api.NewBotFleet(apiBase, ns, keyFile)
 }
 
@@ -90,12 +161,19 @@ func checkBotNamespace(want string) error {
 	return nil
 }
 
-// deviceTurn is the turn and claim of the council turn this tnctl runs in. Both are required for
-// every device command: outside a turn a bot may reach no device.
+// deviceTurn is the turn and claim of the council turn this tnctl runs in. In direct bot mode both
+// turn and claim are required; in relay mode a task token authorizes the command and the relay
+// injects the authoritative turn and claim server-side.
 func deviceTurn() (turn, claim string, ok bool) {
 	turn = strings.TrimSpace(os.Getenv(envBotTurn))
 	claim = strings.TrimSpace(os.Getenv(envBotClaim))
-	return turn, claim, turn != "" && claim != ""
+	if turn != "" && claim != "" {
+		return turn, claim, true
+	}
+	if on, _, _, taskToken := relayEnabled(); on && taskToken != "" {
+		return turn, "", true
+	}
+	return turn, claim, false
 }
 
 // deviceOutsideTurn is the refusal of a device command outside a council turn: exit 2, before any
@@ -182,36 +260,86 @@ var botTurnRefused = map[string]bool{
 	"completion": true,
 }
 
-// inCouncilTurn reports whether this tnctl runs inside a council turn: the daemon set the turn and
-// the claim.
+// inCouncilTurn reports whether this tnctl runs inside a council turn: the daemon set the turn,
+// claim, or relay task token.
 func inCouncilTurn() bool {
-	return strings.TrimSpace(os.Getenv(envBotTurn)) != "" || strings.TrimSpace(os.Getenv(envBotClaim)) != ""
+	return strings.TrimSpace(os.Getenv(envBotTurn)) != "" ||
+		strings.TrimSpace(os.Getenv(envBotClaim)) != "" ||
+		strings.TrimSpace(os.Getenv(envBotTaskToken)) != ""
 }
 
 // botPreRun refuses, in bot mode, the commands of botRefused, "ns" with an argument, every council
-// command but the group's help and "council serve", and every routine command
+// command but the group's help and (in direct bot mode) "council serve", and every routine command
 // but the group's help.
 // It runs as rootCmd's PersistentPreRunE, so it sees the command that was found before any of it
 // runs.
 func botPreRun(cmd *cobra.Command, args []string) error {
+	personal, err := personalProfileActive()
+	if err != nil {
+		cmd.SilenceUsage = true
+		return err
+	}
+	path := commandPath(cmd)
+	first, _, _ := strings.Cut(path, " ")
+
 	// A council turn may not manage the bot, whatever flags come first: cobra has already found the
 	// command, so the check is on its path, not on the first argument.
 	if inCouncilTurn() {
-		path := commandPath(cmd)
-		first, _, _ := strings.Cut(path, " ")
 		if botTurnRefused[first] {
 			cmd.SilenceUsage = true
 			return newErr(codeUsage, "%q is not from inside a council turn: it manages this bot, and it is the person's step.", "tnctl "+path)
 		}
 	}
+
+	if personal {
+		if direct, _, _, _ := directBotEnabled(); direct {
+			cmd.SilenceUsage = true
+			return usageErr("--as me is only for shared desktop terminals, not direct bot mode")
+		}
+		if cmd.Flags().Changed("config") {
+			cmd.SilenceUsage = true
+			return usageErr("--as me uses ~/.config/tnctl/personal.yaml; --config cannot be combined with it")
+		}
+		if !(first == "login" && loginPersonal) {
+			p, err := personalConfigPath()
+			if err != nil {
+				return err
+			}
+			if _, err := os.Stat(p); err != nil {
+				cmd.SilenceUsage = true
+				return newErr(codeAuth, "no personal login found at %s: run \"tnctl login --personal\" first", p)
+			}
+		}
+		return nil
+	}
+
 	// Without its teamspace a bot cannot use the fleet, and botMode says so when a command asks for
 	// it; commands that need no fleet (version, help) still work.
-	on, _, ns, _ := botEnabled()
+	on, _, ns, keyFile := botEnabled()
 	if !on {
 		return nil
 	}
-	// --domain and --config point a person's tnctl at a platform; a bot has $TEKNOIRBOT_API and its key.
+	isRelay := keyFile == ""
+
+	// In relay mode, `tnctl login --personal` is the explicit opt-in path (decision D2); plain
+	// `tnctl login` explains how to opt in and stops.
+	if isRelay && first == "login" {
+		if loginPersonal {
+			if cmd.Flags().Changed("config") {
+				cmd.SilenceUsage = true
+				return usageErr("tnctl login --personal writes ~/.config/tnctl/personal.yaml; --config is not used")
+			}
+			return nil
+		}
+		cmd.SilenceUsage = true
+		return newErr(codeAuth, "this terminal uses the TeknoirBot relay by default. To store an opt-in personal login (used only with --as me or TNCTL_PROFILE=me), run: tnctl login --personal")
+	}
+
+	// --domain and --config point a person's tnctl at a platform; a bot has $TEKNOIRBOT_API or $TEKNOIRBOT_RELAY.
 	if cmd.Flags().Changed("domain") || cmd.Flags().Changed("config") {
+		if isRelay {
+			return usageErr("bot mode uses $TEKNOIRBOT_RELAY; --domain and --config are not used")
+		}
 		return usageErr("bot mode uses $TEKNOIRBOT_API; --domain and --config are not used")
 	}
 	if ns != "" {
@@ -219,12 +347,10 @@ func botPreRun(cmd *cobra.Command, args []string) error {
 			return err
 		}
 	}
-	path := commandPath(cmd)
 	// cobra hands the subcommand's own arguments, or all of them when the command parses no flags.
 	if len(args) == 0 {
 		args = cmd.Flags().Args()
 	}
-	first, _, _ := strings.Cut(path, " ")
 	if path != "" && (botRefused[first] || (first == "ns" && len(args) > 0)) {
 		// The refusal is the whole answer: no usage text after it.
 		cmd.SilenceUsage = true
@@ -251,9 +377,9 @@ func botPreRun(cmd *cobra.Command, args []string) error {
 			return newErr(codeAuth, "tnctl ansible-inventory needs a device grant in bot mode; tnctl starts it itself from a device command")
 		}
 	}
-	// A bot runs "tnctl council serve" and nothing else of the council (the host agent runs without a
-	// key, so never in bot mode): the group's own help is harmless, every other subcommand is a person's.
-	if first == "council" && path != "council" && path != "council serve" {
+	// A bot runs "tnctl council serve" only in direct key mode (the council container itself), and
+	// nothing else of the council: the group's own help is harmless, every other subcommand is a person's.
+	if first == "council" && path != "council" && (isRelay || path != "council serve") {
 		cmd.SilenceUsage = true
 		return botRefusedCouncil(path)
 	}

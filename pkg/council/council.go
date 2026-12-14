@@ -18,6 +18,7 @@ import (
 	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/hub"
 	"github.com/teknoir/cli/pkg/council/model"
+	"github.com/teknoir/cli/pkg/council/relay"
 	"github.com/teknoir/cli/pkg/council/tools"
 	"github.com/teknoir/cli/pkg/hostagent"
 )
@@ -161,6 +162,9 @@ type Config struct {
 	// Host is the bot's host agent client, for run_host. A zero value reads the address from
 	// $TEKNOIR_HOST_AGENT or the agent's default, and the key from KeyFile.
 	Host hostagent.Client
+	// RelayTokens, when set (shared-desktop mode with --relay), lets the daemon mint and revoke
+	// short-lived task tokens for the Coder running in the desktop container.
+	RelayTokens *relay.TokenStore
 	// ResolveCommand resolves a run_tnctl argument list to the command's path below tnctl's root
 	// ("robots get"), the way cobra finds it, flags included. It lets the council refuse the
 	// commands a turn may not run whatever flags come first, and tell a read from a change. nil

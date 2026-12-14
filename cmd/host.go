@@ -63,7 +63,7 @@ func newHostRunCmd(e *cliEnv) *cobra.Command {
 		SilenceUsage: true,
 		Args:         cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			on, _, _, _, err := botMode()
+			on, _, _, keyFile, err := botMode()
 			if err != nil {
 				return err
 			}
@@ -72,7 +72,12 @@ func newHostRunCmd(e *cliEnv) *cobra.Command {
 			}
 			turn := strings.TrimSpace(os.Getenv("TEKNOIRBOT_TURN"))
 			claim := strings.TrimSpace(os.Getenv("TEKNOIRBOT_CLAIM"))
-			if turn == "" || claim == "" {
+			if keyFile == "" {
+				// Relay mode: a task token is required; the relay overwrites turn, claim, and member.
+				if _, _, _, taskToken := relayEnabled(); taskToken == "" {
+					return hostRunOutsideTurn()
+				}
+			} else if turn == "" || claim == "" {
 				return hostRunOutsideTurn()
 			}
 			if timeout < time.Second || timeout > 10*time.Minute {
@@ -130,13 +135,22 @@ func (e *cliEnv) runHost(ctx context.Context, req hostagent.RunRequest) (hostage
 	if e != nil && e.hostRun != nil {
 		return e.hostRun(ctx, req)
 	}
-	client := hostagent.Client{Key: func() (string, error) {
-		_, _, _, keyFile, err := botMode()
-		if err != nil {
-			return "", err
+	var client hostagent.Client
+	if on, relayBase, _, taskToken := relayEnabled(); on {
+		client = hostagent.Client{
+			BaseURL: relayBase,
+			RunPath: "/v1/host/run",
+			Key:     func() (string, error) { return taskToken, nil },
 		}
-		return hostagent.KeyFromFile(keyFile)
-	}}
+	} else {
+		client = hostagent.Client{Key: func() (string, error) {
+			_, _, _, keyFile, err := botMode()
+			if err != nil {
+				return "", err
+			}
+			return hostagent.KeyFromFile(keyFile)
+		}}
+	}
 	res, err := client.Run(ctx, req)
 	if err != nil {
 		if errors.Is(err, hostagent.ErrUnreachable) {

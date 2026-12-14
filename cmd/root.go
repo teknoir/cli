@@ -18,6 +18,7 @@ var (
 	domain    string
 	namespace string
 	device    string
+	asProfile string
 )
 
 // rootCmd represents the base command when called without any subcommands
@@ -89,6 +90,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVarP(&domain, "domain", "d", "", "Teknoir domain (e.g., teknoir.cloud)")
 	rootCmd.PersistentFlags().StringVarP(&namespace, "namespace", "n", "", "Target namespace")
 	rootCmd.PersistentFlags().StringVar(&device, "device", "", "Target device ID")
+	rootCmd.PersistentFlags().StringVar(&asProfile, "as", "", "Act as a named profile on a shared bot computer (\"me\" uses ~/.config/tnctl/personal.yaml)")
 	rootCmd.PersistentFlags().BoolVar(&config.Debug, "debug", false, "Enable debug output")
 	rootCmd.PersistentFlags().StringVarP(&outputFlag, "output", "o", "", "Output format of the commands that support it: table, json or yaml (default table); other commands ignore it. council role export prints YAML only; chat, chat threads, council role list, council roster list, routine list, routine runs and mqtt stream|sample take --json instead. Data goes to stdout, progress to stderr")
 	rootCmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageErr("%v", err) })
@@ -113,6 +115,20 @@ func bindViper() {
 
 // initConfig reads in config file and ENV variables if set.
 func initConfig() {
+	// Explicit personal profile (--as me or TNCTL_PROFILE=me): read ~/.config/tnctl/personal.yaml
+	// without auto-creating it, bypassing relay mode (never direct bot mode).
+	if direct, _, _, _ := directBotEnabled(); !direct {
+		if personal, err := personalProfileActive(); err == nil && personal {
+			p, err := personalConfigPath()
+			cobra.CheckErr(err)
+			viper.SetConfigType("yaml")
+			viper.SetConfigFile(p)
+			viper.AutomaticEnv()
+			viper.SetEnvPrefix("TNCTL")
+			_ = viper.ReadInConfig()
+			return
+		}
+	}
 	// A bot reads no config file and writes none: its fleet needs neither, and the creating notice
 	// below must not reach the stdout an agent parses as JSON.
 	if on, _, _, _ := botEnabled(); on {

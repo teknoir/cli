@@ -56,6 +56,10 @@ var ErrBotKey = errors.New("the bot key is missing or empty")
 // in clear text. Only a loopback address may be plain http.
 var ErrBotAPIInsecure = errors.New("TEKNOIRBOT_API must be https")
 
+// ErrRelayInsecure is what NewRelayFleet refuses a $TEKNOIRBOT_RELAY with: the council relay only
+// listens on loopback inside the pod.
+var ErrRelayInsecure = errors.New("TEKNOIRBOT_RELAY must be a loopback http address")
+
 // NewBotFleet returns the fleet client of a TeknoirBot: the bot API's fleet routes for the bot's own
 // teamspace, authenticated with the bot's key, which is read from keyFile on every request. A bot gets
 // its key when its computer is made: re-creating the bot gives it a new computer and a new key. A bot
@@ -75,6 +79,40 @@ func NewBotFleet(apiBase, namespace, keyFile string) *Fleet {
 		f.Token = func(context.Context) (string, error) { return "", ErrBotAPIInsecure }
 	}
 	return f
+}
+
+// NewRelayFleet returns the fleet client of a shared-desktop tnctl talking through the council
+// container's loopback relay ($TEKNOIRBOT_RELAY). It never reads the bot key; taskToken is sent as
+// Bearer only when non-empty (a live Coder task).
+func NewRelayFleet(relayBase, namespace, taskToken string) *Fleet {
+	base := strings.TrimRight(strings.TrimSpace(relayBase), "/") + "/v1"
+	root := base + "/fleet"
+	tok := strings.TrimSpace(taskToken)
+	f := &Fleet{
+		Root: root,
+		Base: root + "/" + url.PathEscape(namespace),
+		Token: func(context.Context) (string, error) {
+			return tok, nil
+		},
+		bot: true,
+	}
+	if !relayAllowed(relayBase) {
+		f.Token = func(context.Context) (string, error) { return "", ErrRelayInsecure }
+	}
+	return f
+}
+
+// relayAllowed reports whether relayBase is a loopback HTTP address with no credentials or query.
+func relayAllowed(relayBase string) bool {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(relayBase), "/"))
+	if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return strings.EqualFold(host, "localhost")
 }
 
 // WithNamespace returns a copy of f for another teamspace on the same fleet root: same token, and a

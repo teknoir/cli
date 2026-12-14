@@ -28,7 +28,9 @@ const runMargin = 240 * time.Second
 type Client struct {
 	// BaseURL is the agent's address; empty for $TEKNOIR_HOST_AGENT or DefaultURL.
 	BaseURL string
-	// Key returns the bot's key for each request; nil reads $TNCTL_BOT_KEY_FILE.
+	// RunPath is the request path appended to BaseURL; empty defaults to "/v1/run".
+	RunPath string
+	// Key returns the bot's key (or relay task token) for each request; nil reads $TNCTL_BOT_KEY_FILE.
 	Key func() (string, error)
 }
 
@@ -89,7 +91,11 @@ func (c Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	// A request that waits for a person carries no timeout of the command's: keep the deadline there.
 	hctx, cancel := context.WithTimeout(ctx, runDeadline(req))
 	defer cancel()
-	httpReq, err := http.NewRequestWithContext(hctx, http.MethodPost, c.Base()+"/v1/run", bytes.NewReader(b))
+	runPath := c.RunPath
+	if runPath == "" {
+		runPath = "/v1/run"
+	}
+	httpReq, err := http.NewRequestWithContext(hctx, http.MethodPost, c.Base()+runPath, bytes.NewReader(b))
 	if err != nil {
 		return RunResult{}, err
 	}

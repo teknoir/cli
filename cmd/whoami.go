@@ -112,6 +112,10 @@ func printBotWhoami(out io.Writer, who *api.BotWhoami) {
 	default:
 		access += fmt.Sprintf(" (set to %s)", c)
 	}
+	if on, _, _, _ := relayEnabled(); on {
+		_, _ = fmt.Fprintf(out, "TeknoirBot %s through the council relay, acting at %s (teamspace %s, for %s, unit %s)\n", who.Bot.Name, access, who.Bot.Namespace, creator, unit)
+		return
+	}
 	_, _ = fmt.Fprintf(out, "bot %s/%s for %s, access %s, unit %s\n", who.Bot.Namespace, who.Bot.Name, creator, access, unit)
 }
 
