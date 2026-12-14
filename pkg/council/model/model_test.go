@@ -686,3 +686,32 @@ func TestNoThinkingSelectsModelOffSwitch(t *testing.T) {
 		t.Errorf("max_tokens = %v, want 24", got)
 	}
 }
+
+func TestParamsComputerToolsetCacheControl(t *testing.T) {
+	req := simple()
+	req.Tools = []anthropic.ToolUnionParam{
+		{OfComputerToolset20260801: &anthropic.ComputerToolset20260801Param{
+			Configs: anthropic.ComputerToolsetConfigsParam{
+				Zoom: anthropic.ComputerZoomConfigParam{Enabled: anthropic.Bool(true)},
+			},
+		}},
+	}
+	p, err := params(req)
+	if err != nil {
+		t.Fatalf("params: %v", err)
+	}
+	raw, err := json.Marshal(p.Tools[0])
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if m["type"] != "computer_toolset_20260801" {
+		t.Errorf("type = %v, want computer_toolset_20260801", m["type"])
+	}
+	if cc, _ := m["cache_control"].(map[string]any); cc["type"] != "ephemeral" {
+		t.Errorf("computer toolset as sole tool missing ephemeral cache_control: %s", raw)
+	}
+}

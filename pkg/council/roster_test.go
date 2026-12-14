@@ -220,12 +220,12 @@ func TestNewTurnCouncilLegacy(t *testing.T) {
 	if got := c.members[0].Tools; !slices.Equal(got, []string{"list_robots", "whoami"}) {
 		t.Errorf("Fleet's tools = %v", got)
 	}
-	if got := c.members[0].Skills; !slices.Equal(got, skillNames) {
-		t.Errorf("Fleet's skills = %v", got)
+	want := stdSnapshot(t, "read")
+	if got := c.members[0].Skills; !slices.Equal(got, want.Members[0].Skills) {
+		t.Errorf("Fleet's skills = %v, want %v", got, want.Members[0].Skills)
 	}
 	// Every role is the platform's fixture at read: its run level, tools, skills, model, effort and
 	// budget.
-	want := stdSnapshot(t, "read")
 	roles := append([]*runRole{c.lead, c.reviewer}, c.members...)
 	wants := append([]*hub.RoleSnapshot{want.Lead, want.Reviewer}, func() []*hub.RoleSnapshot {
 		out := make([]*hub.RoleSnapshot, 0, len(want.Members))

@@ -200,7 +200,14 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		timeout = time.Duration(secs) * time.Second
 	}
 
+	s.execMu.Lock()
+	if s.execClosed {
+		s.execMu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "desk agent is shutting down")
+		return
+	}
 	s.execWG.Add(1)
+	s.execMu.Unlock()
 	defer s.execWG.Done()
 
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)

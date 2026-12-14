@@ -40,7 +40,7 @@ func OpenThreadDir(workRoot, threadID string) (string, *os.Root, error) {
 	}
 	sub := "chat-" + threadID[len("thr_"):len("thr_")+8]
 
-	if err := os.MkdirAll(workRoot, 0o700); err != nil {
+	if err := os.MkdirAll(workRoot, 0o770); err != nil {
 		return "", nil, fmt.Errorf("make the work root: %w", err)
 	}
 	root, err := os.OpenRoot(workRoot)
@@ -49,7 +49,7 @@ func OpenThreadDir(workRoot, threadID string) (string, *os.Root, error) {
 	}
 	defer func() { _ = root.Close() }()
 
-	if err := root.Mkdir(sub, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := root.Mkdir(sub, 0o770); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", nil, fmt.Errorf("make the work directory: %w", err)
 	}
 	info, err := root.Lstat(sub)
@@ -92,7 +92,7 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte) error {
 		return err
 	}
 	tmp := ".tmp-" + hex.EncodeToString(suffix[:])
-	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o660)
 	if err != nil {
 		return err
 	}
@@ -114,7 +114,7 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte) error {
 }
 
 func ensureThreadMarker(subRoot *os.Root, sub, threadID string) error {
-	f, err := subRoot.OpenFile(threadMarkerFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := subRoot.OpenFile(threadMarkerFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o660)
 	if err == nil {
 		_, werr := io.WriteString(f, threadID+"\n")
 		cerr := f.Close()

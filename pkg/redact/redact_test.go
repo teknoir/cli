@@ -139,6 +139,18 @@ func TestTextRedactsSecrets(t *testing.T) {
 			want:   "token bearer [REDACTED] ok",
 		},
 		{
+			name:   "quoted bearer token in authorization header",
+			in:     `Authorization: Bearer "secrettoken123"`,
+			secret: "secrettoken123",
+			want:   `Authorization: Bearer "[REDACTED]"`,
+		},
+		{
+			name:   "short bare basic mixed case base64",
+			in:     "hdr Basic dXNlcjpwYXNz ok",
+			secret: "dXNlcjpwYXNz",
+			want:   "hdr Basic [REDACTED] ok",
+		},
+		{
 			name:   "aws secret key",
 			in:     "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ok",
 			secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
@@ -164,6 +176,8 @@ func TestTextLeavesBenignContentAlone(t *testing.T) {
 		"pod teknoir-desktop-abc123 Running in namespace teknoir-demo (exit 0)",
 		"The API uses bearer authentication for requests and basic logging.",
 		"Uses basic configuration-management without auth headers.",
+		"Enable basic authentication/authorization on the proxy.",
+		"Basic TitleCase heading stays intact.",
 	}
 	for _, in := range cases {
 		if got := Text(in); got != in {

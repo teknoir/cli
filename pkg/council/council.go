@@ -163,8 +163,13 @@ type Config struct {
 	// $TEKNOIR_HOST_AGENT or the agent's default, and the key from KeyFile.
 	Host hostagent.Client
 	// RelayTokens, when set (shared-desktop mode with --relay), lets the daemon mint and revoke
-	// short-lived task tokens for the Coder running in the desktop container.
+	// short-lived task tokens for the Coder and local-code tnctl commands in the desktop container.
 	RelayTokens *relay.TokenStore
+	// RelayURL is the council loopback relay base URL (e.g. "http://127.0.0.1:8091"), set alongside
+	// RelayTokens in shared-desktop mode.
+	RelayURL string
+	// Desk is the client of the shared desktop container's desk agent (nil in two-pod mode).
+	Desk Desk
 	// ResolveCommand resolves a run_tnctl argument list to the command's path below tnctl's root
 	// ("robots get"), the way cobra finds it, flags included. It lets the council refuse the
 	// commands a turn may not run whatever flags come first, and tell a read from a change. nil

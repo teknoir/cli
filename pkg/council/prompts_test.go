@@ -264,9 +264,9 @@ func TestReadSkill(t *testing.T) {
 			t.Errorf("read(%q) was allowed", name)
 		}
 	}
-	// The guides all read: the seven the instructions list.
-	if len(skillNames) != 7 {
-		t.Errorf("skillNames = %v, want the seven guides", skillNames)
+	// The guides all read: the eight the instructions list.
+	if len(skillNames) != 8 {
+		t.Errorf("skillNames = %v, want the eight guides", skillNames)
 	}
 	for _, name := range skillNames {
 		if _, _, err := testBook().read(name, 0, testReadView()); err != nil {

@@ -24,6 +24,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/teknoir/cli/pkg/council/model"
+	"github.com/teknoir/cli/pkg/council/relay"
+	"github.com/teknoir/cli/pkg/desktop"
 )
 
 // The defaults of a zero Config field.
@@ -131,6 +133,12 @@ const (
 	msgDiskStopped = "Stopped: the bot's disk is almost full."
 )
 
+// DeskExecutor executes a command inside the shared desktop container over the desk agent socket.
+// *desktop.Client implements this interface.
+type DeskExecutor interface {
+	Exec(ctx context.Context, req desktop.ExecRequest, onChunk func(desktop.ExecChunk)) (exitCode int, err error)
+}
+
 // Config is fixed per daemon. Zero fields take the defaults.
 type Config struct {
 	// Binary is the OpenCode executable, looked up on PATH at Run time.
@@ -146,6 +154,15 @@ type Config struct {
 	// ConfigHome is passed as XDG_CONFIG_HOME: a read-only directory that holds an empty opencode
 	// directory, so OpenCode writes nothing there and the coder cannot plant a global config.
 	ConfigHome string
+	// Desk, when non-nil, runs OpenCode inside the shared desktop container via POST /v1/exec
+	// instead of spawning a local child process. Requires RelayTokens and RelayURL; fails closed
+	// if either is missing so the bot key never enters the OpenCode process in shared mode.
+	Desk DeskExecutor
+	// RelayTokens issues and revokes short-lived tbt_ task tokens for Desk runs.
+	RelayTokens *relay.TokenStore
+	// RelayURL is the council loopback relay base URL (e.g. "http://127.0.0.1:8091") passed as
+	// TEKNOIRBOT_RELAY for Desk runs.
+	RelayURL string
 	// Timeout is the wall time of one OpenCode process.
 	Timeout time.Duration
 	// KillGrace is how long SIGTERM is given before SIGKILL.
@@ -400,6 +417,9 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 
 	// A wrong image must fail here, saying which path is missing, not later with OpenCode's own
 	// error for a config it could not read or a directory it could not write.
+	if r.cfg.Desk != nil {
+		return r.runViaDesk(ctx, task)
+	}
 	configFile := r.configFile(task)
 	if err := r.checkOpenCode(configFile); err != nil {
 		rep.Reason = ReasonStart
@@ -764,7 +784,7 @@ func ensureGitExcludes(root *os.Root) {
 		return
 	}
 	defer func() { _ = gitRoot.Close() }()
-	_ = gitRoot.Mkdir("info", 0o700)
+	_ = gitRoot.Mkdir("info", 0o770)
 	if st, err := gitRoot.Lstat("info"); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 		return
 	}
@@ -834,7 +854,7 @@ func gitEnv(env []string) []string {
 // has a wall time, and Wait does not wait for a grandchild that holds its output.
 func gitCommand(git, dir string, env []string, args ...string) (*exec.Cmd, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
-	full := append([]string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"}, args...)
+	full := append([]string{"-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"}, args...)
 	cmd := exec.CommandContext(ctx, git, full...)
 	cmd.Dir = dir
 	cmd.Env = gitEnv(env)

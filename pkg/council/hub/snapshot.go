@@ -28,6 +28,9 @@ type Snapshot struct {
 	// DeviceAccess: the hub lets this bot run device commands as its creator for this turn. An older
 	// hub sends none: false.
 	DeviceAccess bool `json:"deviceAccess"`
+	// DesktopShared: the hub enabled the shared desktop tools for this turn because the daemon
+	// advertised the "desktop" feature. An older hub or two-pod daemon sends none: false.
+	DesktopShared bool `json:"desktopShared,omitempty"`
 	// MayChange is a routine that may make changes: it runs at the bot's level rather than read.
 	MayChange bool `json:"mayChange"`
 	// Budget lowers the turn's token cap; nil on a member turn.

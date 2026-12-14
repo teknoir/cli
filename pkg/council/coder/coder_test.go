@@ -100,8 +100,10 @@ func TestHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o700 {
-		t.Errorf("work dir mode %v, want 0700", info.Mode().Perm())
+	// Group rwX (0770 masked by process umask) so uid-1000 processes in shared-desktop mode
+	// can read/write /work/chat-<8> via group 1000 while keeping world bits clear.
+	if info.Mode().Perm()&0o007 != 0 || info.Mode().Perm()&0o700 != 0o700 {
+		t.Errorf("work dir mode %v, want owner rwx and no world access", info.Mode().Perm())
 	}
 
 	// The environment: the pass-through set plus the coder's own.

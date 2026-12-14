@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/teknoir/cli/pkg/council/hub"
@@ -251,15 +252,52 @@ func (t *turn) noBudget() string {
 	return "The " + t.leadName() + " ran out of budget before answering."
 }
 
-// dataRole reports whether the role works with the platform's data: any of the groups a level gates.
+// dataRole reports whether the role works with the platform's or desktop's data: any of the groups
+// a level gates (desktop requires read or creator, matching Backstage catalog.ts).
 func (r *runRole) dataRole() bool {
 	for _, g := range r.Groups {
 		switch g {
-		case "core_read", "metrics", "mqtt", "inspect":
+		case "core_read", "metrics", "mqtt", "inspect", "desktop":
 			return true
 		}
 	}
 	return false
+}
+
+// hasDesktopTools reports whether r carries at least one desktop-group tool at its run level.
+func (r *runRole) hasDesktopTools() bool {
+	if r == nil {
+		return false
+	}
+	for _, name := range r.Tools {
+		if desktopLevelAllows(r.runLevel, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// desktopMember returns the first council member that holds desktop tools (e.g. operator), or nil.
+func (c *turnCouncil) desktopMember() *runRole {
+	if c == nil || c.snap == nil || !c.snap.DesktopShared {
+		return nil
+	}
+	for _, r := range c.members {
+		if r.hasDesktopTools() {
+			return r
+		}
+	}
+	return nil
+}
+
+// leadHasDesktop reports whether this turn's lead has shared-desktop tools available.
+func (c *turnCouncil) leadHasDesktop() bool {
+	return c != nil && c.snap != nil && c.snap.DesktopShared && c.lead != nil && c.lead.hasDesktopTools()
+}
+
+// leadRunsDesktop reports whether this turn's lead was offered run_desktop at creator.
+func (c *turnCouncil) leadRunsDesktop() bool {
+	return c.leadActs() && c.snap != nil && c.snap.DesktopShared && slices.Contains(c.lead.Tools, toolRunDesktop)
 }
 
 // convenable reports whether a task may be convened for the role at the level it runs at. A data

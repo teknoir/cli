@@ -482,10 +482,10 @@ func TestSkillBookKeepsToTheCaps(t *testing.T) {
 		if len(joined) > maxSkillsHeaderLen {
 			t.Fatalf("the joined header is %d bytes, want at most %d", len(joined), maxSkillsHeaderLen)
 		}
-		if len(got) != len(skillNames)+30 {
-			t.Fatalf("%d names, want the 7 kit guides and 30 extras (header %d bytes)", len(got), len(joined))
+		if len(got) != len(skillNames)+29 {
+			t.Fatalf("%d names, want the %d kit guides and 29 extras (header %d bytes)", len(got), len(skillNames), len(joined))
 		}
-		if last, want := got[len(got)-1], "x29"+strings.Repeat("y", 60); last != want {
+		if last, want := got[len(got)-1], "x28"+strings.Repeat("y", 60); last != want {
 			t.Errorf("the last name is %q, want %q", last, want)
 		}
 		if _, _, err := book.read("x59"+strings.Repeat("y", 60), 0, testReadView()); err == nil {
@@ -506,10 +506,10 @@ func TestSkillBookKeepsToTheCaps(t *testing.T) {
 		bodies["zz"] = "body"
 		book := newSkillBook(mapKit(bodies))
 		got := book.names()
-		if len(got) != len(skillNames)+30 {
-			t.Fatalf("%d names, want %d: %v", len(got), len(skillNames)+30, got)
+		if len(got) != len(skillNames)+29 {
+			t.Fatalf("%d names, want %d: %v", len(got), len(skillNames)+29, got)
 		}
-		if last, want := got[len(got)-1], "a29"+strings.Repeat("b", 60); last != want {
+		if last, want := got[len(got)-1], "a28"+strings.Repeat("b", 60); last != want {
 			t.Errorf("the last name is %q, want %q", last, want)
 		}
 		if _, _, err := book.read("zz", 0, testReadView()); err == nil {

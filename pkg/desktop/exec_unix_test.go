@@ -4,6 +4,7 @@ package desktop
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -156,7 +157,20 @@ func TestExecSetsidTimeoutCancelKillsGroupShutdownAndUTF8(t *testing.T) {
 	shutCtx, shutCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer shutCancel()
 	_ = srv.Shutdown(shutCtx)
-	if err := syscall.Kill(shutPID, 0); err == nil {
+	dead := false
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(shutPID, 0); err != nil {
+			dead = true
+			break
+		}
+		if stat, rerr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", shutPID)); rerr == nil && strings.Contains(string(stat), ") Z ") {
+			dead = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !dead {
 		_ = syscall.Kill(shutPID, syscall.SIGKILL)
 		t.Fatalf("child pid %d survived Server.Shutdown", shutPID)
 	}

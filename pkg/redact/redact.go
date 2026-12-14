@@ -52,8 +52,8 @@ var rules = []rule{
 	},
 	{
 		// Explicit Authorization headers (HTTP, JSON, YAML, or quoted forms) redact any token
-		// value without swallowing surrounding quotes or punctuation delimiters.
-		re:   regexp.MustCompile(`(?i)(["']?Authorization["']?\s*:\s*["']?(?:Bearer|Basic)\s+)(?:\[REDACTED\]|[^\s"',;}\]]+)`),
+		// value (including quoted token values) without swallowing surrounding quotes or punctuation.
+		re:   regexp.MustCompile(`(?i)(["']?Authorization["']?\s*:\s*["']?(?:Bearer|Basic)\s+["']?)(?:\[REDACTED\]|[^\s"',;}\]]+)`),
 		repl: "${1}" + replacement,
 	},
 	{
@@ -64,9 +64,11 @@ var rules = []rule{
 		repl: "${1}" + replacement,
 	},
 	{
-		// Bare "Basic <base64>" outside an Authorization header. Base64 excludes '-', so ordinary
-		// hyphenated prose like "basic configuration-management" or "basic logging." is untouched.
-		re:   regexp.MustCompile(`(?i)\b(Basic\s+)(?:[A-Za-z0-9+/]{20,}={0,2}|[A-Za-z0-9+/]{8,}={1,2}|[A-Za-z0-9+/]{7,}[0-9+/][A-Za-z0-9+/=]*|[A-Za-z0-9+/]*[0-9+/][A-Za-z0-9+/=]{7,})`),
+		// Bare "Basic <base64>" outside an Authorization header. Matches padded base64,
+		// base64 containing digits/'+', uppercase-only >=20 base64, or mixed-case base64
+		// (like "dXNlcjpwYXNz") while leaving ordinary lowercase or TitleCase prose
+		// (e.g. "basic authentication/authorization") untouched.
+		re:   regexp.MustCompile(`\b([Bb][Aa][Ss][Ii][Cc]\s+)(?:[A-Z0-9+/]{20,}={0,2}|[A-Za-z0-9+/]{8,}={1,2}|[A-Za-z0-9+/]{7,}[0-9+][A-Za-z0-9+/=]*|[A-Za-z0-9+/]*[0-9+][A-Za-z0-9+/=]{7,}|[a-z][A-Za-z0-9+/]*[A-Z][A-Za-z0-9+/]{6,}|[A-Z][A-Za-z0-9+/]*[a-z][A-Za-z0-9+/]*[A-Z][A-Za-z0-9+/]{4,})`),
 		repl: "${1}" + replacement,
 	},
 }
