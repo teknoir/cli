@@ -43,6 +43,12 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          # On shared-desktop bots, apps/teknoirbot-env provides TEKNOIRBOT_MQTT_RELAY,
+          # TEKNOIRBOT_NAMESPACE, TEKNOIRBOT_NAME, MQTT_HOST and MQTT_PORT with no secrets.
+          envFrom:
+            - configMapRef:
+                name: teknoirbot-env
+                optional: true
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

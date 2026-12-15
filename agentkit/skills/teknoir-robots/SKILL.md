@@ -357,5 +357,5 @@ A bot's write that waits on the robot must use `--wait=published`, or `applied` 
 with device access.
 <!-- /for -->
 
-The bot's own computer, its registry and its builder are in
+The bot's own computer, its builder and its image importer are in
 [../teknoir-platform/references/bot-vm.md](../teknoir-platform/references/bot-vm.md).

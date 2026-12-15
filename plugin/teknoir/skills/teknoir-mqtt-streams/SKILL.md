@@ -1,6 +1,6 @@
 ---
 name: teknoir-mqtt-streams
-description: Read, process and publish the MQTT telemetry of Teknoir devices and robots with tnctl mqtt stream. Follow device state and events, sample topics, aggregate per device, alert with hysteresis, join two streams, and publish your own stream from a TeknoirBot. Use when asked to watch, sample, process or publish device, robot or fleet MQTT data, topics or telemetry, or to build a stream processor. For configuration writes use teknoir-config; to run the app itself on a bot computer use teknoir-k3s-apps; for device problems use teknoir-debug.
+description: Read, process and publish the MQTT telemetry of Teknoir devices and robots with tnctl mqtt stream or the keyless in-cluster apps MQTT relay (http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1/mqtt/stream, no bot key or Secret needed). Follow device state and events, sample topics, build live web apps or stream processors in namespace apps, aggregate per device, alert with hysteresis, join two streams, and publish your own stream from a TeknoirBot. Use when asked to watch, sample, process or publish device, robot or fleet MQTT data, topics or telemetry, or to build a live dashboard or stream processor. For configuration writes use teknoir-config; to build and deploy apps in k3s use teknoir-k3s-apps; for device problems use teknoir-debug.
 license: Apache-2.0
 metadata:
   teknoir-kit-version: "0.6.0"
@@ -23,9 +23,41 @@ event. The agent holds no credential for the teamspace broker.
 
 That gives three rules for everything below:
 
-- Read with `tnctl mqtt stream`; it shows only devices you may already see.
+- Read with `tnctl mqtt stream` from the desktop, or with the keyless in-cluster SSE relay
+  (`$TEKNOIRBOT_MQTT_RELAY/mqtt/stream?topic=...`) from apps in `apps`; both show only devices
+  you may already see.
 - Publish only to the local broker, only under `toe/events/`, only with a stream name of your own.
 - Never subscribe to your own output; it comes back to you as `/devices/tb-<bot>/events/<name>`.
+
+## Live MQTT for apps in `apps` (no key needed)
+
+On shared-desktop TeknoirBots, the council sidecar exposes a **bootstrapped, strictly read-only
+in-cluster SSE relay** to namespace `apps` at:
+
+```text
+http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1/mqtt/stream?topic=<url-encoded-topic>
+```
+
+- **Zero credentials, zero Secrets, zero manual steps:** the bot key never leaves the council
+  sidecar. Never run `teknoirbot-app-key`, never copy a key into a Secret, and never set
+  `TEKNOIRBOT_API` on a shared-desktop bot.
+- **Auto-injected env:** mount ConfigMap `apps/teknoirbot-env` with `optional: true` via `envFrom`
+  (already in `../teknoir-k3s-apps/templates/deployment.yaml`) to receive `TEKNOIRBOT_MQTT_RELAY`,
+  `TEKNOIRBOT_NAMESPACE`, `TEKNOIRBOT_NAME`, `MQTT_HOST` and `MQTT_PORT`. The teamspace is implied
+  by `/v1/mqtt/stream` (`/v1/fleet/<teamspace>/mqtt/stream` also works).
+- **Web apps and dashboards (1 Deployment, stdlib only):** copy `templates/teknoir_stream.py` into
+  your app directory and iterate `iter_messages(["/devices/+/state/#"])` in a background thread.
+  It handles reconnect backoff, `Retry-After` on 429/503, SSE keepalives, UTF-8 / base64 payloads,
+  and drops `/devices/tb-$TEKNOIRBOT_NAME/` automatically.
+- **Stream processors (1 Deployment):** copy `templates/processor.py` and
+  `templates/teknoir_stream.py` and run `python3 processor.py --relay --topic /devices/+/state/#`
+  (publishes windowed summaries to `toe/events/<OUTPUT_STREAM>` on `mqtt.kube-system:1883`).
+- **Apps that require a real MQTT subscriber on `mqtt.kube-system:1883` (opt-in):** build
+  `templates/Dockerfile.relay` with `scripts/mqtt-relay.py` and deploy
+  `templates/relay-deployment.yaml` (`--sse --relay ...`, still zero Secrets).
+- **Limits:** apps share up to **3** concurrent streams (1 of the bot's 4 slots stays reserved for
+  the council and user) and **30** stream opens/min; exceeding either returns HTTP `429` with
+  `Retry-After`. Setting bot access to `none` ends active streams within ~30 s.
 
 ## Topic map
 
@@ -318,45 +350,28 @@ Read the logs. When the trial is over, stop the whole relay pipeline with
 your 4 streams), and the processor with `kill "$(cat processor.pid)"`.
 
 **(b) As Deployments in `apps`.** For something that must survive a desktop restart, deploy the
-app (or relay + processor) in `apps` with the `teknoir-k3s-apps` skill:
+app in `apps` with the `teknoir-k3s-apps` skill (see **Live MQTT for apps in `apps`** at the top):
 
-1. **Shared-desktop bots (no bot key needed):** the council sidecar exposes a strictly read-only
-   MQTT stream relay inside the bot's k3s at
-   `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1` (reachable only from
-   namespace `apps`). Pass `--relay` to `scripts/mqtt-relay.py --sse` — **no Secret and no
-   `teknoirbot-app-key` copy are needed** (and `teknoirbot-app-key` is unavailable in shared mode
-   because the bot key stays isolated in the council sidecar). Your web app or dashboard in `apps`
-   can also consume SSE directly from
-   `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1/fleet/<teamspace>/mqtt/stream?topic=...`
-   or subscribe to the local broker after `mqtt-relay.py` republishes under `in/<topic>`.
-2. The processor runs as its own Deployment and subscribes to the local broker (`mqtt.kube-system:1883`).
+1. **Preferred — single Deployment reading SSE directly (no bot key, no separate relay):**
+   - For a web app or dashboard, import `templates/teknoir_stream.py` and mount ConfigMap
+     `apps/teknoirbot-env` (`optional: true`).
+   - For a windowed processor, run `templates/processor.py --relay --topic /devices/+/state/#`
+     (with `templates/teknoir_stream.py` beside it) — reads `$TEKNOIRBOT_MQTT_RELAY/mqtt/stream`
+     directly and publishes summaries to `toe/events/<OUTPUT_STREAM>` on `mqtt.kube-system:1883`.
+2. **Opt-in — local MQTT fan-out Deployment (`mqtt-relay.py --sse --relay`):** only when an app
+   must speak MQTT on `mqtt.kube-system:1883` (`in/<topic>`). Build `templates/Dockerfile.relay`
+   with `scripts/mqtt-relay.py` and deploy `templates/relay-deployment.yaml` (no Secret needed).
 
-A relay Deployment holds one of the bot's 4 streams for as long as it runs.
+Each streaming Deployment holds one of the apps relay's 3 concurrent stream slots (the 4th slot
+stays reserved for the council and user).
 
-```yaml
-# relay on a shared-desktop bot: no bot key Secret needed
-args:
-  - "--sse"
-  - "--relay"
-  - "http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1"
-  - "--topic"
-  - "/devices/+/state/#"
-env:
-  - {name: TEKNOIRBOT_NAMESPACE, value: "<teamspace>"}
-  - {name: TEKNOIRBOT_NAME, value: "<bot>"}
-
-# processor: no key at all, only the local broker
-env:
-  - {name: MQTT_HOST, value: "mqtt.kube-system.svc.cluster.local"}
-  - {name: INPUT_TOPIC, value: "in/devices/+/state"}
-  - {name: OUTPUT_STREAM, value: "cpu-summary"}
-```
-
-*(Legacy two-pod bots only: where `teknoirbot-mqtt-relay` is absent and `$TNCTL_BOT_KEY_FILE` is
-present, `scripts/teknoirbot-app-key <name>` copies the key into Secret `apps/<name>`, mounted
+*(Legacy two-pod bots only, where `teknoirbot-mqtt-relay` is absent and `$TNCTL_BOT_KEY_FILE` is
+present: `scripts/teknoirbot-app-key <name>` copies the key into Secret `apps/<name>`, mounted
 read-only at `/run/teknoirbot-app` with `--key-file /run/teknoirbot-app/key` and `TEKNOIRBOT_API`.
-Never print or `-o yaml` that Secret, never `kubectl exec` into its pod, and delete it when the
-relay is gone.)*
+Never `kubectl get`/`describe` that Secret with `-o yaml`/`json`/`jsonpath`/`go-template`/`template`/`custom-columns`,
+never list `apps` Secrets with an output format, never `kubectl edit`, never `kubectl exec` into its
+pod, never print its env or files, and delete it when the relay is gone.
+On shared-desktop bots `teknoirbot-app-key` exits 2 and points to `$TEKNOIRBOT_MQTT_RELAY`.)*
 
 The relay keeps reconnecting by itself, also through a portal restart (the gateway's `502`, `503`
 or `504`), except after the platform ends the stream with an error (`access_lost`,
@@ -367,14 +382,6 @@ until the broker is back. The relay also stops at once when the portal has no li
 (`live MQTT is not configured`); ask an admin, restarting does not help. A relay in
 CrashLoopBackOff is never a broker or portal restart: read its log (a refused key or topics, a
 404, `the stream route answered HTTP 500`, `live MQTT is not configured`, `access_lost` each time).
-
-The copy in `apps` is as sensitive as the key itself and stays inside the bot's own computer.
-Never `kubectl get` or `kubectl describe` that Secret with `-o yaml`, `-o json` or `-o jsonpath`;
-nor with any other output format (`-o go-template`, `-o template`, `-o custom-columns`), nor by
-listing the Secrets of `apps` with an output format, nor with `kubectl edit`: list Secrets only
-with the default table or `-o name`. Never `kubectl exec` into a pod that mounts it; never print
-its env or files. Mount it read-only only into the relay. Delete it
-(`kubectl -n apps delete secret <name>`) when the relay is gone.
 
 ## People on a laptop
 
@@ -391,10 +398,10 @@ computer and no local broker to publish to.
 
 ## Safety
 
-- Never fetch, print, store or pass on a bot key, a device credential or a token. The only places
-  a skill reads the key file are `scripts/teknoirbot-app-key`, which copies it into a Secret
-  without printing it, and `scripts/mqtt-relay.py --sse`, which reads the file it is given and
-  prints nothing of it.
+- Never fetch, print, store or pass on a bot key, a device credential or a token. On shared-desktop
+  bots the bot key never leaves the council sidecar and apps read MQTT without any key through
+  `teknoirbot-mqtt-relay:8092`. (Only legacy two-pod bots without `teknoirbot-mqtt-relay` use
+  `scripts/teknoirbot-app-key` and `scripts/mqtt-relay.py --sse --key-file`.)
 - Never publish to `/devices/<d>/config`, `/devices/<d>/commands`, `.../events/peripheral-manager`
   or `.../events/inference`, and never publish a reserved event name.
 - Read before you write, and read the `dropped` lines: they tell you the stream is rate- or

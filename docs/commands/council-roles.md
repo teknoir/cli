@@ -21,7 +21,7 @@ of your own that starts from one, use `tnctl council role new` with `--from <pre
 | --- | --- | --- | --- | --- | --- | --- |
 | `captain` | Captain | lead | `sonnet`, `high` | `core_read`, `metrics`, `mqtt`, `inspect`, `results` | `creator` | leads the council: routes each question, convenes members and writes the answer. |
 | `fleet` | Fleet | member | `haiku`, `medium` | `core_read`, `metrics`, `mqtt`, `inspect`, `results` | `creator` | finds facts on the platform with read tools (robots, devices, problems, configuration, metrics, MQTT samples, pods and logs). |
-| `coder` | Coder | member | `sonnet`, `high` | - | `creator` | writes and runs code on the bot's computer (scripts, stream processors, small HTML dashboards, apps in the guest namespace "apps", image builds to the bot's registry) and can run tnctl as the bot. |
+| `coder` | Coder | member | `sonnet`, `high` | - | `creator` | writes and runs code on the bot's computer (scripts, stream processors, small HTML dashboards, apps in the guest namespace "apps", container image builds for the bot's k3s cluster) and can run tnctl as the bot. |
 | `critic` | Critic | reviewer | `sonnet`, `medium` | - | `none` | checks the members' reports before you answer. |
 | `analyst` | Analyst | member | `haiku`, `medium` | `core_read`, `metrics`, `results` | `read` | answers questions from platform facts (robots, devices, problems, configuration and metrics); no pods, logs or MQTT. |
 | `triage-sre` | Triage SRE | member | `sonnet`, `high` | `core_read`, `metrics`, `mqtt`, `inspect`, `results` | `creator` | finds the root cause on a sick robot: correlates problems, k3s events, pod logs, metrics and MQTT liveness, ranks the causes and proposes the runbook step. |

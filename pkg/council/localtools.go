@@ -247,10 +247,17 @@ var changeAskedRe = regexp.MustCompile(`(?i)\b(code|script|program|re-?build|bui
 // "Option 1". Never matches "OK, and what about r3?", "Sure, but why did it fail?", or "Yesterday...".
 var followUpAffirmRe = regexp.MustCompile(`(?i)^\s*(yes|yep|yeah|ok|okay|sure|go\s+ahead|do\s+it|proceed|sounds\s+good|please\s+do|let'?s\s+do\s+it|option\s*[1-9])(\s*,?\s*(please|go\s+ahead|do\s+it|proceed))?\s*[.!]?\s*$`)
 
+// followUpLeadIn matches an optional short run of leading affirmations or connectors before an
+// explicit imperative directive in a follow-up turn (e.g. "Yes, switch to ...", "Sure — let the
+// coder ...", "Yes please, use X instead"). Word boundaries prevent "Yesterday..." from matching.
+const followUpLeadIn = `(?:(?:yes|yep|yeah|yup|ok|okay|sure|alright|great|perfect|please|go\s+ahead|sounds\s+good|and|then|so|just|now)\b[\s,.;:!\x{2013}\x{2014}-]*){0,4}`
+
 // followUpDirectiveRe matches an explicit imperative selection in a follow-up turn by the same
-// author (no question mark), such as "Use the kitti metrics GPS instead...", "Switch to ...", or
-// "Let the coder ...". Never matches questions like "Use of GPU on r2?" or "Is the switch down?".
-var followUpDirectiveRe = regexp.MustCompile(`(?i)^\s*(use\b[^?]*\binstead\b[^?]*|switch\s+to\b[^?]+|let\s+the\s+(coder|codre)\b[^?]+)$`)
+// author (no question mark), optionally preceded by a short affirmation lead-in, such as
+// "Use the kitti metrics GPS instead...", "Yes, switch to ...", or "Sure — let the coder ...".
+// Never matches questions like "Use of GPU on r2?" or "OK, the switch to r3 failed".
+var followUpDirectiveRe = regexp.MustCompile(`(?i)^\s*` + followUpLeadIn +
+	`(?:use\b[^?]*\binstead\b[^?]*|switch\s+to\b[^?]+|let\s+the\s+(?:coder|codre)\b[^?]+)$`)
 
 // changeAsked reports whether the person's prompt asks for code or a change. It gates a Coder
 // task the Captain convenes after it has read platform data: the person must have asked, not a

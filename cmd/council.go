@@ -238,6 +238,7 @@ func serveCouncil(ctx context.Context, e *cliEnv, cmd *cobra.Command, apiBase, n
 		RelayTokens:    relayTokens,
 		RelayURL:       relayURL,
 		Desk:           councilDesk,
+		MQTTRelay:      strings.TrimSpace(mqttRelayAddr) != "",
 		MaxTurns:       maxTurns,
 		Logf:           logf,
 		ResolveCommand: resolveTnctlCommand,

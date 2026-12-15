@@ -64,6 +64,7 @@ type turnCouncil struct {
 	members      []*runRole    // roster order
 	reviewer     *runRole      // nil when the council has none
 	deskDisabled bool          // true at runtime when the daemon has no Desk client configured
+	mqttRelay    bool          // true at runtime when the daemon serves the read-only apps MQTT relay
 }
 
 // runRole is one role as it runs in this turn.
@@ -282,6 +283,12 @@ func (r *runRole) hasDesktopTools() bool {
 // the daemon configuration.
 func (c *turnCouncil) desktopReady() bool {
 	return c != nil && c.snap != nil && c.snap.DesktopShared && !c.deskDisabled
+}
+
+// mqttRelayReady reports whether this turn runs on a shared desktop with the read-only apps MQTT
+// stream relay active.
+func (c *turnCouncil) mqttRelayReady() bool {
+	return c.desktopReady() && c.mqttRelay
 }
 
 // desktopMember returns the first council member that holds desktop tools (e.g. operator), or nil.

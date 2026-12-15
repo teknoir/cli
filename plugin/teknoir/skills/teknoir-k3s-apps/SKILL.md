@@ -156,8 +156,9 @@ no longer need.
 
 ## Other paths — a person does this step today
 
-- **Push to Harbor or another registry.** The agent has no push credential, and the image exists
-  only in the bot's registry, which nothing outside the VM reaches. Tell the person where the
+- **Push to Harbor or another registry.** The agent has no push credential, and bot-built images
+  exist only inside the bot's local k3s (`teknoir.local/...`, or `localhost:5000/...` on legacy
+  bots), which nothing outside the VM reaches. Tell the person where the
   source and Dockerfile are (in your work directory under `/work`) and give them the exact build and
   push commands to run on their own machine (see People on a laptop).
 - **Commit to git.** The agent may clone, commit locally and show the change (`git diff`,
@@ -169,8 +170,9 @@ no longer need.
   bot may add a local item of a workload kind to a device it can see (only Pod, Service,
   ConfigMap, Secret, PVC, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Ingress,
   NetworkPolicy, PDB and HPA `autoscaling/v2`, nothing breaking baseline, no `LoadBalancer`,
-  `NodePort` or `externalIPs`). The image must be in a registry the device can pull from, and
-  `localhost:5000/...` is not that: the app lives on the bot's computer only. Never the bot's own
+  `NodePort` or `externalIPs`). The image must be in a registry the device can pull from — local
+  bot images (`teknoir.local/...`, or `localhost:5000/...` on legacy bots) live on the bot's
+  computer only. Never the bot's own
   computer `tb-<bot>`: every config write there answers '… is the computer of TeknoirBot <bot>; its
   configuration is managed by the platform.' (exit 8). Do not retry it or use `--replace`; run the
   app in `apps` instead.
@@ -178,7 +180,7 @@ no longer need.
 
 ## People on a laptop
 
-On a laptop there is no bot builder and no bot registry: `docker build`, `nerdctl build` or
+On a laptop there is no bot builder and no bot image importer: `docker build`, `nerdctl build` or
 `buildx` with the person's own runtime, push to a registry the device can pull from (Docker Hub,
 ghcr.io, or their own registry; teamspaces cannot push to the platform's Harbor, which only caches
 public registries), then add the Deployment with
@@ -201,7 +203,7 @@ app is reachable this way only once it is declared as one of them.
 | `#2 ERROR: mkdir /.docker: permission denied` | `HOME` unset or unwritable | let `scripts/teknoirbot-build` set `DOCKER_CONFIG`, or use a writable `HOME` |
 | `violates PodSecurity "baseline:latest": privileged (...)` | a privileged or host-level pod | follow the template's security context; the ReplicaSet carries the refusal, so read `kubectl get rs,events -n apps` |
 | `ValidatingAdmissionPolicy 'teknoirbot-apps' ... denied request: only ClusterIP Services are allowed` | a NodePort, LoadBalancer or ExternalName Service | `type: ClusterIP` |
-| `Forbidden ... cannot list resource "pods" in the namespace "teknoir-build"` | a call outside `apps` | stay in `apps`; the builder and registry are not yours |
+| `Forbidden ... cannot list resource "pods" in the namespace "teknoir-build"` | a call outside `apps` | stay in `apps`; `teknoir-build` (`buildkitd` and `image-importer`) is not yours |
 | `Forbidden` on a plain `kubectl get pods` | no `-n apps` | always pass `-n apps` |
 | `Pending`, `1 node(s) had untolerated taint {node.kubernetes.io/disk-pressure: }` | the disk is full | delete images, tags and PVCs; a person may need to re-create the bot |
 | `OOMKilled` in `kubectl describe pod <pod> -n apps` | limits too high for the VM | lower the limits and the request |
@@ -211,8 +213,10 @@ app is reachable this way only once it is declared as one of them.
 
 ## Safety
 
-- Never print, copy or mount the bot's key Secret except into the relay of a processor, read-only,
-  and never read it back with `kubectl`.
+- Never print, copy, or mount the bot's key into an app in `apps`. On shared-desktop bots the bot
+  key never leaves the council sidecar, and apps read live MQTT with no key through
+  `teknoirbot-mqtt-relay:8092`. (Legacy two-pod bots only: never read a relay's key Secret back
+  with `kubectl`.)
 - Read before you write: `kubectl get deploy/<app> -n apps -o yaml` (never a Secret) shows what
   runs, `kubectl diff -f <file> -n apps` shows what will change (exit 1 means it found
   differences), and `kubectl apply -f <file> -n apps --dry-run=server` shows whether admission
@@ -230,7 +234,8 @@ Tunneling; at Act as me with device access it runs `exec`, `logs` and `port-forw
 else in this skill applies to the bot's own computer only.
 
 - `kubectl` and `buildctl` are the bot's tools on its own VM; they do not reach another device.
-- The agent's role, the builder and the registry come with the agent: the platform adds them to
+- The agent's role, the builder and the image importer (or legacy registry) come with the agent:
+  the platform adds them to
   every bot computer whose council runs, and they can arrive a little after the council pod starts.
   If `kubectl get pods -n apps` answers `Forbidden`, or `kubectl get ns apps` answers `NotFound`,
   just after a start, wait a minute and try again; if it stays that way, report it to a person.
@@ -240,12 +245,14 @@ else in this skill applies to the bot's own computer only.
 - `Forbidden` from `kubectl` comes from the Role in `apps` (see the hazards table), never from the
   bot's key. For `tnctl`, read `.bot.access` in `tnctl whoami -o json`: `none` means the bot's
   access is off, so ask its creator to turn it back on.
-- **Live MQTT from an app in `apps`:** on a shared-desktop bot, use the read-only in-cluster MQTT
-  relay `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1` (via
-  `../teknoir-mqtt-streams/scripts/mqtt-relay.py --sse --relay ...` or directly via SSE
-  `GET .../v1/fleet/<teamspace>/mqtt/stream?topic=...`). **No bot key copy or Secret is needed**,
-  and `teknoirbot-app-key` is not used on shared-desktop bots (the key stays isolated in the
-  council sidecar). On legacy two-pod bots only, `../teknoir-mqtt-streams/scripts/teknoirbot-app-key`
+- **Live MQTT from an app in `apps`:** on a shared-desktop bot, mount ConfigMap
+  `apps/teknoirbot-env` (`optional: true`, already in `templates/deployment.yaml`) and read SSE
+  directly from `$TEKNOIRBOT_MQTT_RELAY/mqtt/stream?topic=...` (default
+  `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1/mqtt/stream?topic=...`)
+  using `../teknoir-mqtt-streams/templates/teknoir_stream.py` (stdlib only) or
+  `../teknoir-mqtt-streams/scripts/mqtt-relay.py --sse --relay ...`. **No bot key copy or Secret
+  is needed**, and `teknoirbot-app-key` is not used on shared-desktop bots (the key stays isolated
+  in the council sidecar). On legacy two-pod bots only, `../teknoir-mqtt-streams/scripts/teknoirbot-app-key`
   copies the key into an `apps` Secret — never read that Secret with `-o yaml`/`json`/`jsonpath`,
   never exec into a pod mounting it, and delete it when the relay is gone.
 - The bot's own VM detail, and what a bot may not do at all, is in

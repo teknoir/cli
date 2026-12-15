@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,10 +20,22 @@ import (
 	"golang.org/x/net/netutil"
 )
 
-// MaxMQTTConcurrentConns caps simultaneous connections to the read-only apps MQTT relay so a
-// misbehaving app pod cannot exhaust the council process's file descriptors. The platform already
-// limits each bot to 4 concurrent MQTT streams; 16 leaves headroom for reconnect overlaps.
-const MaxMQTTConcurrentConns = 16
+const (
+	// MaxMQTTConcurrentConns caps simultaneous TCP connections to the read-only apps MQTT relay so
+	// a misbehaving app pod cannot exhaust the council process's file descriptors.
+	MaxMQTTConcurrentConns = 16
+	// DefaultMQTTRateLimit caps stream open attempts per minute through the apps MQTT relay so a
+	// crash-looping app pod cannot exhaust the bot's 120/min hub budget and stall chat turns.
+	DefaultMQTTRateLimit = 30
+	// DefaultMQTTMaxStreams caps concurrent live MQTT streams opened from namespace apps at 3 so
+	// at least 1 of the platform's 4 per-bot stream slots remains reserved for the council and user.
+	DefaultMQTTMaxStreams = 3
+	// mqttDefaultStreamPath is the short teamspace-implied stream route served alongside
+	// /v1/fleet/<namespace>/mqtt/stream.
+	mqttDefaultStreamPath = "/v1/mqtt/stream"
+	// mqttStreamLimitRetryAfterSec is the Retry-After value returned when all apps stream slots are busy.
+	mqttStreamLimitRetryAfterSec = 15
+)
 
 var dnsLabelPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 
@@ -31,24 +45,35 @@ type MQTTConfig struct {
 	APIBase string
 	// KeyFile is the path to the bot key ($TNCTL_BOT_KEY_FILE), read on every request.
 	KeyFile string
-	// Namespace is the bot's own teamspace (DNS label). Only /v1/fleet/<Namespace>/mqtt/stream is served.
+	// Namespace is the bot's own teamspace (DNS label). Both /v1/mqtt/stream (teamspace implied)
+	// and /v1/fleet/<Namespace>/mqtt/stream are served and forwarded to this teamspace.
 	Namespace string
+	// RateLimit caps stream open attempts per minute; 0 uses DefaultMQTTRateLimit (30).
+	RateLimit int
+	// MaxStreams caps simultaneous active upstream streams; 0 uses DefaultMQTTMaxStreams (3).
+	MaxStreams int
 	// StreamClient sends upstream SSE requests (no overall timeout); nil uses a redirect-blocking client.
 	StreamClient *http.Client
+	// Now overrides the clock for tests.
+	Now func() time.Time
 	// Logf logs one sanitized summary line per request. Never bodies or keys.
 	Logf func(format string, args ...any)
 }
 
 // MQTTServer is a dedicated, strictly read-only SSE relay for apps pods in the bot's inner k3s.
 // It uses a completely separate http.Handler from the desktop loopback relay and serves ONLY
-// GET /v1/fleet/<namespace>/mqtt/stream?topic=... so apps can read live MQTT telemetry without
-// ever holding or copying the bot key.
+// GET /v1/mqtt/stream?topic=... and GET /v1/fleet/<namespace>/mqtt/stream?topic=... so apps can
+// read live MQTT telemetry without ever holding or copying the bot key.
 type MQTTServer struct {
 	apiBase      string
 	keyFile      string
 	namespace    string
 	allowedPath  string
 	upstreamPath string
+	rateLimit    int
+	maxStreams   int
+	rate         *rateWindow
+	streamSlots  chan struct{}
 	streamClient *http.Client
 	logf         func(format string, args ...any)
 	baseCtx      context.Context
@@ -69,6 +94,18 @@ func NewMQTT(cfg MQTTConfig) (*MQTTServer, error) {
 	ns := strings.TrimSpace(cfg.Namespace)
 	if !dnsLabelPattern.MatchString(ns) {
 		return nil, fmt.Errorf("mqtt relay: invalid namespace %q", ns)
+	}
+	rateLimit := cfg.RateLimit
+	if rateLimit <= 0 {
+		rateLimit = DefaultMQTTRateLimit
+	}
+	maxStreams := cfg.MaxStreams
+	if maxStreams <= 0 {
+		maxStreams = DefaultMQTTMaxStreams
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	logf := cfg.Logf
 	if logf == nil {
@@ -91,6 +128,10 @@ func NewMQTT(cfg MQTTConfig) (*MQTTServer, error) {
 		namespace:    ns,
 		allowedPath:  "/v1/fleet/" + ns + "/mqtt/stream",
 		upstreamPath: "/fleet/" + ns + "/mqtt/stream",
+		rateLimit:    rateLimit,
+		maxStreams:   maxStreams,
+		rate:         newRateWindow(rateLimit, time.Minute, nowFn),
+		streamSlots:  make(chan struct{}, maxStreams),
 		streamClient: sc,
 		logf:         logf,
 		baseCtx:      baseCtx,
@@ -125,9 +166,14 @@ func (s *MQTTServer) Shutdown(ctx context.Context) error {
 	return err
 }
 
-// ServeHTTP enforces the single read-only MQTT stream route, validates topic parameters, strips all
-// caller credentials, and streams SSE upstream with the bot key.
+// ServeHTTP enforces the Host allowlist, read-only MQTT stream routes, topic validation,
+// open-rate limit, concurrent stream cap, caller header stripping, and upstream SSE proxying.
 func (s *MQTTServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !isAllowedMQTTRelayHost(r.Host) {
+		writeMQTTJSONError(w, http.StatusForbidden, "invalid_host", "Host header is not allowed for the MQTT stream relay.")
+		s.logf("mqtt-relay: %s invalid_host status=%d", r.Method, http.StatusForbidden)
+		return
+	}
 	if !s.matchRoute(r) {
 		writeMQTTJSONError(w, http.StatusNotFound, "not_found", "Not available through the MQTT stream relay.")
 		s.logf("mqtt-relay: %s denied status=%d", r.Method, http.StatusNotFound)
@@ -151,6 +197,31 @@ func (s *MQTTServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := api.ValidateStreamTopics(topics); err != nil {
 		writeMQTTJSONError(w, http.StatusBadRequest, "invalid_topic", err.Error())
 		s.logf("mqtt-relay: GET invalid_topic status=%d", http.StatusBadRequest)
+		return
+	}
+
+	// Check concurrent stream capacity before consuming a rate-window token so a 4th looping app
+	// that ignores Retry-After cannot starve reconnects of the 3 live streams.
+	select {
+	case s.streamSlots <- struct{}{}:
+		defer func() { <-s.streamSlots }()
+	default:
+		w.Header().Set("Retry-After", strconv.Itoa(mqttStreamLimitRetryAfterSec))
+		writeMQTTJSONError(w, http.StatusTooManyRequests, "stream_limit",
+			fmt.Sprintf("Too many concurrent MQTT streams from apps (limit %d; 1 slot is reserved for the bot council and user). Stop an unused stream or wait and retry.", s.maxStreams))
+		s.logf("mqtt-relay: GET stream_limit status=%d", http.StatusTooManyRequests)
+		return
+	}
+
+	if allowed, retryAfter := s.rate.Allow(); !allowed {
+		sec := int(math.Ceil(retryAfter.Seconds()))
+		if sec < 1 {
+			sec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		writeMQTTJSONError(w, http.StatusTooManyRequests, "rate_limited",
+			fmt.Sprintf("Too many MQTT stream opens through the apps relay (limit %d/min); wait and retry.", s.rateLimit))
+		s.logf("mqtt-relay: GET rate_limited status=%d", http.StatusTooManyRequests)
 		return
 	}
 
@@ -210,7 +281,7 @@ func (s *MQTTServer) matchRoute(r *http.Request) bool {
 			return false
 		}
 	}
-	return raw == s.allowedPath
+	return raw == mqttDefaultStreamPath || raw == s.allowedPath
 }
 
 func writeMQTTJSONError(w http.ResponseWriter, status int, code, message string) {

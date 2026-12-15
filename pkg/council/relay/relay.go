@@ -202,8 +202,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpServer.Shutdown(ctx)
 }
 
-// ServeHTTP enforces the allowlist, task token rules, header hygiene, and rate limit.
+// ServeHTTP enforces the Host allowlist, route allowlist, task token rules, header hygiene, and rate limit.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !isAllowedLoopbackHost(r.Host) {
+		s.writeJSONError(w, http.StatusForbidden, "invalid_host", "Host header is not allowed for the desktop relay.")
+		s.logf("relay: %s invalid_host member=- status=%d", r.Method, http.StatusForbidden)
+		return
+	}
 	routeClass, upstreamPath, needToken, ok := matchRoute(r.Method, r.URL, r.RequestURI)
 	if !ok {
 		s.writeJSONError(w, http.StatusNotFound, "not_found", "Not available through the desktop relay.")
