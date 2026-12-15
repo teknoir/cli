@@ -657,3 +657,49 @@ func TestListenLoopbackRejectsNonLoopback(t *testing.T) {
 	}
 	_ = ln.Close()
 }
+
+func TestLoopbackRelayHostAllowlist(t *testing.T) {
+	rig := newTestRig(t, 60)
+
+	for _, okHost := range []string{
+		"127.0.0.1:8091",
+		"127.0.0.1",
+		"localhost:8091",
+		"localhost.",
+		"[::1]:8091",
+		"[::1]",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, rig.relaySrv.URL+"/v1/whoami", nil)
+		req.Host = okHost
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Host=%q: %v", okHost, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("Host=%q status=%d, want 200", okHost, resp.StatusCode)
+		}
+	}
+
+	for _, badHost := range []string{
+		"evil.example.com:8091",
+		"127.0.0.1.evil.com:8091",
+		"teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8091",
+		"192.168.1.5:8091",
+		"localhost:0",
+		"localhost:abc",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, rig.relaySrv.URL+"/v1/whoami", nil)
+		req.Host = badHost
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Host=%q: %v", badHost, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("Host=%q status=%d, want 403", badHost, resp.StatusCode)
+		}
+	}
+}

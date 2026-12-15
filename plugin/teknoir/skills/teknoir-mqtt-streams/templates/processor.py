@@ -9,18 +9,24 @@ entry per node). The summary goes out as `toe/events/<OUTPUT_STREAM>` on the loc
 republishes it to `/devices/tb-<bot>/events/<OUTPUT_STREAM>`, where people and platform services
 see it.
 
-Two input modes:
+Three input modes:
 
-  default   subscribe to the local broker at MQTT_HOST:MQTT_PORT (a Deployment, or the desktop)
+  --relay   read live teamspace MQTT directly from the keyless in-cluster SSE relay
+            ($TEKNOIRBOT_MQTT_RELAY/mqtt/stream?topic=...; copy `teknoir_stream.py` alongside
+            `processor.py` — one Deployment in `apps`, no separate relay Deployment and no key
+            Secret needed). Publishes summaries to `toe/events/<OUTPUT_STREAM>` on the local
+            broker (or prints them with `--stdout`).
+  default   subscribe to the local broker at MQTT_HOST:MQTT_PORT (when using `mqtt-relay.py`)
   --stdin   read `tnctl mqtt stream --json` lines from stdin and print the summaries instead
             (the laptop path: nothing is published)
 
 Settings come from the environment: MQTT_HOST, MQTT_PORT, INPUT_TOPIC (default
-in/devices/+/state), METRIC (default node_cpu_usage, in millicores), WINDOW_SECONDS (default 60)
-and OUTPUT_STREAM (default cpu-summary).
+in/devices/+/state for broker mode), STREAM_TOPIC (default /devices/+/state/# for --relay mode,
+or pass --topic), TEKNOIRBOT_MQTT_RELAY (for --relay), METRIC (default node_cpu_usage, in
+millicores), WINDOW_SECONDS (default 60) and OUTPUT_STREAM (default cpu-summary).
 
-Exit codes: 0 at the end of stdin or after SIGTERM, 1 reading stdin failed, 2 a usage error (a bad
-OUTPUT_STREAM).
+Exit codes: 0 at the end of stdin or after SIGTERM, 1 reading failed, 2 a usage error (a bad
+OUTPUT_STREAM or topic).
 """
 
 import base64
@@ -191,9 +197,9 @@ def flush_all():
 
 
 class Output:
-    """Publishes to `toe/events/<OUTPUT_STREAM>`, or prints with --stdin."""
+    """Publishes to `toe/events/<OUTPUT_STREAM>`, or prints with --stdin / --stdout."""
 
-    def __init__(self, use_broker):
+    def __init__(self, use_broker, subscribe_input=True):
         self.topic = "toe/events/" + OUTPUT_STREAM
         self.client = None
         if not use_broker:
@@ -204,9 +210,10 @@ class Output:
             self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         else:
             self.client = mqtt.Client()
-        self.client.on_connect = on_connect
+        if subscribe_input:
+            self.client.on_connect = on_connect
+            self.client.on_message = on_message
         self.client.on_disconnect = on_disconnect
-        self.client.on_message = on_message
         if hasattr(self.client, "reconnect_delay_set"):
             self.client.reconnect_delay_set(1, 30)
         self.client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
@@ -327,18 +334,80 @@ def run_broker(out):
     return 0
 
 
+def run_relay(out, relay_url, topics):
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import teknoir_stream  # sibling template: pure Python stdlib
+
+    done = threading.Event()
+    exit_code = [0]
+
+    def reader():
+        try:
+            for topic, payload, _meta in teknoir_stream.iter_messages(
+                topics, relay_url=relay_url, stop_event=STOP,
+            ):
+                ingest(topic, payload)
+        except teknoir_stream.StreamError as exc:
+            print(f"processor: {exc}", file=sys.stderr, flush=True)
+            exit_code[0] = exc.code
+        except Exception as exc:  # noqa: BLE001
+            print(f"processor: relay stream failed: {exc!r}", file=sys.stderr, flush=True)
+            exit_code[0] = 1
+        finally:
+            done.set()
+
+    threading.Thread(target=reader, daemon=True).start()
+    while not done.wait(0.5) and not STOP.is_set():
+        for doc in flush_due(time.monotonic()):
+            out.send(doc)
+    for doc in flush_all():
+        out.send(doc)
+    return exit_code[0]
+
+
 def main(argv=None):
-    args = sys.argv[1:] if argv is None else argv
+    args = list(sys.argv[1:] if argv is None else argv)
     stdin_mode = False
-    for arg in args:
+    relay_mode = False
+    relay_url = None
+    stdout_mode = False
+    topics = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
         if arg == "--stdin":
             stdin_mode = True
+        elif arg == "--stdout":
+            stdout_mode = True
+        elif arg == "--relay":
+            relay_mode = True
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                i += 1
+                relay_url = args[i]
+        elif arg.startswith("--relay="):
+            relay_mode = True
+            relay_url = arg.split("=", 1)[1]
+        elif arg == "--topic":
+            if i + 1 >= len(args):
+                sys.stderr.write("processor.py: --topic requires a value\n")
+                return 2
+            i += 1
+            topics.append(args[i])
+        elif arg.startswith("--topic="):
+            topics.append(arg.split("=", 1)[1])
         elif arg in ("-h", "--help"):
             sys.stdout.write(__doc__ or "")
             return 0
         else:
             sys.stderr.write(f"processor.py: unknown argument {arg!r} (see --help)\n")
             return 2
+        i += 1
+
+    if stdin_mode and relay_mode:
+        sys.stderr.write("processor: pass either --stdin or --relay, not both\n")
+        return 2
 
     problem = check_stream(OUTPUT_STREAM)
     if problem:
@@ -348,13 +417,20 @@ def main(argv=None):
         sys.stderr.write("processor: WINDOW_SECONDS must be a positive number of seconds\n")
         return 2
 
+    if relay_mode and not topics:
+        env_topics = os.environ.get("STREAM_TOPIC", "/devices/+/state/#").strip()
+        topics = [t.strip() for t in env_topics.split(",") if t.strip()]
+
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, on_signal)
 
-    out = Output(use_broker=not stdin_mode)
+    use_broker = not stdin_mode and not stdout_mode
+    out = Output(use_broker=use_broker, subscribe_input=not relay_mode)
     try:
         if stdin_mode:
             return run_stdin(out)
+        if relay_mode:
+            return run_relay(out, relay_url, topics)
         return run_broker(out)
     finally:
         out.close()

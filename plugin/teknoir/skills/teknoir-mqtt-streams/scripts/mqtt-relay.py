@@ -7,8 +7,12 @@ broker, so a processor can subscribe there with no credential at all.
 
 Input modes:
 
-  default   read `tnctl mqtt stream --json` lines from stdin (the desktop terminal)
-  --sse     read the stream route directly with the TeknoirBot's key file (a pod in `apps`)
+  --sse --relay  read the keyless read-only in-cluster MQTT relay on shared-desktop bots
+                 (default $TEKNOIRBOT_MQTT_RELAY, e.g.
+                 http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1;
+                 no bot key Secret and no TEKNOIRBOT_NAMESPACE needed)
+  default        read `tnctl mqtt stream --json` lines from stdin (the desktop terminal)
+  --sse --api    legacy two-pod bots only: read the bot API stream directly with --key-file
 
 Output: each message goes to `<prefix><topic without its leading slash>` on the local broker
 (`mqtt.kube-system.svc.cluster.local:1883`, no auth, QoS 0, no retain). The prefix defaults to
@@ -19,7 +23,7 @@ relay never feeds its own output back in.
 Exit codes: 0 at the end of stdin, 2 a usage error, 3 refused (the key, or a `toe/` prefix),
 1 anything else (the platform ended the stream, or a network failure in one-shot use).
 
-The key is read from the key file on every connect and is never printed.
+In legacy --key-file mode the key is read from the key file on every connect and is never printed.
 """
 
 import argparse
@@ -207,8 +211,10 @@ def read_key(path):
     return key
 
 
-def stream_url(api, namespace, topics):
+def stream_url(api, namespace, topics, use_relay=False):
     query = urllib.parse.urlencode([("topic", topic) for topic in topics])
+    if use_relay:
+        return f"{api.rstrip('/')}/mqtt/stream?{query}"
     quoted = urllib.parse.quote(namespace, safe="")
     return f"{api.rstrip('/')}/fleet/{quoted}/mqtt/stream?{query}"
 
@@ -266,7 +272,7 @@ def response_message(response):
 
 def sse_open(api, namespace, topics, key_file, idle_timeout, use_relay=False):
     """Open the stream: (connection, response) on 2xx; Fatal or Retry otherwise."""
-    url = stream_url(api, namespace, topics)
+    url = stream_url(api, namespace, topics, use_relay=use_relay)
     parts = urllib.parse.urlsplit(url)
     if parts.scheme == "https":
         connection = http.client.HTTPSConnection(
@@ -551,8 +557,8 @@ def main(argv=None):
             print(f"relay: {exc}", file=sys.stderr)
             return exc.code
         namespace = os.environ.get("TEKNOIRBOT_NAMESPACE", "").strip()
-        if not namespace:
-            print("relay: --sse needs TEKNOIRBOT_NAMESPACE (the teamspace of the bot)",
+        if not use_relay and not namespace:
+            print("relay: --sse with --api needs TEKNOIRBOT_NAMESPACE (the teamspace of the bot)",
                   file=sys.stderr)
             return 2
 

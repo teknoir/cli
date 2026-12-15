@@ -201,6 +201,105 @@ func TestChangeAskedAndFollowUpIntent(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "live Scout follow-up with Yes before switch to",
+			work: &hub.WorkTurn{
+				Prompt: "Yes, switch to /devices/+/state/# and use a dark blue header instead, and let the codre handle it and confirm /mqtt-check returns live MQTT messages and list the imported images.",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "Deploy optb-verify", Final: "Should I change the topic to /devices/+/state/# and redeploy as v2?", Author: &me},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Yes please before switch to",
+			work: &hub.WorkTurn{
+				Prompt: "Yes please, switch to the live topic",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "Check vision-map", Final: "Static topic right now.", Author: &me},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Sure em-dash before let the coder",
+			work: &hub.WorkTurn{
+				Prompt: "Sure — let the coder handle it",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "Check vision-map", Final: "Want me to proceed?", Author: &me},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "OK then use X instead",
+			work: &hub.WorkTurn{
+				Prompt: "OK, then use a dark blue header instead.",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "Check vision-map", Final: "Header is green.", Author: &me},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "OK and what about r3 without question mark is refused",
+			work: &hub.WorkTurn{
+				Prompt: "OK, and what about r3",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "why is r2 degraded?", Final: "High CPU", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "Sure but why did it fail without question mark is refused",
+			work: &hub.WorkTurn{
+				Prompt: "Sure, but why did it fail",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "why is r2 degraded?", Final: "Want me to rebuild it?", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "OK the switch to r3 failed is refused",
+			work: &hub.WorkTurn{
+				Prompt: "OK, the switch to r3 failed",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "check r3", Final: "Routing checked.", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "Yesterday use instead does not match yes lead-in",
+			work: &hub.WorkTurn{
+				Prompt: "Yesterday use the old image instead",
+				Author: me,
+				History: []hub.History{
+					{Prompt: "check r3", Final: "Want me to proceed?", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "different author cannot use Yes switch to",
+			work: &hub.WorkTurn{
+				Prompt: "Yes, switch to /devices/+/state/#",
+				Author: other,
+				History: []hub.History{
+					{Prompt: "Deploy optb-verify", Final: "Should I switch?", Author: &me},
+				},
+			},
+			want: false,
+		},
+		{
 			name: "bare OK without prior offer or change ask is refused",
 			work: &hub.WorkTurn{
 				Prompt: "OK",

@@ -5,7 +5,8 @@
 # module on a temporary PYTHONPATH.
 #
 # Usage: bash agentkit/test/scripts-c.sh
-set -uo pipefail
+set -u
+export PYTHONDONTWRITEBYTECODE=1o pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 agentkit="$(cd "$here/.." && pwd)"
@@ -269,7 +270,18 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 mode, portfile, countfile, queryfile, authfile = sys.argv[1:6]
-PATH_OK = "/fleet/teknoir-demo/mqtt/stream"
+PATH_OK = ("/fleet/teknoir-demo/mqtt/stream", "/mqtt/stream")
+
+OWN_MESSAGE = (
+    'event: message\n'
+    'data: {"topic":"/devices/tb-scout/events/out","payload":"{\\"self\\":true}",'
+    '"retain":false,"ts":"2026-11-09T10:00:00.000Z"}\n\n'
+)
+METRIC_MESSAGE = (
+    'event: message\n'
+    'data: {"topic":"/devices/d1/state","payload":"{\\"spec\\":{\\"metrics\\":[{\\"metricId\\":\\"node_cpu_usage\\",\\"value\\":250}]}}",'
+    '"retain":false,"ts":"2026-11-09T10:00:00.000Z"}\n\n'
+)
 
 MESSAGE = (
     'event: message\n'
@@ -313,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def answer(self):
         record(countfile, self.path)
-        if self.path.split("?", 1)[0] != PATH_OK:
+        if self.path.split("?", 1)[0] not in PATH_OK:
             body = b"not found"
             self.send_response(404)
             self.send_header("Content-Length", str(len(body)))
@@ -322,6 +334,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         record(queryfile, self.path.split("?", 1)[1] if "?" in self.path else "")
         record(authfile, self.headers.get("Authorization", ""))
+        if mode == "streamhelper":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write((": open\n\n" + OWN_MESSAGE + METRIC_MESSAGE).encode("utf-8"))
+            self.wfile.flush()
+            time.sleep(0.1)
+            return
         if mode == "unauthorized":
             body = b'{"message":"no"}'
             self.send_response(401)
@@ -892,17 +912,49 @@ for mode in bigline bigutf8; do
   check_contains "relay --sse: $mode is capped at 1 MiB" "$err" "larger than 1 MiB"
 done
 
-# Keyless in-cluster MQTT relay mode (--relay): needs no --key-file and sends no Authorization header.
+# Keyless in-cluster MQTT relay mode (--relay): needs no --key-file, no TEKNOIRBOT_NAMESPACE,
+# sends no Authorization header, and hits the default /mqtt/stream route.
 : > "$work/auth"
+: > "$work/count"
 start_server ok
 out="$work/sse-relay.out"
 err="$work/sse-relay.err"
-PYTHONPATH="$work/nopaho" env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE TEKNOIRBOT_NAMESPACE=teknoir-demo \
+PYTHONPATH="$work/nopaho" env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE -u TEKNOIRBOT_NAMESPACE \
   timeout 3 "$PYTHON" "$relay" --sse --dry-run --relay "$api" \
   --topic '/devices/+/state/#' > "$out" 2> "$err"
 stop_server
-check_contains "relay --sse --relay: delivers messages without a key file" "$out" "in/devices/d1/state"
+check_contains "relay --sse --relay: delivers messages without key file or namespace" "$out" "in/devices/d1/state"
 check_eq "relay --sse --relay: sends no Authorization header" "" "$(cat "$work/auth")"
+check_contains "relay --sse --relay: uses teamspace-implied /mqtt/stream route" "$work/count" "/mqtt/stream?"
+
+# templates/teknoir_stream.py: stdlib-only helper reads /mqtt/stream, drops own device, rejects bad hosts.
+helper="$mqtt/templates/teknoir_stream.py"
+: > "$work/count"
+start_server streamhelper
+out="$work/helper.out"
+err="$work/helper.err"
+PYTHONPATH="$work/nopaho" TEKNOIRBOT_NAME=scout TEKNOIRBOT_MQTT_RELAY="$api" \
+  timeout 3 "$PYTHON" "$helper" '/devices/+/state/#' --count 1 > "$out" 2> "$err"
+rc=$?
+stop_server
+check_eq "teknoir_stream.py: exits 0 after --count 1" 0 "$rc"
+check_contains "teknoir_stream.py: prints /devices/d1/state payload" "$out" "/devices/d1/state"
+check_absent "teknoir_stream.py: drops own bot device /devices/tb-scout/*" "$out" "tb-scout"
+check_contains "teknoir_stream.py: hits /mqtt/stream route" "$work/count" "/mqtt/stream?"
+
+"$PYTHON" "$helper" '/devices/+/state/#' --relay "http://evil.example.com:8092/v1" > /dev/null 2> "$work/helper-bad.err"
+check_eq "teknoir_stream.py: rejects arbitrary non-relay http host" 2 "$?"
+
+# templates/processor.py --relay --stdout: single-Deployment mode reads keyless SSE directly.
+proc="$mqtt/templates/processor.py"
+start_server streamhelper
+out="$work/proc-relay.out"
+err="$work/proc-relay.err"
+PYTHONPATH="$work/nopaho" TEKNOIRBOT_NAME=scout TEKNOIRBOT_MQTT_RELAY="$api" WINDOW_SECONDS=0.2 \
+  timeout 2 "$PYTHON" "$proc" --relay --stdout --topic '/devices/+/state/#' > "$out" 2> "$err"
+stop_server
+check_contains "processor.py --relay: flushes windowed summary from keyless SSE" "$out" '"mean":250.0'
+check_absent "processor.py --relay: drops own device messages" "$out" "tb-scout"
 
 # --relay refuses arbitrary non-relay http hosts.
 env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE TEKNOIRBOT_NAMESPACE=teknoir-demo \
@@ -964,8 +1016,15 @@ export KUBECTL_STDIN_LABEL="$work/kubectl.label.stdin"
 export KUBECTL_STDIN_APPLY="$work/kubectl.apply.stdin"
 keyvalue="fixture-bot-key-2f8c1d"
 
-env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE "$appkey" demo-key > /dev/null 2>&1
+env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE -u TEKNOIRBOT_RELAY -u TEKNOIRBOT_MQTT_RELAY "$appkey" demo-key > /dev/null 2>&1
 check_eq "app-key: outside bot mode exits 2" 2 "$?"
+
+env -u TEKNOIRBOT_API -u TNCTL_BOT_KEY_FILE TEKNOIRBOT_RELAY="http://127.0.0.1:8091" \
+  TEKNOIRBOT_MQTT_RELAY="http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1" \
+  "$appkey" demo-key > /dev/null 2> "$work/appkey-shared.err"
+check_eq "app-key: on shared-desktop bot exits 2" 2 "$?"
+check_contains "app-key: shared-desktop error points to keyless MQTT relay" "$work/appkey-shared.err" \
+  "http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1/mqtt/stream"
 
 printf '%s\n' "$keyvalue" > "$work/key"
 

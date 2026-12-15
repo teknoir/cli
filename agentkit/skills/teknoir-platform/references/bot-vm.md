@@ -4,8 +4,8 @@ A TeknoirBot runs on a computer of its own: a virtual device named `tb-<bot>` in
 a device like any other to the platform — same keys, MQTT login and tunnel machinery — but its
 configuration belongs to the platform, and it runs a small k3s of its own that the agent may use.
 
-Read this file when you are working *inside* the bot: its namespaces, its registry and builder, its
-local MQTT broker, its desktop, or its agent's two modes.
+Read this file when you are working *inside* the bot: its namespaces, its builder and image
+importer, its local MQTT broker, its desktop, or its agent's two modes.
 
 ## The computer
 
@@ -32,6 +32,7 @@ These are set for the agent's process:
 | `TNCTL_BOT_KEY_FILE` | The file holding the bot's key (`/run/teknoirbot/key`, present only in the keyholder `council` container on shared-desktop bots). |
 | `BUILDKIT_HOST` | The in-VM builder: `tcp://buildkitd.teknoir-build:1234`. |
 | `IMAGE_IMPORTER_URL` | On shared-desktop bots, the scoped in-VM OCI importer (`http://image-importer.teknoir-build.svc.cluster.local:5000`) that unpacks only `teknoir.local/<app>:<tag>` into k3s's containerd (`k8s.io`). |
+| `TEKNOIRBOT_MQTT_RELAY` | On shared-desktop bots, the read-only in-cluster MQTT SSE relay (`http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1`) for apps in `apps` (also injected via ConfigMap `apps/teknoirbot-env`). |
 
 Never change `TEKNOIRBOT_RELAY`, `TEKNOIRBOT_API`, `TEKNOIRBOT_NAMESPACE` or `TNCTL_BOT_KEY_FILE`.
 They are what make `tnctl` a bot's tnctl; a command that sets or exports them is a command that
@@ -42,9 +43,9 @@ lies to the platform.
 On shared-desktop bots, the bot key lives **only** in the `council` container (uid 1001,
 `/run/teknoirbot/key`). Processes in the shared `desktop` container (uid 1000: Coder and the
 person's terminals) never hold the key file and talk to the platform through `TEKNOIRBOT_RELAY`
-(`127.0.0.1:8091`). Apps in namespace `apps` read live teamspace MQTT telemetry through the
-strictly read-only in-cluster relay `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1`
-— no bot key copy or Secret is needed.
+(`127.0.0.1:8091`). Apps in namespace `apps` read live teamspace MQTT telemetry through the strictly read-only
+in-cluster relay `http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1/mqtt/stream?topic=...`
+(exposed via ConfigMap `apps/teknoirbot-env`) — no bot key copy or Secret is needed.
 
 - Never read, print, copy, echo, encode or move the bot key — not with `cat`, `head`, `base64`,
   `xxd`, `cp`, `grep`, `jq`, a redirect or a command substitution.

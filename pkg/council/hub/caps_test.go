@@ -360,7 +360,7 @@ const specExample = `{
       "teknoir-k3s-apps", "teknoir-council"],
      "budget": {"maxToolRounds": 10, "maxTokens": 120000}},
     {"id": "tpl:coder", "version": 1, "slug": "coder", "name": "Coder", "persona": null,
-     "description": "writes and runs code on the bot's computer (scripts, stream processors, small HTML dashboards, apps in the guest namespace \"apps\", image builds to the bot's registry) and can run tnctl as the bot.",
+     "description": "writes and runs code on the bot's computer (scripts, stream processors, small HTML dashboards, apps in the guest namespace \"apps\", container image builds for the bot's k3s cluster) and can run tnctl as the bot.",
      "instructions": "", "kind": "member", "runtime": "coder", "model": "sonnet", "effort": "high", "level": "read",
      "groups": [], "tools": [], "results": false, "skills": [], "budget": null}
   ],

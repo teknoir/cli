@@ -1,0 +1,68 @@
+# Optional keyless MQTT relay Deployment for apps in namespace `apps` that subscribe to the
+# local broker (mqtt.kube-system.svc.cluster.local:1883 under prefix `in/`) instead of reading
+# SSE directly from $TEKNOIRBOT_MQTT_RELAY/mqtt/stream?topic=...
+#
+# Replace <app> and <image> (printed by `teknoirbot-build`), adjust --topic, and apply:
+#   kubectl apply -f relay-deployment.yaml -n apps
+#
+# No bot key Secret and no TEKNOIRBOT_API are needed on shared-desktop bots: ConfigMap
+# apps/teknoirbot-env provides TEKNOIRBOT_MQTT_RELAY, TEKNOIRBOT_NAME, MQTT_HOST and MQTT_PORT.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: <app>-mqtt-relay
+  namespace: apps
+  labels:
+    app: <app>-mqtt-relay
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: <app>-mqtt-relay
+  template:
+    metadata:
+      labels:
+        app: <app>-mqtt-relay
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mqtt-relay
+          image: <image>
+          imagePullPolicy: Never
+          args:
+            - "--sse"
+            - "--relay"
+            - "http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1"
+            - "--topic"
+            - "/devices/+/state/#"
+          envFrom:
+            - configMapRef:
+                name: teknoirbot-env
+                optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

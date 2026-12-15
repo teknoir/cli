@@ -348,5 +348,5 @@ needs it, give the person the command (see Disable, enable, remove).
 A bot's write that waits on the robot must use `--wait=published`, or `applied` and `ready` at Act as me
 with device access.
 
-The bot's own computer, its registry and its builder are in
+The bot's own computer, its builder and its image importer are in
 [../teknoir-platform/references/bot-vm.md](../teknoir-platform/references/bot-vm.md).

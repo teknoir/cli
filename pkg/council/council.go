@@ -170,6 +170,9 @@ type Config struct {
 	RelayURL string
 	// Desk is the client of the shared desktop container's desk agent (nil in two-pod mode).
 	Desk Desk
+	// MQTTRelay reports that the daemon is serving the read-only apps MQTT stream relay
+	// (--mqtt-relay / TEKNOIRBOT_MQTT_RELAY_ADDR) in shared-desktop mode.
+	MQTTRelay bool
 	// ResolveCommand resolves a run_tnctl argument list to the command's path below tnctl's root
 	// ("robots get"), the way cobra finds it, flags included. It lets the council refuse the
 	// commands a turn may not run whatever flags come first, and tell a read from a change. nil

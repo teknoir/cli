@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# teknoirbot-app-key — copy the TeknoirBot's key into a Kubernetes Secret in the apps namespace.
+# teknoirbot-app-key — LEGACY two-pod bots only: copy the TeknoirBot's key into a Kubernetes
+# Secret in the apps namespace.
 #
-# A relay Deployment in `apps` needs the bot key to read the platform's MQTT stream, but the key
-# lives in the desktop's Secret. This copies it into `apps/<secret-name>` (data key `key`) without
+# On shared-desktop bots this script is NOT used: the bot key stays in the council sidecar and
+# apps in namespace `apps` read live teamspace MQTT with no key through the read-only in-cluster
+# relay at $TEKNOIRBOT_MQTT_RELAY/mqtt/stream?topic=<topic> (default
+# http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1/mqtt/stream?topic=<topic>).
+#
+# On legacy two-pod bots only, a relay Deployment in `apps` needs the bot key to read the
+# platform's MQTT stream, so this copies it into `apps/<secret-name>` (data key `key`) without
 # ever putting the value on a command line or on the terminal: the value goes from the key file
 # through kubectl's stdin into the API server.
 #
@@ -13,7 +19,11 @@ KUBECTL="${KUBECTL:-kubectl}"
 
 usage() {
   cat <<'EOF'
-Copy the TeknoirBot's key into a Secret in the apps namespace.
+Copy the TeknoirBot's key into a Secret in the apps namespace (LEGACY two-pod bots only).
+
+On shared-desktop bots this is NOT needed: apps in namespace apps read live MQTT
+with no key through $TEKNOIRBOT_MQTT_RELAY/mqtt/stream?topic=<topic>
+(http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1).
 
 Usage:
   teknoirbot-app-key <secret-name>
@@ -56,6 +66,11 @@ esac
 
 [ $# -eq 1 ] || die "usage: teknoirbot-app-key <secret-name> (see --help)"
 name="$1"
+
+if [ -n "${TEKNOIRBOT_RELAY:-}" ] || [ -n "${TEKNOIRBOT_MQTT_RELAY:-}" ]; then
+  relay="${TEKNOIRBOT_MQTT_RELAY:-http://teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local:8092/v1}"
+  die "not needed on shared-desktop bots (the bot key stays in the council sidecar). Use the keyless read-only MQTT relay instead: ${relay%/}/mqtt/stream?topic=<topic> (or mqtt-relay.py --sse --relay \"${relay}\") with ConfigMap apps/teknoirbot-env."
+fi
 
 if [ -z "${TEKNOIRBOT_API:-}" ]; then
   die "this runs only on a TeknoirBot's computer (TEKNOIRBOT_API is not set)"
