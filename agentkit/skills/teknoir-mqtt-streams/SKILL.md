@@ -368,8 +368,9 @@ stays reserved for the council and user).
 *(Legacy two-pod bots only, where `teknoirbot-mqtt-relay` is absent and `$TNCTL_BOT_KEY_FILE` is
 present: `scripts/teknoirbot-app-key <name>` copies the key into Secret `apps/<name>`, mounted
 read-only at `/run/teknoirbot-app` with `--key-file /run/teknoirbot-app/key` and `TEKNOIRBOT_API`.
-Never `kubectl get`/`describe` that Secret with `-o yaml`/`json`/`jsonpath`/`go-template`/`template`/`custom-columns`
-or `kubectl edit`, never `kubectl exec` into its pod, and delete it when the relay is gone.
+Never `kubectl get`/`describe` that Secret with `-o yaml`/`json`/`jsonpath`/`go-template`/`template`/`custom-columns`,
+never list `apps` Secrets with an output format, never `kubectl edit`, never `kubectl exec` into its
+pod, never print its env or files, and delete it when the relay is gone.
 On shared-desktop bots `teknoirbot-app-key` exits 2 and points to `$TEKNOIRBOT_MQTT_RELAY`.)*
 
 The relay keeps reconnecting by itself, also through a portal restart (the gateway's `502`, `503`

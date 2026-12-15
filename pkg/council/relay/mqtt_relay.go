@@ -200,6 +200,19 @@ func (s *MQTTServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check concurrent stream capacity before consuming a rate-window token so a 4th looping app
+	// that ignores Retry-After cannot starve reconnects of the 3 live streams.
+	select {
+	case s.streamSlots <- struct{}{}:
+		defer func() { <-s.streamSlots }()
+	default:
+		w.Header().Set("Retry-After", strconv.Itoa(mqttStreamLimitRetryAfterSec))
+		writeMQTTJSONError(w, http.StatusTooManyRequests, "stream_limit",
+			fmt.Sprintf("Too many concurrent MQTT streams from apps (limit %d; 1 slot is reserved for the bot council and user). Stop an unused stream or wait and retry.", s.maxStreams))
+		s.logf("mqtt-relay: GET stream_limit status=%d", http.StatusTooManyRequests)
+		return
+	}
+
 	if allowed, retryAfter := s.rate.Allow(); !allowed {
 		sec := int(math.Ceil(retryAfter.Seconds()))
 		if sec < 1 {
@@ -209,17 +222,6 @@ func (s *MQTTServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeMQTTJSONError(w, http.StatusTooManyRequests, "rate_limited",
 			fmt.Sprintf("Too many MQTT stream opens through the apps relay (limit %d/min); wait and retry.", s.rateLimit))
 		s.logf("mqtt-relay: GET rate_limited status=%d", http.StatusTooManyRequests)
-		return
-	}
-
-	select {
-	case s.streamSlots <- struct{}{}:
-		defer func() { <-s.streamSlots }()
-	default:
-		w.Header().Set("Retry-After", strconv.Itoa(mqttStreamLimitRetryAfterSec))
-		writeMQTTJSONError(w, http.StatusTooManyRequests, "stream_limit",
-			fmt.Sprintf("Too many concurrent MQTT streams from apps (limit %d; 1 slot is reserved for the bot council and user). Stop an unused stream or wait and retry.", s.maxStreams))
-		s.logf("mqtt-relay: GET stream_limit status=%d", http.StatusTooManyRequests)
 		return
 	}
 

@@ -519,3 +519,121 @@ func TestMQTTRelayHostAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestMQTTRelayStreamLimitDoesNotBurnRateBudgetAndReleasesOnError(t *testing.T) {
+	// 1. Stream-limit rejections must NOT consume open-rate tokens so a looping 4th pod
+	//    cannot rate-limit reconnects of live streams.
+	opened := make(chan struct{}, 10)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			_, _ = io.WriteString(w, ": open\n\n")
+			fl.Flush()
+		}
+		opened <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer up.Close()
+
+	keyPath := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyPath, []byte("tb_key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewMQTT(MQTTConfig{
+		APIBase:    up.URL + "/api/device/bot/v1",
+		KeyFile:    keyPath,
+		Namespace:  "teknoir-demo",
+		MaxStreams: 1,
+		RateLimit:  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	req1, _ := http.NewRequestWithContext(ctx1, http.MethodGet, ts.URL+"/v1/mqtt/stream?topic=/devices/%2B/state/%23", nil)
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		cancel1()
+		t.Fatalf("stream 1: %v", err)
+	}
+	<-opened
+
+	// Hammer 5 blocked requests while stream 1 holds the only slot (well above RateLimit=2).
+	for i := 0; i < 5; i++ {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/mqtt/stream?topic=/devices/%2B/state/%23", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("blocked req %d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(body), "stream_limit") {
+			t.Fatalf("blocked req %d status=%d body=%s, want 429 stream_limit", i, resp.StatusCode, body)
+		}
+	}
+
+	// Close stream 1; a reconnect must still succeed using the untouched 2nd rate token.
+	cancel1()
+	_ = resp1.Body.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, ts.URL+"/v1/mqtt/stream?topic=/devices/%2B/state/%23", nil)
+		resp2, err := http.DefaultClient.Do(req2)
+		if err != nil {
+			cancel2()
+			t.Fatalf("reconnect: %v", err)
+		}
+		if resp2.StatusCode == http.StatusOK {
+			<-opened
+			cancel2()
+			_ = resp2.Body.Close()
+			break
+		}
+		body, _ := io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+		cancel2()
+		if strings.Contains(string(body), "rate_limited") {
+			t.Fatalf("blocked stream_limit attempts burned rate budget: %s", body)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot not freed before deadline: status=%d body=%s", resp2.StatusCode, body)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 2. Slot is released immediately on missing key (503) and upstream failure (502).
+	srvErr, err := NewMQTT(MQTTConfig{
+		APIBase:    "http://127.0.0.1:1/api/device/bot/v1",
+		KeyFile:    filepath.Join(t.TempDir(), "missing-key"),
+		Namespace:  "teknoir-demo",
+		MaxStreams: 1,
+		RateLimit:  10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsErr := httptest.NewServer(srvErr)
+	defer tsErr.Close()
+	for i := 0; i < 3; i++ {
+		req, _ := http.NewRequest(http.MethodGet, tsErr.URL+"/v1/mqtt/stream?topic=/devices/%2B/state/%23", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("missing key req %d: %v", i, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("missing key req %d status=%d, want 503 (slot leaked if 429)", i, resp.StatusCode)
+		}
+	}
+}

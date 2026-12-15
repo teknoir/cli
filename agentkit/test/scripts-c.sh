@@ -5,8 +5,8 @@
 # module on a temporary PYTHONPATH.
 #
 # Usage: bash agentkit/test/scripts-c.sh
-set -u
-export PYTHONDONTWRITEBYTECODE=1o pipefail
+set -uo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 here="$(cd "$(dirname "$0")" && pwd)"
 agentkit="$(cd "$here/.." && pwd)"

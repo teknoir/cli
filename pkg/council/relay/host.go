@@ -57,9 +57,10 @@ func parseHostHeader(raw string) (string, bool) {
 	if host == "" {
 		return "", false
 	}
-	if net.ParseIP(host) == nil {
+	if strings.HasSuffix(host, ".") {
 		host = strings.TrimSuffix(host, ".")
-		if host == "" || strings.HasSuffix(host, ".") {
+		// Reject empty, double trailing dot, or IPv4 literal with trailing dot (e.g. "127.0.0.1.").
+		if host == "" || strings.HasSuffix(host, ".") || net.ParseIP(host) != nil {
 			return "", false
 		}
 	}

@@ -85,9 +85,15 @@ def validate_topic(topic):
 
 
 def validate_relay_url(url):
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise StreamError(2, f"invalid relay URL {url!r}: {exc}") from None
     if not url or parts.scheme not in ("https", "http") or not parts.hostname:
         raise StreamError(2, f"invalid relay URL {url!r}")
+    if port is not None and not (1 <= port <= 65535):
+        raise StreamError(2, f"invalid relay port in {url!r}")
     if parts.scheme == "http" and parts.hostname not in (LOOPBACK_HOSTS + MQTT_RELAY_HOSTS):
         raise StreamError(
             2,
@@ -156,7 +162,7 @@ def _open_sse(relay_url, topics, idle_timeout):
             "User-Agent": "teknoir-stream",
         })
         resp = conn.getresponse()
-    except OSError:
+    except (OSError, http.client.HTTPException):
         conn.close()
         raise
 
@@ -273,7 +279,7 @@ def iter_messages(topics, *, relay_url=None, bot_name=None, stop_event=None, idl
             _sleep(wait, stop_event)
             delay = min(delay * 2, BACKOFF_MAX)
             continue
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             log(f"connection failed: {exc}; reconnecting in {delay}s")
             _sleep(delay, stop_event)
             delay = min(delay * 2, BACKOFF_MAX)

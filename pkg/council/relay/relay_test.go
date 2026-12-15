@@ -703,3 +703,39 @@ func TestLoopbackRelayHostAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestParseHostHeaderTable(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantHost string
+		wantOK   bool
+	}{
+		{"127.0.0.1", "127.0.0.1", true},
+		{"127.0.0.1:8091", "127.0.0.1", true},
+		{"LOCALHOST:8091", "localhost", true},
+		{"localhost.", "localhost", true},
+		{"[::1]", "::1", true},
+		{"[::1]:8092", "::1", true},
+		{"teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local.:8092", "teknoirbot-mqtt-relay.teknoir-desktop.svc.cluster.local", true},
+		{"", "", false},
+		{"localhost..", "", false},
+		{"127.0.0.1.:8091", "", false},
+		{"::1", "", false},
+		{"::1:8091", "", false},
+		{"[::1%25lo]:8091", "", false},
+		{"[127.0.0.1]:8091", "", false},
+		{"localhost:", "", false},
+		{"localhost:0", "", false},
+		{"localhost:65536", "", false},
+		{"localhost:+80", "", false},
+		{"user@localhost:8091", "", false},
+		{"localhost/path", "", false},
+		{"localhost\r\n", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := parseHostHeader(tc.raw)
+		if ok != tc.wantOK || got != tc.wantHost {
+			t.Errorf("parseHostHeader(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.wantHost, tc.wantOK)
+		}
+	}
+}

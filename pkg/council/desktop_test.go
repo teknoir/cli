@@ -13,6 +13,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 
+	"github.com/teknoir/cli/pkg/council/coder"
 	"github.com/teknoir/cli/pkg/council/hub"
 	"github.com/teknoir/cli/pkg/council/model"
 	"github.com/teknoir/cli/pkg/council/relay"
@@ -655,6 +656,28 @@ func TestDesktopPromptsOnlyWhenShared(t *testing.T) {
 	sharedCoder := coderPromptFull("build a map", conveneTask{}, false, coderAccess{Level: tools.LevelCreator, MQTTRelay: true}, nil, nil, "")
 	if !strings.Contains(sharedCoder, "$TEKNOIRBOT_MQTT_RELAY/mqtt/stream") || !strings.Contains(sharedCoder, "if a manifest in this directory uses them, replace it") {
 		t.Fatalf("shared+mqttRelay Coder prompt missing keyless MQTT relay rule: %s", sharedCoder)
+	}
+	// Member-turn Coder (@coder) also carries the keyless MQTT relay rule only when shared+mqttRelay is active.
+	ttMem, _ := makeDesktopTurn(t, tools.LevelCreator, true, defaultFakeDesk(), nil, "")
+	ttMem.work.Kind = kindMember
+	ttMem.work.Prompt = "@coder build a live GPS map"
+	var gotMemberPrompts []string
+	ttMem.d.cfg.Coder = &fakeCoder{run: func(_ context.Context, task coder.Task) coder.Report {
+		gotMemberPrompts = append(gotMemberPrompts, task.Prompt)
+		return coder.Report{State: coder.StateDone, Text: "ok"}
+	}}
+	cr := ttMem.council.coderRole()
+	ttMem.coderTask(context.Background(), cr, 0, conveneTask{Member: "coder", Task: ttMem.work.Prompt}, false)
+	ttMem.council.mqttRelay = true
+	ttMem.coderTask(context.Background(), cr, 0, conveneTask{Member: "coder", Task: ttMem.work.Prompt}, false)
+	if len(gotMemberPrompts) != 2 {
+		t.Fatalf("expected 2 member coder prompts, got %d", len(gotMemberPrompts))
+	}
+	if strings.Contains(gotMemberPrompts[0], "TEKNOIRBOT_MQTT_RELAY") {
+		t.Fatalf("member coder prompt without MQTTRelay should not include relay rule: %s", gotMemberPrompts[0])
+	}
+	if !strings.Contains(gotMemberPrompts[1], "$TEKNOIRBOT_MQTT_RELAY/mqtt/stream") || !strings.Contains(gotMemberPrompts[1], "if a manifest in this directory uses them, replace it") {
+		t.Fatalf("member coder prompt with MQTTRelay missing relay rule: %s", gotMemberPrompts[1])
 	}
 	op := ttOn.council.member("operator")
 	opSys := memberSystemWithDesktop(op, factsOf("creator", nil, "Anders"), op.runLevel, true, "", memberDesktopLine(op, true), ttOn.council.kitView(op), testBook())
