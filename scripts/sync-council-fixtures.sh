@@ -8,7 +8,12 @@
 # cross-repo contract: the snapshots say what the platform sends in WorkTurn.Council, and the
 # council must run the Standard roster from one exactly as it does with none.
 #
-# legacy_standard.json is the copy the daemon embeds for a hub that sends no council.
+# pkg/council/legacy_standard.json (the council the daemon embeds for a hub that sends no council) is
+# NOT copied: it stays the Stage 2 form (testdata/standard_snapshot_creator_s2.json), because an older
+# hub never offers the act tools, with the Captain and the Coder on opus and the desktop guide in the
+# Captain's and Fleet's skills (TestLegacyStandardEmbedded says exactly what differs). Edit it by hand.
+# testdata/standard_snapshot_creator_sonnet.json is the creator snapshot from when the Captain and
+# the Coder were on sonnet: kept by hand, never synced.
 set -eu
 
 usage() {
@@ -40,6 +45,5 @@ cp "$src/standard-snapshot-read.json" "$testdata/standard_snapshot_read.json"
 cp "$src/standard-snapshot-creator.json" "$testdata/standard_snapshot_creator.json"
 cp "$src/tool-groups.json" "$testdata/tool_groups.json"
 cp "$src/text-vectors.json" "$testdata/text_vectors.json"
-cp "$src/standard-snapshot-creator.json" "$root/pkg/council/legacy_standard.json"
 
 echo "copied the council fixtures from $src"

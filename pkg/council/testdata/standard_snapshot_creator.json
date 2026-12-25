@@ -1,6 +1,6 @@
 {
   "proto": 2,
-  "hash": "sha256:6490dead31d2a3c7f7709fbfda7d2b64a0800fe8a868b44844e4adffe5a4d3f1",
+  "hash": "sha256:a8b1379f5118017d494fb19624dae65209bddf833707c8f53109da2d67a8d26e",
   "roster": {
     "id": "tpl:standard",
     "name": "standard",
@@ -11,11 +11,13 @@
   "thorough": false,
   "unattended": false,
   "hostAccess": false,
+  "deviceAccess": false,
+  "desktopShared": false,
   "mayChange": false,
   "budget": null,
   "lead": {
     "id": "tpl:captain",
-    "version": 2,
+    "version": 5,
     "slug": "captain",
     "name": "Captain",
     "persona": null,
@@ -23,7 +25,7 @@
     "instructions": "",
     "kind": "lead",
     "runtime": "inproc",
-    "model": "sonnet",
+    "model": "opus",
     "effort": "high",
     "level": "creator",
     "groups": [
@@ -32,7 +34,8 @@
       "mqtt",
       "inspect",
       "results",
-      "act"
+      "act",
+      "desktop"
     ],
     "tools": [
       "inspect_pod",
@@ -47,14 +50,15 @@
       "teknoir-debug",
       "teknoir-mqtt-streams",
       "teknoir-k3s-apps",
-      "teknoir-council"
+      "teknoir-council",
+      "teknoir-desktop"
     ],
     "budget": null
   },
   "members": [
     {
       "id": "tpl:fleet",
-      "version": 1,
+      "version": 2,
       "slug": "fleet",
       "name": "Fleet",
       "persona": "the fact finder",
@@ -85,7 +89,8 @@
         "teknoir-debug",
         "teknoir-mqtt-streams",
         "teknoir-k3s-apps",
-        "teknoir-council"
+        "teknoir-council",
+        "teknoir-desktop"
       ],
       "budget": {
         "maxToolRounds": 10,
@@ -94,7 +99,7 @@
     },
     {
       "id": "tpl:coder",
-      "version": 1,
+      "version": 3,
       "slug": "coder",
       "name": "Coder",
       "persona": null,
@@ -102,7 +107,7 @@
       "instructions": "",
       "kind": "member",
       "runtime": "coder",
-      "model": "sonnet",
+      "model": "opus",
       "effort": "high",
       "level": "creator",
       "groups": [],
