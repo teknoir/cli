@@ -273,12 +273,12 @@ slug:        captain
 name:        Captain
 scope:       template
 part:        lead
-model:       sonnet (claude-sonnet-5-5), effort high
+model:       opus (claude-opus-5-6), effort high
 tools:       core_read, metrics, mqtt, inspect, results
 effective:   not known without a bot
 access:      at most creator (the bot's access decides)
 skills:      teknoir-platform, teknoir-robots, teknoir-config, teknoir-debug, teknoir-mqtt-streams, teknoir-k3s-apps, teknoir-council
-version:     1
+version:     5
 status:      ok
 description: leads the council: routes each question, convenes members and writes the answer.
 ```
