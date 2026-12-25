@@ -13,7 +13,7 @@ func TestSessionStoreRoundTripAndSymlinkRefusal(t *testing.T) {
 		if got, _ := s.get(testThread); got != "" {
 			t.Fatalf("initial session = %q, want empty", got)
 		}
-		if err := s.store(testThread, sesA, "high"); err != nil {
+		if err := s.store(testThread, sesA, "high", ""); err != nil {
 			t.Fatalf("store: %v", err)
 		}
 		got, eff := loadSessions(home).get(testThread)
@@ -26,7 +26,7 @@ func TestSessionStoreRoundTripAndSymlinkRefusal(t *testing.T) {
 		base := t.TempDir()
 		target := filepath.Join(base, "real")
 		seed := loadSessions(target)
-		if err := seed.store(testThread, sesA, "medium"); err != nil {
+		if err := seed.store(testThread, sesA, "medium", ""); err != nil {
 			t.Fatalf("seed store: %v", err)
 		}
 		link := filepath.Join(base, ".council")
@@ -37,7 +37,7 @@ func TestSessionStoreRoundTripAndSymlinkRefusal(t *testing.T) {
 		if got, _ := s.get(testThread); got != "" {
 			t.Fatalf("loaded session %q through symlinked home", got)
 		}
-		if err := s.store(testThread, sesB, "high"); err == nil {
+		if err := s.store(testThread, sesB, "high", ""); err == nil {
 			t.Fatal("save succeeded through symlinked home")
 		}
 		// Original target stays untouched.
@@ -59,7 +59,7 @@ func TestSessionStoreRoundTripAndSymlinkRefusal(t *testing.T) {
 		if err := os.Symlink(target, filepath.Join(home, ".local")); err != nil {
 			t.Fatal(err)
 		}
-		if err := loadSessions(home).store(testThread, sesA, "medium"); err == nil {
+		if err := loadSessions(home).store(testThread, sesA, "medium", ""); err == nil {
 			t.Fatal("save succeeded through symlinked .local")
 		}
 	})
@@ -82,7 +82,7 @@ func TestSessionStoreRoundTripAndSymlinkRefusal(t *testing.T) {
 		if got, _ := s.get(testThread); got != "" {
 			t.Fatalf("loaded session %q through symlinked sessions.json", got)
 		}
-		if err := s.store(testThread, sesB, "high"); err == nil {
+		if err := s.store(testThread, sesB, "high", ""); err == nil {
 			t.Fatal("save succeeded over symlinked sessions.json")
 		}
 	})

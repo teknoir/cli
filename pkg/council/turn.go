@@ -2098,6 +2098,7 @@ func (t *turn) coderTaskWithPrior(workCtx context.Context, r *runRole, index int
 		ApprovalWait:  approvalWait,
 		Prompt:        prompt,
 		Effort:        effort,
+		Model:         coderModel(r),
 		ConfigVariant: coderVariant(access),
 		OnUpdate: func(u coder.Update) {
 			data := map[string]any{"task": index, "kind": u.Kind}

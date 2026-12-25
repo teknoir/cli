@@ -85,8 +85,8 @@ func TestWantTitleEmitsParallelLowEffortTitleChargedToTurn(t *testing.T) {
 	if titleReq == nil {
 		t.Fatal("title request was not captured")
 	}
-	if titleReq.Model != model.ModelSonnet {
-		t.Errorf("title model = %q, want %q", titleReq.Model, model.ModelSonnet)
+	if titleReq.Model != model.ModelHaiku {
+		t.Errorf("title model = %q, want %q", titleReq.Model, model.ModelHaiku)
 	}
 	if titleReq.Effort != "low" {
 		t.Errorf("title effort = %q, want low", titleReq.Effort)

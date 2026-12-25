@@ -190,13 +190,11 @@ func (t *turn) startTitle() func() {
 	if prompt == "" {
 		return func() {}
 	}
-	var modelName, roleWire string
+	var roleWire string
 	switch {
 	case t.council.lead != nil:
-		modelName = modelID(t.council.lead)
 		roleWire = memberCaptain
 	case len(t.council.members) > 0:
-		modelName = modelID(t.council.members[0])
 		roleWire = t.council.members[0].wire
 	default:
 		return func() {}
@@ -209,7 +207,7 @@ func (t *turn) startTitle() func() {
 		req := model.Request{
 			Role:       roleWire,
 			Call:       model.CallPhase,
-			Model:      modelName,
+			Model:      model.ModelHaiku, // always Haiku: thinking can be off, and a finished turn waits only titleWaitGrace
 			Effort:     "low",
 			System:     titleSystemPrompt,
 			Messages:   []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock(prompt))},

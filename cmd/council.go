@@ -342,7 +342,7 @@ func waitDeskReady(ctx context.Context, client *desktop.Client, wait, every time
 // only after a live desk agent has answered GET /v1/info.
 func councilCaps(ts *tools.Set, d *council.Daemon, desktopReady bool) hub.Caps {
 	toolNames := append(ts.Names(tools.LevelCreator), council.ActToolNames()...)
-	features := []string{"files"}
+	features := []string{"files", "opus"}
 	if desktopReady {
 		toolNames = append(toolNames, council.SharedDesktopToolNames()...)
 		features = append(features, "desktop")

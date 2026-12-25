@@ -1905,3 +1905,22 @@ func TestLeadAddendumDoesNotBypassCoderNeedsAnAsk(t *testing.T) {
 		t.Errorf("finish %q %q %q", res.State, res.ErrCode, res.ErrMsg)
 	}
 }
+
+func TestModelIDAndCoderModel(t *testing.T) {
+	for _, tc := range []struct {
+		role      *runRole
+		id, coder string
+	}{
+		{nil, model.ModelSonnet, "teknoir/claude-sonnet-5-6"},
+		{&runRole{RoleSnapshot: &hub.RoleSnapshot{Model: "opus"}}, model.ModelOpus, "teknoir/claude-opus-5-6"},
+		{&runRole{RoleSnapshot: &hub.RoleSnapshot{Model: "sonnet"}}, model.ModelSonnet, "teknoir/claude-sonnet-5-6"},
+		{&runRole{RoleSnapshot: &hub.RoleSnapshot{Model: "haiku"}}, model.ModelHaiku, "teknoir/claude-sonnet-5-6"},
+	} {
+		if got := modelID(tc.role); got != tc.id {
+			t.Errorf("modelID(%v) = %s, want %s", tc.role, got, tc.id)
+		}
+		if got := coderModel(tc.role); got != tc.coder {
+			t.Errorf("coderModel(%v) = %s, want %s", tc.role, got, tc.coder)
+		}
+	}
+}

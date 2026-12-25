@@ -527,7 +527,7 @@ func TestSessionBound(t *testing.T) {
 	// Through the store, the file never holds more than the bound either.
 	other := loadSessions(t.TempDir())
 	for i := 0; i < MaxSessions+5; i++ {
-		if err := other.store("thr_"+padBase64(i, 22), "ses_"+padAlnum(i, 10), "high"); err != nil {
+		if err := other.store("thr_"+padBase64(i, 22), "ses_"+padAlnum(i, 10), "high", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1052,6 +1052,75 @@ func TestSessionWithoutEffortTakesTheTaskEffort(t *testing.T) {
 	session, effort := loadSessions(b.Home).get(testThread)
 	if session != sesA || effort != "low" {
 		t.Errorf("the store holds (%q, %q), want (%q, %q)", session, effort, sesA, "low")
+	}
+}
+
+// A task's model is the run's model; a task without one takes the daemon's, and the session keeps
+// the model it was started with, as it keeps its effort.
+func TestSessionKeepsItsModel(t *testing.T) {
+	needUnix(t)
+	b := newBed(t)
+	writeFake(t, b, recordTwice(b, eventLine("text", sesA, textPart("one"))+"\n"))
+	r := New(b.Config())
+
+	first := b.task("one")
+	first.Model = "teknoir/claude-opus-5-6"
+	if rep := ctxRun(r, first); rep.State != StateDone {
+		t.Fatalf("first run: %q %q", rep.State, rep.Reason)
+	}
+	if argv := b.argv(); len(argv) < 6 || !strings.HasPrefix(argv[5], "teknoir/claude-opus-5-6#") {
+		t.Errorf("first run argv %q", argv)
+	}
+	if got := loadSessions(b.Home).model(testThread); got != "teknoir/claude-opus-5-6" {
+		t.Errorf("the store holds model %q", got)
+	}
+
+	second := b.task("two")
+	second.Model = "teknoir/claude-sonnet-5-6"
+	if rep := ctxRun(r, second); rep.State != StateDone {
+		t.Fatalf("second run: %q %q", rep.State, rep.Reason)
+	}
+	argv := b.argv()
+	if len(argv) < 6 || !strings.HasPrefix(argv[5], "teknoir/claude-opus-5-6#") {
+		t.Errorf("the second run changed the model of the session: %q", argv)
+	}
+}
+
+// An entry without a model was written before the model was recorded: it ran on Sonnet 5.5, and
+// the run keeps it.
+func TestSessionWithoutModelIsLegacySonnet(t *testing.T) {
+	needUnix(t)
+	b := newBed(t)
+	path := filepath.Join(b.Home, ".local", "state", "teknoirbot", "sessions.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"version":1,"threads":{"`+testThread+`":{"session":"`+sesB+`","effort":"high","updated":1}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeFake(t, b, fakeScript(b.Root, eventLine("text", sesA, textPart("hi"))+"\n", 0))
+	task := b.task("go")
+	task.Model = "teknoir/claude-opus-5-6"
+	if rep := ctxRun(New(b.Config()), task); rep.State != StateDone {
+		t.Fatalf("run: %q %q", rep.State, rep.Reason)
+	}
+	if argv := b.argv(); len(argv) < 6 || !strings.HasPrefix(argv[5], LegacyModel+"#") {
+		t.Errorf("an old session did not keep %s: %q", LegacyModel, argv)
+	}
+}
+
+// A task that names no model takes the daemon's.
+func TestTaskWithoutModelTakesTheConfigModel(t *testing.T) {
+	needUnix(t)
+	b := newBed(t)
+	cfg := b.Config()
+	cfg.Model = ""
+	writeFake(t, b, fakeScript(b.Root, eventLine("text", sesA, textPart("hi"))+"\n", 0))
+	if rep := ctxRun(New(cfg), b.task("go")); rep.State != StateDone {
+		t.Fatalf("run: %q %q", rep.State, rep.Reason)
+	}
+	if argv := b.argv(); len(argv) < 6 || !strings.HasPrefix(argv[5], DefaultModel+"#") {
+		t.Errorf("argv %q does not use %s", argv, DefaultModel)
 	}
 }
 
