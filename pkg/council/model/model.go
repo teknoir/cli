@@ -1,10 +1,10 @@
 // Package model is the council's client of the bot API's Messages proxy: one streaming request to
 // Claude per council turn, authenticated with the TeknoirBot's own key.
 //
-// The proxy allows only claude-sonnet-5-5 and claude-haiku-5-5, effort low, medium or high, and
-// refuses forced tool use (tool_choice any or tool) on those two models, which is why Request has
-// no field for it: a request with tools runs with tool_choice auto, or none when ToolChoiceNone asks
-// for an answer.
+// The proxy allows only claude-opus-5-6, claude-sonnet-5-6 and claude-haiku-5-5, effort low, medium
+// or high, and refuses forced tool use (tool_choice any or tool) on those models, which is why
+// Request has no field for it: a request with tools runs with tool_choice auto, or none when
+// ToolChoiceNone asks for an answer.
 package model
 
 import (
@@ -23,9 +23,14 @@ import (
 
 // The models the proxy allows.
 const (
-	ModelSonnet = "claude-sonnet-5-5"
+	ModelOpus   = "claude-opus-5-6"
+	ModelSonnet = "claude-sonnet-5-6"
 	ModelHaiku  = "claude-haiku-5-5"
 )
+
+// noThinkingExtra is the room an Opus or Sonnet call gets for the thinking it cannot switch off:
+// those models answer 400 to thinking `disabled`, so NoThinking runs them adaptive at effort low.
+const noThinkingExtra = 1024
 
 // MaxTokensLimit is the largest answer the council asks for.
 const MaxTokensLimit = 32000
@@ -97,7 +102,7 @@ type Request struct {
 	Role string
 	// Call is CallPhase or CallFinal. It is sent as the x-teknoir-call header, and not sent otherwise.
 	Call string
-	// Model is ModelSonnet or ModelHaiku.
+	// Model is ModelOpus, ModelSonnet or ModelHaiku.
 	Model string
 	// Effort is "low", "medium" or "high".
 	Effort string
@@ -112,9 +117,10 @@ type Request struct {
 	ToolChoiceNone bool
 	// MaxTokens is the cap on the answer, 1 to MaxTokensLimit.
 	MaxTokens int64
-	// NoThinking turns thinking off so tiny calls (such as lead-written titles with MaxTokens 24)
-	// do not spend their output limit on adaptive thinking tokens: Haiku gets `disabled` and
-	// Sonnet gets `between_tools` (which runs no thinking when there are no tools).
+	// NoThinking keeps tiny calls (such as lead-written titles with MaxTokens 24) from spending
+	// their output limit on adaptive thinking tokens: Haiku gets `disabled`. Opus and Sonnet cannot
+	// switch thinking off, so they run adaptive at effort low, with MaxTokens raised by 1024 (at
+	// most MaxTokensLimit).
 	NoThinking bool
 	// Format is an optional JSON schema the answer must follow.
 	Format map[string]any
@@ -263,9 +269,9 @@ func (c *Client) Stream(ctx context.Context, req Request, onText func(string)) (
 func params(req Request) (anthropic.MessageNewParams, error) {
 	var p anthropic.MessageNewParams
 	switch req.Model {
-	case ModelSonnet, ModelHaiku:
+	case ModelOpus, ModelSonnet, ModelHaiku:
 	default:
-		return p, fmt.Errorf("council model: %q is not a model the council may use (use %s or %s)", req.Model, ModelSonnet, ModelHaiku)
+		return p, fmt.Errorf("council model: %q is not a model the council may use (use %s, %s or %s)", req.Model, ModelOpus, ModelSonnet, ModelHaiku)
 	}
 	switch req.Effort {
 	case "low", "medium", "high":
@@ -279,25 +285,26 @@ func params(req Request) (anthropic.MessageNewParams, error) {
 		return p, errors.New("council model: no messages")
 	}
 
+	effort, maxTokens := req.Effort, req.MaxTokens
+	if req.NoThinking && req.Model != ModelHaiku {
+		effort = "low"
+		maxTokens = min(maxTokens+noThinkingExtra, MaxTokensLimit)
+	}
 	p = anthropic.MessageNewParams{
 		Model:     anthropic.Model(req.Model),
-		MaxTokens: req.MaxTokens,
+		MaxTokens: maxTokens,
 		Messages:  req.Messages,
 		OutputConfig: anthropic.OutputConfigParam{
-			Effort: anthropic.OutputConfigEffort(req.Effort),
+			Effort: anthropic.OutputConfigEffort(effort),
 		},
 		// The conversation tail is the third cache breakpoint, beside the system block and the last
 		// tool: the rounds of a tool loop then read it back instead of resending it.
 		CacheControl: ephem(),
 	}
-	switch {
-	case !req.NoThinking:
-		p.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{}}
-	case req.Model == ModelHaiku:
+	if req.NoThinking && req.Model == ModelHaiku {
 		p.Thinking = anthropic.ThinkingConfigParamUnion{OfDisabled: &anthropic.ThinkingConfigDisabledParam{}}
-	default:
-		// ModelSonnet disables thinking via `between_tools` (with no tools, no thinking runs).
-		p.Thinking = anthropic.ThinkingConfigParamUnion{OfBetweenTools: &anthropic.ThinkingConfigBetweenToolsParam{}}
+	} else {
+		p.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{}}
 	}
 	if req.System != "" {
 		// The system prompt is the stable head of every request of a member, so it is the cache
@@ -322,7 +329,7 @@ func params(req Request) (anthropic.MessageNewParams, error) {
 			ts.CacheControl = ephem()
 			p.Tools[last].OfComputerToolset20260801 = &ts
 		}
-		// Never "any" or "tool": the two models the proxy allows reject forced tool use.
+		// Never "any" or "tool": the models the proxy allows reject forced tool use.
 		if req.ToolChoiceNone {
 			p.ToolChoice = anthropic.ToolChoiceUnionParam{OfNone: &anthropic.ToolChoiceNoneParam{}}
 		} else {
