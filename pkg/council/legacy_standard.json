@@ -21,7 +21,7 @@
     "instructions": "",
     "kind": "lead",
     "runtime": "inproc",
-    "model": "sonnet",
+    "model": "opus",
     "effort": "high",
     "level": "creator",
     "groups": [
@@ -44,7 +44,8 @@
       "teknoir-debug",
       "teknoir-mqtt-streams",
       "teknoir-k3s-apps",
-      "teknoir-council"
+      "teknoir-council",
+      "teknoir-desktop"
     ],
     "budget": null
   },
@@ -82,7 +83,8 @@
         "teknoir-debug",
         "teknoir-mqtt-streams",
         "teknoir-k3s-apps",
-        "teknoir-council"
+        "teknoir-council",
+        "teknoir-desktop"
       ],
       "budget": {
         "maxToolRounds": 10,
@@ -99,7 +101,7 @@
       "instructions": "",
       "kind": "member",
       "runtime": "coder",
-      "model": "sonnet",
+      "model": "opus",
       "effort": "high",
       "level": "creator",
       "groups": [],

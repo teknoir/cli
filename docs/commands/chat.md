@@ -78,11 +78,11 @@ stdout of `tnctl chat scout`, before the prompt:
 ```text
 scout (creator, online) — computer: tnctl/v0.3.0
 council: Ops scout (ops-scout)
-Captain         leads            claude-sonnet-5-5  high
+Captain         leads            claude-opus-5-6    high
 Fleet           @fleet           claude-haiku-5-5   medium
 Stream watcher  @stream-watcher  claude-haiku-5-5   medium
 Cost watcher    @cost-watcher    claude-haiku-5-5   medium
-Critic          reviews          claude-sonnet-5-5  medium
+Critic          reviews          claude-sonnet-5-6  medium
 tokens today: 123456 of 5000000
 ```
 

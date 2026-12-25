@@ -473,7 +473,7 @@ func TestStreamValidation(t *testing.T) {
 		name string
 		edit func(*Request)
 	}{
-		{"unknown model", func(r *Request) { r.Model = "claude-opus-5-5" }},
+		{"unknown model", func(r *Request) { r.Model = "claude-fable-5-6" }},
 		{"unknown effort", func(r *Request) { r.Effort = "xhigh" }},
 		{"max tokens 0", func(r *Request) { r.MaxTokens = 0 }},
 		{"max tokens 32001", func(r *Request) { r.MaxTokens = 32001 }},
@@ -655,35 +655,59 @@ func TestNoThinkingSelectsModelOffSwitch(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	for _, tc := range []struct {
-		model string
-		want  string
+		model     string
+		think     string
+		effort    string
+		maxTokens float64
 	}{
-		{ModelHaiku, "disabled"},
-		{ModelSonnet, "between_tools"},
+		{ModelHaiku, "disabled", "high", 24},
+		{ModelSonnet, "adaptive", "low", 24 + 1024},
+		{ModelOpus, "adaptive", "low", 24 + 1024},
 	} {
 		req := simple()
 		req.Model = tc.model
-		req.Effort = "low"
+		req.Effort = "high"
 		req.MaxTokens = 24
 		req.NoThinking = true
 		if _, _, err := c.Stream(context.Background(), req, nil); err != nil {
 			t.Fatalf("Stream NoThinking (%s): %v", tc.model, err)
 		}
+		got := p.requests()[len(p.requests())-1].body
+		thinking, _ := got["thinking"].(map[string]any)
+		if thinking["type"] != tc.think || len(thinking) != 1 {
+			t.Errorf("%s NoThinking thinking = %v, want {type:%s}", tc.model, thinking, tc.think)
+		}
+		oc, _ := got["output_config"].(map[string]any)
+		if oc["effort"] != tc.effort {
+			t.Errorf("%s NoThinking effort = %v, want %s", tc.model, oc["effort"], tc.effort)
+		}
+		if got["max_tokens"] != tc.maxTokens {
+			t.Errorf("%s NoThinking max_tokens = %v, want %v", tc.model, got["max_tokens"], tc.maxTokens)
+		}
 	}
-	reqs := p.requests()
-	if len(reqs) != 2 {
-		t.Fatalf("got %d requests, want 2", len(reqs))
+}
+
+func TestNoThinkingMaxTokensStaysUnderLimit(t *testing.T) {
+	req := simple()
+	req.Model = ModelOpus
+	req.MaxTokens = MaxTokensLimit - 10
+	req.NoThinking = true
+	p, err := params(req)
+	if err != nil {
+		t.Fatalf("params: %v", err)
 	}
-	gotHaiku, _ := reqs[0].body["thinking"].(map[string]any)
-	if gotHaiku["type"] != "disabled" || len(gotHaiku) != 1 {
-		t.Errorf("Haiku NoThinking thinking = %v, want {type:disabled}", gotHaiku)
+	if p.MaxTokens != MaxTokensLimit {
+		t.Errorf("max_tokens = %d, want %d", p.MaxTokens, MaxTokensLimit)
 	}
-	gotSonnet, _ := reqs[1].body["thinking"].(map[string]any)
-	if gotSonnet["type"] != "between_tools" || len(gotSonnet) != 1 {
-		t.Errorf("Sonnet NoThinking thinking = %v, want {type:between_tools}", gotSonnet)
-	}
-	if got := reqs[0].body["max_tokens"]; got != float64(24) {
-		t.Errorf("max_tokens = %v, want 24", got)
+}
+
+func TestParamsAcceptsThreeModels(t *testing.T) {
+	for _, m := range []string{ModelOpus, ModelSonnet, ModelHaiku} {
+		req := simple()
+		req.Model = m
+		if _, err := params(req); err != nil {
+			t.Errorf("params(%s): %v", m, err)
+		}
 	}
 }
 

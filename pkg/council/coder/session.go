@@ -23,12 +23,14 @@ type sessionFile struct {
 	Threads map[string]sessionEntry `json:"threads"`
 }
 
-// sessionEntry is the OpenCode session of one council thread, with the effort it was started with:
-// OpenCode refuses a session resumed at a different effort. An entry without an effort is one
-// written before the field existed, and its effort is unknown.
+// sessionEntry is the OpenCode session of one council thread, with the effort and the model it was
+// started with: OpenCode refuses a session resumed at a different effort. An entry without an
+// effort is one written before the field existed, and its effort is unknown; an entry without a
+// model ran on LegacyModel.
 type sessionEntry struct {
 	Session string `json:"session"`
 	Effort  string `json:"effort,omitempty"`
+	Model   string `json:"model,omitempty"`
 	Updated int64  `json:"updated"`
 }
 
@@ -104,14 +106,21 @@ func (s *sessionStore) get(thread string) (session, effort string) {
 	return entry.Session, entry.Effort
 }
 
-// store records the session of a thread and the effort it runs at, and writes the file.
-func (s *sessionStore) store(thread, session, effort string) error {
+// model is the model the thread's session was started with; "" when there is none or it is unknown.
+func (s *sessionStore) model(thread string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.threads[thread].Model
+}
+
+// store records the session of a thread and the effort and model it runs at, and writes the file.
+func (s *sessionStore) store(thread, session, effort, model string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !sessionPattern.MatchString(session) {
 		return nil
 	}
-	s.threads[thread] = sessionEntry{Session: session, Effort: effort, Updated: time.Now().UnixMilli()}
+	s.threads[thread] = sessionEntry{Session: session, Effort: effort, Model: model, Updated: time.Now().UnixMilli()}
 	return s.save()
 }
 

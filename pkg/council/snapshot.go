@@ -218,9 +218,9 @@ func validateRole(r *hub.RoleSnapshot, snapshotLevel string, desktopShared bool,
 		return fmt.Errorf("%s: slug is not valid (a lower-case letter, then 1 to 23 lower-case letters, digits and '-')", label)
 	}
 	switch r.Model {
-	case "sonnet", "haiku":
+	case "opus", "sonnet", "haiku":
 	default:
-		return fmt.Errorf("%s: model is %q, and a role's is sonnet or haiku", label, cutUTF8(r.Model, 64, "…"))
+		return fmt.Errorf("%s: model is %q, and a role's is opus, sonnet or haiku", label, cutUTF8(r.Model, 64, "…"))
 	}
 	switch r.Effort {
 	case "low", "medium", "high":

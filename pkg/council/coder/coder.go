@@ -31,7 +31,7 @@ import (
 // The defaults of a zero Config field.
 const (
 	DefaultBinary     = "opencode"
-	DefaultModel      = "teknoir/claude-sonnet-5-5"
+	DefaultModel      = "teknoir/claude-opus-5-6"
 	DefaultConfigFile = "/etc/teknoirbot/opencode.json"
 	DefaultWorkRoot   = "/work"
 	DefaultHome       = "/work/home"
@@ -47,6 +47,9 @@ const (
 	DefaultStopFreeBytes = 512 << 20
 	// DefaultDiskCheckEvery is how often the free space is read while a task runs.
 	DefaultDiskCheckEvery = 5 * time.Second
+	// LegacyModel is the model of a session stored without one: every session before the model was
+	// recorded ran on it.
+	LegacyModel = "teknoir/claude-sonnet-5-5"
 	// DefaultEffort is what an effort outside "low" and "medium" becomes: the coder is never given
 	// more than high.
 	DefaultEffort = "high"
@@ -143,7 +146,7 @@ type DeskExecutor interface {
 type Config struct {
 	// Binary is the OpenCode executable, looked up on PATH at Run time.
 	Binary string
-	// Model is the model OpenCode asks for, without the "#<effort>" suffix.
+	// Model is the model OpenCode asks for when a task names none, without the "#<effort>" suffix.
 	Model string
 	// ConfigFile is passed as OPENCODE_CONFIG.
 	ConfigFile string
@@ -204,6 +207,9 @@ type Task struct {
 	ConfigVariant string
 	// Effort is "low", "medium" or "high"; anything else means "high".
 	Effort string
+	// Model is the full OpenCode model name ("teknoir/claude-opus-5-6"), without the "#<effort>"
+	// suffix; empty means Config.Model.
+	Model string
 	// OnUpdate gets the progress updates, in order, from one goroutine. It must not block.
 	OnUpdate func(Update)
 	// OnStep gets the usage of each finished OpenCode step. Returning false stops OpenCode: the
@@ -443,8 +449,8 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 	defer func() { _ = threadRoot.Close() }()
 	r.gitInit(dir, threadRoot, env)
 
-	// A thread's session keeps the effort it was started with: OpenCode, resumed at another, sends
-	// a mid-conversation system message the platform's model proxy does not allow.
+	// A thread's session keeps the effort and the model it was started with: OpenCode, resumed at
+	// another, sends a mid-conversation system message the platform's model proxy does not allow.
 	sessions := loadSessions(r.cfg.Home)
 	session, kept := sessions.get(thread)
 	effort := effortOf(task.Effort)
@@ -454,7 +460,8 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 		}
 		effort = kept
 	}
-	args := r.argv(task, session, effort)
+	runModel := r.sessionModel(turn, thread, task, session, sessions)
+	args := r.argv(task, session, runModel, effort)
 
 	bin, err := lookPath(r.cfg.Binary, env)
 	if err != nil {
@@ -544,7 +551,7 @@ func (r *Runner) Run(ctx context.Context, task Task) Report {
 
 	if rep.SessionID != "" {
 		// Also after a failed run: a retry continues the session instead of starting over.
-		if err := sessions.store(thread, rep.SessionID, effort); err != nil {
+		if err := sessions.store(thread, rep.SessionID, effort, runModel); err != nil {
 			r.cfg.Logf("coder: turn %s: store the session: %v", turn, err)
 		}
 		r.cfg.Logf("coder: turn %s: session %s", turn, rep.SessionID)
@@ -944,12 +951,33 @@ func parsePorcelain(out string) []string {
 	return changed
 }
 
-// argv is the OpenCode command line of a task, at the effort the run uses. The message never
-// starts with a dash: it starts with a line naming the turn.
-func (r *Runner) argv(task Task, session, effort string) []string {
+// sessionModel is the model a run uses: the task's, or the daemon's when it names none. A thread
+// that has a session keeps the model the session was started with, as it keeps its effort; an entry
+// without a model is one from before the field, which ran on LegacyModel.
+func (r *Runner) sessionModel(turn, thread string, task Task, session string, sessions *sessionStore) string {
+	asked := task.Model
+	if asked == "" {
+		asked = r.cfg.Model
+	}
+	if session == "" {
+		return asked
+	}
+	kept := sessions.model(thread)
+	if kept == "" {
+		kept = LegacyModel
+	}
+	if kept != asked {
+		r.cfg.Logf("coder: turn %s thread %s: keeps model %s of its session (asked %s)", turn, thread, kept, asked)
+	}
+	return kept
+}
+
+// argv is the OpenCode command line of a task, at the model and effort the run uses. The message
+// never starts with a dash: it starts with a line naming the turn.
+func (r *Runner) argv(task Task, session, model, effort string) []string {
 	args := []string{
 		"run", "--standalone", "--format", "json",
-		"--model", r.cfg.Model + "#" + effort,
+		"--model", model + "#" + effort,
 	}
 	if session != "" {
 		args = append(args, "--session", session)

@@ -130,7 +130,8 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 		}
 		effort = kept
 	}
-	args := r.argv(task, session, effort)
+	runModel := r.sessionModel(turn, thread, task, session, sessions)
+	args := r.argv(task, session, runModel, effort)
 	configFile := r.sharedConfigFile(task)
 
 	// Give the desk agent Timeout + 2*KillGrace so the daemon's own watch timer always fires first
@@ -254,7 +255,7 @@ func (r *Runner) runViaDesk(ctx context.Context, task Task) Report {
 	rep.Text = cutText(redact.Text(sanitize(rep.Text)), MaxReportText)
 
 	if rep.SessionID != "" {
-		if err := sessions.store(thread, rep.SessionID, effort); err != nil {
+		if err := sessions.store(thread, rep.SessionID, effort, runModel); err != nil {
 			r.cfg.Logf("coder: turn %s: store the session: %v", turn, err)
 		}
 		r.cfg.Logf("coder: turn %s: session %s", turn, rep.SessionID)

@@ -116,6 +116,7 @@ type fakeModel struct {
 	mu          sync.Mutex
 	steps       map[string][]*scriptStep
 	reqs        []model.Request
+	wire        []wireReq // what each request in reqs held when it was sent, copied by value
 	inFlight    int
 	maxInFlight int
 }
@@ -155,7 +156,7 @@ func toolStep(stop string, calls ...apiCall) *scriptStep {
 // apiMessage is a Messages API answer as JSON.
 func apiMessage(content []map[string]any, stop string) string {
 	b, _ := json.Marshal(map[string]any{
-		"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5-5",
+		"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5-6",
 		"content": content, "stop_reason": stop,
 		"usage": map[string]any{"input_tokens": 10, "output_tokens": 2},
 	})
@@ -163,13 +164,14 @@ func apiMessage(content []map[string]any, stop string) string {
 }
 
 func (m *fakeModel) Stream(ctx context.Context, req model.Request, onText func(string)) (*anthropic.Message, model.Usage, error) {
-	if req.Model != model.ModelSonnet && req.Model != model.ModelHaiku {
-		return nil, model.Usage{}, fmt.Errorf("council model: %q is not a model the council may use (use %s or %s)", req.Model, model.ModelSonnet, model.ModelHaiku)
+	if req.Model != model.ModelOpus && req.Model != model.ModelSonnet && req.Model != model.ModelHaiku {
+		return nil, model.Usage{}, fmt.Errorf("council model: %q is not a model the council may use (use %s, %s or %s)", req.Model, model.ModelOpus, model.ModelSonnet, model.ModelHaiku)
 	}
 	role := roleOf(req)
 	m.checkToolResults(role, req.Messages)
 	m.mu.Lock()
 	m.reqs = append(m.reqs, req)
+	m.wire = append(m.wire, wireOf(req))
 	m.inFlight++
 	if m.inFlight > m.maxInFlight {
 		m.maxInFlight = m.inFlight
@@ -279,6 +281,39 @@ func (m *fakeModel) checkToolResults(role string, msgs []anthropic.MessageParam)
 			}
 		}
 	}
+}
+
+// wireReq is a request as the API sees it, frozen when it was sent: a later append or edit of the
+// caller's slices cannot change it.
+type wireReq struct {
+	role   string
+	system string
+	tools  string
+	msgs   []string
+}
+
+func wireOf(req model.Request) wireReq {
+	w := wireReq{role: roleOf(req), system: req.System}
+	b, _ := json.Marshal(req.Tools)
+	w.tools = string(b)
+	for _, m := range req.Messages {
+		b, _ := json.Marshal(m)
+		w.msgs = append(w.msgs, string(b))
+	}
+	return w
+}
+
+// wireRequests is the frozen requests of one role, in order.
+func (m *fakeModel) wireRequests(role string) []wireReq {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []wireReq
+	for _, w := range m.wire {
+		if w.role == role {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // requests is the requests of one role, in order.

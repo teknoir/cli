@@ -4,13 +4,13 @@ package council
 // made by editing one of them, so that a hash, an id and a budget stay the shape the platform sends.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -443,18 +443,35 @@ func TestNewTurnCouncilLegacyIsolation(t *testing.T) {
 	}
 }
 
-// The embedded Standard council decodes, and it is the Stage 2 creator fixture byte for byte: an
-// older hub (proto 1) never offers the act tools, so the legacy council stays as it was before
-// Stage 3 (standard_snapshot_creator_s2.json is the hub's creator fixture of Stage 2, kept here).
+// The embedded Standard council decodes, and it is the Stage 2 creator fixture with the Captain and
+// the Coder on Opus and the desktop guide listed for the Captain and Fleet, so that it builds the
+// council the current snapshot does (the golden tests compare both): an older hub (proto 1) never
+// offers the act tools, so the legacy council keeps the Stage 2 groups (standard_snapshot_creator_s2.json
+// is the hub's creator fixture of Stage 2, kept here). The sync script does not touch it.
 func TestLegacyStandardEmbedded(t *testing.T) {
 	raw, err := os.ReadFile("testdata/standard_snapshot_creator_s2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(legacyStandardJSON, raw) {
-		t.Error("legacy_standard.json is not byte-equal to testdata/standard_snapshot_creator_s2.json")
+	var s2 hub.Snapshot
+	if err := json.Unmarshal(raw, &s2); err != nil {
+		t.Fatal(err)
 	}
+	s2.Lead.Model = "opus"
+	s2.Members[1].Model = "opus"
+	s2.Lead.Skills = append(s2.Lead.Skills, "teknoir-desktop")
+	s2.Members[0].Skills = append(s2.Members[0].Skills, "teknoir-desktop")
 	s, err := decodeLegacyStandard()
+	if err != nil {
+		t.Fatalf("decodeLegacyStandard: %v", err)
+	}
+	if !reflect.DeepEqual(s, &s2) {
+		t.Error("legacy_standard.json is not testdata/standard_snapshot_creator_s2.json with the Captain and the Coder on opus")
+	}
+	if s.Lead.Model != "opus" || s.Members[1].Slug != "coder" || s.Members[1].Model != "opus" {
+		t.Errorf("the legacy Captain is on %q and the Coder on %q", s.Lead.Model, s.Members[1].Model)
+	}
+	s, err = decodeLegacyStandard()
 	if err != nil {
 		t.Fatalf("decodeLegacyStandard: %v", err)
 	}
@@ -1903,5 +1920,24 @@ func TestLeadAddendumDoesNotBypassCoderNeedsAnAsk(t *testing.T) {
 	}
 	if res := p.result(); res.State != stateDone {
 		t.Errorf("finish %q %q %q", res.State, res.ErrCode, res.ErrMsg)
+	}
+}
+
+func TestModelIDAndCoderModel(t *testing.T) {
+	for _, tc := range []struct {
+		role      *runRole
+		id, coder string
+	}{
+		{nil, model.ModelSonnet, "teknoir/claude-sonnet-5-6"},
+		{&runRole{RoleSnapshot: &hub.RoleSnapshot{Model: "opus"}}, model.ModelOpus, "teknoir/claude-opus-5-6"},
+		{&runRole{RoleSnapshot: &hub.RoleSnapshot{Model: "sonnet"}}, model.ModelSonnet, "teknoir/claude-sonnet-5-6"},
+		{&runRole{RoleSnapshot: &hub.RoleSnapshot{Model: "haiku"}}, model.ModelHaiku, "teknoir/claude-sonnet-5-6"},
+	} {
+		if got := modelID(tc.role); got != tc.id {
+			t.Errorf("modelID(%v) = %s, want %s", tc.role, got, tc.id)
+		}
+		if got := coderModel(tc.role); got != tc.coder {
+			t.Errorf("coderModel(%v) = %s, want %s", tc.role, got, tc.coder)
+		}
 	}
 }

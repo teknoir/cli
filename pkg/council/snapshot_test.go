@@ -318,7 +318,7 @@ func TestValidateSnapshotRules(t *testing.T) {
 		},
 		{
 			name: "a bad model",
-			edit: func(s *hub.Snapshot) { s.Lead.Model = "opus" },
+			edit: func(s *hub.Snapshot) { s.Lead.Model = "fable" },
 			want: "model", all: []string{`"captain"`},
 		},
 		{

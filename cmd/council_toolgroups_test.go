@@ -137,14 +137,20 @@ func TestCouncilCapsAreValid(t *testing.T) {
 	if got := len(caps.Skills); got != 8 {
 		t.Errorf("the caps announce %d guides, want the embedded kit's eight", got)
 	}
-	foundFiles := false
+	foundFiles, foundOpus := false, false
 	for _, f := range caps.Features {
 		if f == "files" {
 			foundFiles = true
 		}
+		if f == "opus" {
+			foundOpus = true
+		}
 		if f == "desktop" {
 			t.Errorf("non-desktop caps should not announce feature desktop")
 		}
+	}
+	if !foundOpus {
+		t.Errorf("the caps features %v do not announce opus", caps.Features)
 	}
 	if !foundFiles {
 		t.Errorf("the caps features %v do not announce files", caps.Features)

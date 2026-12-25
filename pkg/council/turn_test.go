@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2606,9 +2607,9 @@ func TestWhoamiDeadline(t *testing.T) {
 
 // ---------- Fleet's retry after a cut-off tool call ----------
 
-// A Fleet answer cut at max_tokens inside a tool call: the retry request carries a tool_result for
-// that call, and Fleet reports rather than reporting a model error. The call never ran, so the report
-// is incomplete and the reviewer reads it (7.5).
+// A Fleet answer cut at max_tokens inside a tool call: the retry leaves the cut answer out, and
+// Fleet reports rather than reporting a model error. The call never ran, so the report is
+// incomplete and the reviewer reads it (7.5).
 func TestFleetMaxTokensRetry(t *testing.T) {
 	h := newHarness(t, newWork(kindAsk, "", "why is the robot degraded?"))
 	h.model.push(roleRoute, toolStep("tool_use", conveneCall("tu_1", taskOf(slugFleet, "the facts", "x"))))
@@ -2625,35 +2626,24 @@ func TestFleetMaxTokensRetry(t *testing.T) {
 	if len(fleet) != 2 {
 		t.Fatalf("%d fleet requests", len(fleet))
 	}
+	// The cut answer is not replayed: the retry is the first request plus one user message, and no
+	// tool_use is left to answer.
+	wire := h.model.wireRequests(roleFleet)
+	if len(wire[1].msgs) != len(wire[0].msgs)+1 || !slices.Equal(wire[1].msgs[:len(wire[0].msgs)], wire[0].msgs) {
+		t.Fatalf("the retry is not the first request plus one message: %d then %d messages", len(wire[0].msgs), len(wire[1].msgs))
+	}
 	msgs := fleet[1].Messages
-	asst, user := msgs[len(msgs)-2], msgs[len(msgs)-1]
-	if asst.Role != anthropic.MessageParamRoleAssistant || user.Role != anthropic.MessageParamRoleUser {
-		t.Fatalf("the retry's last messages: %q %q", asst.Role, user.Role)
+	last := msgs[len(msgs)-1]
+	if last.Role != anthropic.MessageParamRoleUser || len(last.Content) != 1 || last.Content[0].OfText == nil ||
+		!strings.Contains(last.Content[0].OfText.Text, "That was not a valid report") {
+		t.Fatalf("the retry's last message: %q %v", last.Role, last.Content)
 	}
-	toolUses := 0
-	for _, c := range asst.Content {
-		if c.OfToolUse != nil {
-			toolUses++
-		}
-	}
-	var resultIDs []string
-	seenText := false
-	for _, c := range user.Content {
-		switch {
-		case c.OfToolResult != nil:
-			if seenText {
-				t.Error("a tool_result comes after the retry text")
-			}
-			resultIDs = append(resultIDs, c.OfToolResult.ToolUseID)
-		case c.OfText != nil:
-			seenText = true
-			if !strings.Contains(c.OfText.Text, "That was not a valid report") {
-				t.Errorf("the retry text %q", c.OfText.Text)
+	for _, m := range msgs {
+		for _, c := range m.Content {
+			if c.OfToolUse != nil || c.OfToolResult != nil {
+				t.Errorf("the retry holds a tool block: %v", c)
 			}
 		}
-	}
-	if toolUses != 1 || len(resultIDs) != 1 || resultIDs[0] != "tu_cut" {
-		t.Fatalf("the retry carries %d tool_use and %v tool_result", toolUses, resultIDs)
 	}
 	var done map[string]any
 	for _, e := range p.ofType(hub.EventMemberDone) {

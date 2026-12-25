@@ -179,7 +179,7 @@ budget:      200000 tokens per question
 description: Day-to-day operations for scout: the facts, the MQTT streams and what the fleet costs, checked by the Critic.
 
 PART      SLUG            NAME            SCOPE      VERSION     MODEL   EFFORT  STATUS
-lead      captain         Captain         template   1           sonnet  high    ok
+lead      captain         Captain         template   1           opus    high    ok
 member    fleet           Fleet           template   1           haiku   medium  ok
 member    stream-watcher  Stream watcher  bot        1           haiku   medium  ok
 member    cost-watcher    Cost watcher    teamspace  2 (pinned)  haiku   medium  ok
@@ -207,7 +207,7 @@ budget:      150000 tokens per question
 description: Reviews a plan from five angles (architecture, security, edge operations, UX and cost); the Skeptic argues against them.
 
 PART      SLUG           NAME               SCOPE     VERSION  MODEL   EFFORT  STATUS
-lead      captain        Captain            template  1        sonnet  high    ok
+lead      captain        Captain            template  1        opus    high    ok
 member    architect      Architect          template  1        sonnet  medium  ok
 member    security-risk  Security and Risk  template  1        sonnet  medium  ok
 member    edge-operator  Edge Operator      template  1        sonnet  medium  ok
@@ -236,9 +236,9 @@ budget:      no council cap
 description: Fleet finds the facts and the Coder writes code; the Critic checks their reports.
 
 PART      SLUG     NAME     SCOPE     VERSION  MODEL   EFFORT  STATUS
-lead      captain  Captain  template  1        sonnet  high    ok
+lead      captain  Captain  template  1        opus    high    ok
 member    fleet    Fleet    template  1        haiku   medium  ok
-member    coder    Coder    template  1        sonnet  high    ok
+member    coder    Coder    template  1        opus    high    ok
 reviewer  critic   Critic   template  1        sonnet  medium  ok
 ```
 

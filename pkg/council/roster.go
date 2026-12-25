@@ -339,10 +339,26 @@ func (r *runRole) offers(name string) bool {
 
 // modelID is the model a role runs on.
 func modelID(r *runRole) string {
-	if r != nil && r.Model == "haiku" {
-		return model.ModelHaiku
+	if r != nil {
+		switch r.Model {
+		case "opus":
+			return model.ModelOpus
+		case "haiku":
+			return model.ModelHaiku
+		case "sonnet":
+			return model.ModelSonnet
+		}
 	}
 	return model.ModelSonnet
+}
+
+// coderModel is the OpenCode model a Coder role runs on: Opus when the role says so, else Sonnet
+// (the image's OpenCode config gives Haiku no effort variants).
+func coderModel(r *runRole) string {
+	if r != nil && r.Model == "opus" {
+		return "teknoir/claude-opus-5-6"
+	}
+	return "teknoir/claude-sonnet-5-6"
 }
 
 // minLevel is the lower of two access levels, none < read < creator. An unknown level counts as

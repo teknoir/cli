@@ -32,7 +32,7 @@ type RoleView struct {
 	Name        string   `json:"name"`
 	Kind        string   `json:"kind"`    // lead, member or reviewer
 	Runtime     string   `json:"runtime"` // inproc or coder
-	Model       string   `json:"model"`   // sonnet or haiku
+	Model       string   `json:"model"`   // opus, sonnet or haiku
 	ModelID     string   `json:"modelId"`
 	Effort      string   `json:"effort"`
 	Description string   `json:"description"`
