@@ -53,6 +53,11 @@ const (
 	maxEventText = 2048
 )
 
+// stopSchemaEnforcementFailed is the stop reason of an answer the API could not make follow its
+// output schema (the SDK has no constant for it). The answer is discarded: its text is not an
+// answer and its tool calls never run, and it is never sent back as history.
+const stopSchemaEnforcementFailed anthropic.StopReason = "schema_enforcement_failed"
+
 // cutAtLength marks an answer the model's own length limit cut.
 const cutAtLength = "\n\n(The answer was cut at its length limit.)"
 
@@ -753,6 +758,10 @@ func (t *turn) route(level string, facts json.RawMessage, mode string) routeResu
 		case anthropic.StopReasonMaxTokens:
 			t.merge.flush()
 			return routeResult{quick: textsafe.RedactKeyTail(answer) + cutAtLength}
+		case stopSchemaEnforcementFailed:
+			// Discarded before any tool call: the same request goes again, and the round counts.
+			t.merge.flush()
+			continue
 		}
 
 		blocks := toolUses(msg)
@@ -1021,6 +1030,9 @@ func (t *turn) routeAnswer(req model.Request) routeResult {
 		return routeResult{terminal: &o}
 	case anthropic.StopReasonMaxTokens:
 		return routeResult{quick: textsafe.RedactKeyTail(answer) + cutAtLength}
+	case stopSchemaEnforcementFailed:
+		// No text to answer with: it ends as an empty answer does.
+		return routeResult{}
 	}
 	return routeResult{quick: answer}
 }
@@ -1231,6 +1243,23 @@ func messageText(msg *anthropic.Message) string {
 	return b.String()
 }
 
+// lastText is the last text block of a message: a JSON answer is the last text, and an earlier
+// block may be the model's own words before it.
+func lastText(msg *anthropic.Message) string {
+	for i := len(msg.Content) - 1; i >= 0; i-- {
+		if msg.Content[i].Type == "text" {
+			return msg.Content[i].Text
+		}
+	}
+	return ""
+}
+
+// discarded reports whether an answer is left out of a JSON retry's history: the model's length
+// limit cut it, or the API could not make it follow the schema.
+func discarded(msg *anthropic.Message) bool {
+	return msg.StopReason == anthropic.StopReasonMaxTokens || msg.StopReason == stopSchemaEnforcementFailed
+}
+
 // toolUse is one tool_use block of an answer.
 type toolUse struct {
 	ID          string
@@ -1255,8 +1284,6 @@ func toolUses(msg *anthropic.Message) []toolUse {
 const (
 	// notRunTime is for a tool call the phase's time ran out on.
 	notRunTime = "Not run: the time for tools is up."
-	// notRunCut is for a tool call of an answer the model's length limit cut.
-	notRunCut = "Not run: the answer was cut off."
 )
 
 // noToolNudge is the user message a data member gets when it answers its first call without calling
@@ -1949,9 +1976,20 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 		usage.Add(u)
 		own += u.Input + u.CacheWrite + u.Output
 		last = msg
-		text = messageText(msg)
+		text = lastText(msg)
 		if msg.StopReason == anthropic.StopReasonRefusal {
 			return done(stoppedReport(role.Name, "refused")), ev, false
+		}
+		if msg.StopReason == stopSchemaEnforcementFailed {
+			// Discarded before any tool call: nothing of it runs or is sent back. The forced last
+			// call goes to the report retry; any other counts as a round and the same request goes
+			// again.
+			text = ""
+			if force {
+				break
+			}
+			rounds++
+			continue
 		}
 		blocks := toolUses(msg)
 		if force || len(blocks) == 0 || msg.StopReason == anthropic.StopReasonMaxTokens {
@@ -1986,17 +2024,22 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 		unfinished = true
 	}
 	parsed, perr := parseReport(text)
+	if last.StopReason == stopSchemaEnforcementFailed {
+		perr = errors.New("the answer did not follow the schema")
+	}
 	if perr != nil {
 		// One retry, forced to the report JSON.
 		r := req
-		r.Messages = append(append([]anthropic.MessageParam{}, req.Messages...), last.ToParam())
-		// The last answer may hold tool calls that were not run: the API refuses a tool_use
-		// without its tool_result, so they get one, in the same user message as the retry prompt.
-		why := "Not run: " + role.Name + "'s tool rounds are used up."
-		if last.StopReason == anthropic.StopReasonMaxTokens {
-			why = notRunCut
+		r.Messages = append([]anthropic.MessageParam{}, req.Messages...)
+		var content []anthropic.ContentBlockParamUnion
+		// A cut or schema-failed answer is left out: the retry is then only a user message after the
+		// last one, which the API takes.
+		if !discarded(last) {
+			r.Messages = append(r.Messages, last.ToParam())
+			// The last answer may hold tool calls that were not run: the API refuses a tool_use
+			// without its tool_result, so they get one, in the same user message as the retry prompt.
+			content = notRun(toolUses(last), 0, "Not run: "+role.Name+"'s tool rounds are used up.")
 		}
-		content := notRun(toolUses(last), 0, why)
 		content = append(content, anthropic.NewTextBlock(
 			"That was not a valid report: "+perr.Error()+". Answer again with the report JSON only."))
 		r.Messages = append(r.Messages, anthropic.NewUserMessage(content...))
@@ -2018,8 +2061,11 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 		case anthropic.StopReasonRefusal:
 			return done(stoppedReport(role.Name, "refused")), ev, false
 		}
-		retryText := messageText(msg)
-		if parsed, perr = parseReport(retryText); perr != nil {
+		retryText := lastText(msg)
+		if msg.StopReason == stopSchemaEnforcementFailed {
+			retryText = ""
+		}
+		if parsed, perr = parseReport(retryText); perr != nil || msg.StopReason == stopSchemaEnforcementFailed {
 			return done(textReport(role.Name, retryText, msg.StopReason)), ev, false
 		}
 	}
@@ -2382,10 +2428,16 @@ func (t *turn) critique(reports []memberResult) (critique, *outcome) {
 	if msg.StopReason == anthropic.StopReasonRefusal {
 		return critiqueSkip("refused"), nil
 	}
-	crit, perr := parseCritique(messageText(msg))
+	crit, perr := parseCritique(lastText(msg))
+	if msg.StopReason == stopSchemaEnforcementFailed {
+		perr = errors.New("the answer did not follow the schema")
+	}
 	if perr != nil {
 		retry := req
-		retry.Messages = append(append([]anthropic.MessageParam{}, req.Messages...), msg.ToParam())
+		retry.Messages = append([]anthropic.MessageParam{}, req.Messages...)
+		if !discarded(msg) {
+			retry.Messages = append(retry.Messages, msg.ToParam())
+		}
 		retry.Messages = append(retry.Messages, anthropic.NewUserMessage(anthropic.NewTextBlock(
 			"That was not a valid critique: "+perr.Error()+". Answer again with the critique JSON only.")))
 		retry.ToolChoiceNone = true
@@ -2402,7 +2454,7 @@ func (t *turn) critique(reports []memberResult) (critique, *outcome) {
 			}
 			crit = critique{Issues: []issue{}, Note: "The critique could not be read."}
 		default:
-			if crit, perr = parseCritique(messageText(msg2)); perr != nil {
+			if crit, perr = parseCritique(lastText(msg2)); perr != nil || msg2.StopReason == stopSchemaEnforcementFailed {
 				crit = critique{Issues: []issue{}, Note: "The critique could not be read."}
 			}
 		}
@@ -2534,6 +2586,10 @@ func (t *turn) synthesize(level string, facts json.RawMessage, reports []memberR
 		case anthropic.StopReasonMaxTokens:
 			t.merge.flush()
 			return doneOutcome(textsafe.RedactKeyTail(answer) + cutAtLength)
+		case stopSchemaEnforcementFailed:
+			// Discarded before any tool call: the same request goes again, and the round counts.
+			t.merge.flush()
+			continue
 		}
 		blocks := toolUses(msg)
 		if len(blocks) == 0 {
@@ -2589,6 +2645,8 @@ func (t *turn) synthesisAnswer(req model.Request, reports []memberResult) outcom
 		return t.composedAnswer("refused", reports)
 	case anthropic.StopReasonMaxTokens:
 		return doneOutcome(textsafe.RedactKeyTail(answer) + cutAtLength)
+	case stopSchemaEnforcementFailed:
+		return t.composedAnswer("no text", reports)
 	}
 	if strings.TrimSpace(answer) == "" {
 		return t.composedAnswer("no text", reports)
