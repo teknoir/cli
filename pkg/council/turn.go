@@ -765,6 +765,10 @@ func (t *turn) route(level string, facts json.RawMessage, mode string) routeResu
 		}
 
 		blocks := toolUses(msg)
+		if msg.StopReason != anthropic.StopReasonToolUse {
+			// Tools run only at tool_use: a cut or paused answer is taken as the answer it is.
+			blocks = nil
+		}
 		if len(blocks) == 0 {
 			t.merge.flush()
 			return t.routeAnswerless(mode, answer, sawToolData)
@@ -1953,6 +1957,8 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 	var text string
 	var last *anthropic.Message
 	rounds := 0
+	// toolRounds: the rounds that ran tools; a discarded answer counts in rounds but reads nothing.
+	toolRounds := 0
 	// unfinished: the member's last answer was forced by its round or token limit, or cut at max_tokens with
 	// tool calls it never ran; its report then counts as incomplete (7.5).
 	unfinished := false
@@ -1992,14 +1998,14 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 			continue
 		}
 		blocks := toolUses(msg)
-		if force || len(blocks) == 0 || msg.StopReason == anthropic.StopReasonMaxTokens {
+		if force || len(blocks) == 0 || msg.StopReason != anthropic.StopReasonToolUse {
 			// The nudge: the guard against a data member that writes its report without reading the
 			// facts its tools exist for (the defect in noToolNudge), and it costs at most one extra
 			// call, because a second tool-less answer is taken as the report. A member whose token
 			// budget the first answer spent is not nudged: the nudged call would be forced to answer
 			// without tools.
 			if !force && len(blocks) == 0 && msg.StopReason != anthropic.StopReasonMaxTokens &&
-				rounds == 0 && !nudged && own < maxOwn && role.dataRole() && len(role.Tools) > 0 {
+				toolRounds == 0 && !nudged && own < maxOwn && role.dataRole() && len(role.Tools) > 0 {
 				nudged = true
 				req.Messages = append(req.Messages, msg.ToParam(),
 					anthropic.NewUserMessage(anthropic.NewTextBlock(noToolNudge)))
@@ -2017,10 +2023,11 @@ func (t *turn) memberTask(workCtx context.Context, role *runRole, factsF promptF
 			return done(stoppedReport(role.Name, reason)), ev, false
 		}
 		rounds++
+		toolRounds++
 		req.Messages = append(req.Messages, msg.ToParam(), anthropic.NewUserMessage(results...))
 	}
 
-	if last.StopReason == anthropic.StopReasonMaxTokens && len(toolUses(last)) > 0 {
+	if last.StopReason != anthropic.StopReasonToolUse && len(toolUses(last)) > 0 {
 		unfinished = true
 	}
 	parsed, perr := parseReport(text)
@@ -2592,6 +2599,10 @@ func (t *turn) synthesize(level string, facts json.RawMessage, reports []memberR
 			continue
 		}
 		blocks := toolUses(msg)
+		if msg.StopReason != anthropic.StopReasonToolUse {
+			// Tools run only at tool_use: a cut or paused answer is taken as the answer it is.
+			blocks = nil
+		}
 		if len(blocks) == 0 {
 			t.merge.flush()
 			if strings.TrimSpace(answer) == "" {

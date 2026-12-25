@@ -423,3 +423,73 @@ func TestRequestsKeepTheirPrefix(t *testing.T) {
 		}
 	}
 }
+
+// Tools run only at the stop reason tool_use: an answer that holds a tool call but stopped another
+// way (a finished, paused or cut one) is taken as the answer it is, and its call never runs.
+func TestToolsRunOnlyAtToolUse(t *testing.T) {
+	call := apiCall{id: "tu_cut", name: "list_robots", input: map[string]any{}}
+	for _, stop := range []string{"end_turn", "pause_turn", "stop_sequence", "model_context_window_exceeded"} {
+		t.Run("route/"+stop, func(t *testing.T) {
+			h := newHarness(t, newWork(kindAsk, "", "what is a robot?"))
+			h.model.push(roleRoute, mixedStep(stop, "the answer", call))
+			h.start(t)
+			h.waitFinish(t)
+			h.stop(t)
+			if got := h.tools.called(); len(got) != 0 {
+				t.Errorf("a %s answer's tool ran: %v", stop, got)
+			}
+		})
+		t.Run("member/"+stop, func(t *testing.T) {
+			h := newHarness(t, newWork(kindMember, slugFleet, "which robots are degraded?"))
+			h.model.push(roleFleet, mixedStep(stop, reportJSON("the report"), call))
+			h.start(t)
+			h.waitFinish(t)
+			h.stop(t)
+			if got := h.tools.called(); len(got) != 0 {
+				t.Errorf("a %s answer's tool ran: %v", stop, got)
+			}
+		})
+		t.Run("synthesis/"+stop, func(t *testing.T) {
+			h := councilTurn(t)
+			h.model.push(roleFleet, readFirst(), textStep(reportJSON("the report"), "end_turn"))
+			h.model.push(roleCritic, textStep(critiqueAnswer(), "end_turn"))
+			h.model.push(roleAnswer, mixedStep(stop, "the final", call))
+			h.start(t)
+			h.waitFinish(t)
+			h.stop(t)
+			if got := h.tools.called(); len(got) != 1 {
+				t.Errorf("the tools called are %v, want only the member's one read", got)
+			}
+		})
+	}
+}
+
+// A schema-failed first call of a data member switches off no nudge: it read nothing, so its next
+// tool-less answer is still sent back once with the nudge.
+func TestSchemaFailedMemberIsStillNudged(t *testing.T) {
+	h := councilTurn(t)
+	h.model.push(roleFleet,
+		failedStep("tu_failed"),
+		textStep(reportJSON("no reading"), "end_turn"),
+		readFirst(),
+		textStep(reportJSON("after reading"), "end_turn"))
+	h.model.push(roleCritic, textStep(critiqueAnswer(), "end_turn"))
+	h.model.push(roleAnswer, textStep("the final", "end_turn"))
+	h.start(t)
+	p := h.waitFinish(t)
+	h.stop(t)
+
+	reqs := h.model.requests(roleFleet)
+	if len(reqs) != 4 {
+		t.Fatalf("%d fleet requests, want 4", len(reqs))
+	}
+	msgs := reqs[2].Messages
+	if got := paramText(msgs[len(msgs)-1]); got != noToolNudge {
+		t.Errorf("the third request does not end with the nudge: %q", got)
+	}
+	wantRunOnce(t, h, roleFleet, "tu_failed", 1)
+	done := dataOf(t, p.ofType(hub.EventMemberDone)[0])
+	if rep := done["report"].(map[string]any); rep["summary"] != "after reading" {
+		t.Errorf("the report is %v, want the one after reading", rep["summary"])
+	}
+}
