@@ -113,20 +113,28 @@ them, and [council-roles.md](council-roles.md) the 13 premade members a council 
 Captain, and this page calls any council's lead by that name; their reviewer is the Critic (in `review`, the
 Skeptic).
 
-Only two models are used, both through the platform's proxy: `claude-sonnet-5-5` and `claude-haiku-5-5`.
+Only three models are used, all through the platform's proxy: `claude-opus-5-6`, `claude-sonnet-5-6` and
+`claude-haiku-5-5`; a member's `model` is the alias `opus`, `sonnet` or `haiku`. The daemon announces the `opus` feature
+in its capabilities, which is how the platform knows it may be given `opus`; a platform that finds no such feature
+runs an `opus` member on Sonnet. A call that must not think (a title, with Haiku) sends thinking `disabled`; Opus and
+Sonnet cannot switch thinking off, so they run it at effort `low` with 1024 more answer tokens. An answer that stops
+with `schema_enforcement_failed` is thrown away: its tool calls never run and it is not sent back; the call is
+asked again as the round limits allow, and a JSON answer (a report or a critique) is read from the last text block,
+with one retry that leaves a cut or failed answer out.
 Effort is `low`, `medium` or `high`; the proxy allows nothing above `high`, and neither does the council. A
 turn's `effort` is a ceiling: the lead, a member or the reviewer whose own effort is lower keeps its own, and when
 the turn gives none each one thinks at its own effort. The Coder, in a thread it already worked in, keeps the
-effort its OpenCode session started with.
+effort and the model its OpenCode session started with (a session stored before the model was recorded keeps
+`teknoir/claude-sonnet-5-5`).
 
 The Standard council is:
 
 | Member | Model | Effort | What it does |
 | --- | --- | --- | --- |
-| Captain | `claude-sonnet-5-5` | `high` | Plans the turn, hands the parts to the others, and writes the answer. |
+| Captain | `claude-opus-5-6` | `high` | Plans the turn, hands the parts to the others, and writes the answer. |
 | Fleet | `claude-haiku-5-5` | `medium` | Reads the teamspace with the read tools: robots, devices, configuration, problems, metrics, MQTT samples, pods and logs. |
-| Coder | `claude-sonnet-5-5`, through OpenCode | `high` | Works on the bot's computer: code, builds, its k3s cluster. |
-| Critic | `claude-sonnet-5-5` | `medium` | Reads the members' reports and their tool digests when the turn needs it, and whenever members reported in mode `council` (`chat --thorough`), and lists the problems: claims without evidence, wrong numbers, risky changes, code claimed to work but not run. |
+| Coder | `claude-opus-5-6`, through OpenCode | `high` | Works on the bot's computer: code, builds, its k3s cluster. |
+| Critic | `claude-sonnet-5-6` | `medium` | Reads the members' reports and their tool digests when the turn needs it, and whenever members reported in mode `council` (`chat --thorough`), and lists the problems: claims without evidence, wrong numbers, risky changes, code claimed to work but not run. |
 
 For Fleet, the Captain and the Coder, whose access ceiling is `creator`, what the platform's tools give them
 follows the bot's access level, and so does what they may change:
@@ -325,8 +333,12 @@ Neither cut is silent: the member gets a result that says what it is missing.
 The Coder member is OpenCode (2.2.7), headless, as a child process:
 
 ```text
-opencode run --standalone --format json --model teknoir/claude-sonnet-5-5#<effort> [--session <ses_…>] "Task from the Teknoir council (turn <trn_…>): …"
+opencode run --standalone --format json --model teknoir/claude-opus-5-6#<effort> [--session <ses_…>] "Task from the Teknoir council (turn <trn_…>): …"
 ```
+
+The model is the Coder role's own: `teknoir/claude-opus-5-6` for `opus`, `teknoir/claude-sonnet-5-6` for any other
+(Haiku has no effort variants in the image's OpenCode config). Without a model in the task, the daemon's default,
+`teknoir/claude-opus-5-6`, is used.
 
 | | |
 | --- | --- |
