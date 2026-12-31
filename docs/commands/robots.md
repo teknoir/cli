@@ -48,8 +48,8 @@ tnctl robot add <name> --type <robot type> [--device D] [--unit U] [--label key=
 ```
 
 Creates the robot and the device behind it — a device named like the robot, unless `--device` adopts an
-existing one. `--type` is required: it is the robot type the robot is created from. `--label` sets a label of
-the robot and may be repeated. `--unit` places the robot's device in an organisation unit; without one the
+existing one. `--type` is required: it is the robot type the robot is created from. `--label` sets a non-reserved
+label of the robot and may be repeated (reserved keys and `fleet.teknoir.org/use-case` are refused with exit 5). `--unit` places the robot's device in an organisation unit; without one the
 platform uses the caller's own.
 
 The name and the device are DNS labels: lower-case letters, digits and `-`, at most 63 characters. A bad name,
@@ -62,6 +62,10 @@ tnctl robot add vision-station-02 --type vision --label site=karlstad --label en
 
 It prints `robot amr-02 created (device amr-02)`; `-o json` prints the robot as `tnctl robot` would. A bot may
 run it like a person; see [Bot mode](../bot-mode.md).
+
+## Use cases
+
+A robot's **use case** (`fleet.teknoir.org/use-case`, at most one per robot) is not set with `--label` or a label `PATCH`. List use cases, what each needs and which robots can take it with `tnctl api GET <teamspace>/assignments/use-case`, and switch or clear one with `tnctl api PUT <teamspace>/robots/vision-station-01/assignment/use-case --data '{"value":"kitti","expected":"humanoid"}'` (send `null` for none, and always read the current value first). See [Robot configuration](../concepts/robot-configuration.md#use-cases) and [`tnctl api`](api.md).
 
 ## Disable, enable or remove a robot
 

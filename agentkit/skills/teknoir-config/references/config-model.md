@@ -16,7 +16,11 @@ Lowest first; a higher layer wins:
 | local | items written straight to the Device (Devstudio, `config add`) | Device `spec.manifest.apps`, inline | `config add`, `config edit`, `config remove` |
 | override | `Device.spec.overrides` and in-place overrides of local items | the Device | `config set`, `delete`, `on`, `off`, `try`, `reset` |
 
-Fleets are applied in ascending `priority`, then by name; the one that sorts last wins.
+Fleets are applied in ascending `priority`, then by name; the one that sorts last wins. A **use case**
+is a fleet that selects on `fleet.teknoir.org/use-case` (usually with `capability.teknoir.org/<name>:
+"true"` from the robot type's capabilities) and defaults to priority 200; a robot has at most one,
+switched through `PUT <teamspace>/robots/<robot>/assignment/use-case` (see `teknoir-robots`). Fleets
+without that key apply by themselves to every robot they match.
 
 A **TeknoirBot's own computer** gets no git layer at all: no type, no fleet, no robot applications. A
 write to it through the fleet API is refused (exit 8, `<name> is the computer of TeknoirBot <bot>;

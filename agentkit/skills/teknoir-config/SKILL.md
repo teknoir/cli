@@ -20,7 +20,7 @@ The layers, lowest first. A higher layer wins:
 | Layer | What puts it there | Changed with |
 |---|---|---|
 | type | The robot type's applications (git) | git, or `tnctl api PUT <teamspace>/types/<name>` (teknoir-robots) |
-| fleet | Every `DeviceApplicationSet` whose label selector matches the robot, in priority order (git) | git, or `tnctl api PUT <teamspace>/fleets/<name>` |
+| fleet | Every `DeviceApplicationSet` whose label selector matches the robot, in priority order (git). A **use case** is a fleet selecting on `fleet.teknoir.org/use-case` (at most one per robot, default priority 200); fleets without that key apply by themselves. | git, `tnctl api PUT <teamspace>/fleets/<name>`, or `PUT <teamspace>/robots/<robot>/assignment/use-case` (`teknoir-robots`) |
 | robot | The robot's own applications (git) | git, or `tnctl api PATCH <teamspace>/robots/<robot>` |
 | local | Items written straight to the robot's device, by Devstudio or by `config add` | `config add`, `config edit`, `config remove` |
 | override | Your changes on this one robot | `config set`, `config delete`, `config on`, `config off`, `config try`, `config reset` |
