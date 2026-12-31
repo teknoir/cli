@@ -13,7 +13,7 @@ them after the create.
 |---|---|---|
 | `name` | string, required | DNS label, 1–63. A robot of that name must not exist, and the name may not start `tb-`. |
 | `type` | string, required | A robot type in the same teamspace. |
-| `labels` | map, optional | Kubernetes label syntax; keys under `teknoir.org/`, `kubernetes.io/`, `k8s.io/` are refused. |
+| `labels` | map, optional | Kubernetes label syntax; reserved keys (`teknoir.org/`, `kubernetes.io/`, `k8s.io/` and their subdomains, `hardware`, `teknoir`) are refused (400), including `fleet.teknoir.org/use-case` and `capability.teknoir.org/*`. |
 | `device` | string, optional | An existing device to adopt. Default: a new device named like the robot. |
 | `nodes` | list, optional | `[{role, nodeName}]`. Default: every non-optional role of the type, each named `<robot>-<role>`. |
 | `serverAddress` | string, optional | Host name or IPv4, no scheme and no port. |
@@ -88,7 +88,7 @@ and at least one of them.
 
 | Field | Effect |
 |---|---|
-| `labels` | **Replaces** the robot's non-reserved label set: a key you leave out is removed. |
+| `labels` | **Replaces** the robot's non-reserved label set: a non-reserved key you leave out is removed; reserved keys (including `fleet.teknoir.org/use-case`) are refused (400) if sent and kept when left out. |
 | `nodes` | Replaces the role-to-computer bindings. |
 | `serverAddress` | Sets or (`""`) clears the server's LAN address. |
 | `applications` | **Replaces** the robot's own configuration layer. |
@@ -102,6 +102,63 @@ For `labels`, `nodes` or `applications`, send the full set: read `.labels`, `.sp
 
 The answer is the updated robot detail. A 409 means someone changed the robot first: re-read and apply
 your change again.
+
+## Use cases
+
+### List use cases
+
+`GET <teamspace>/assignments/use-case` lists every use case and which visible robots run it, cannot
+take it, or are locked.
+
+| Field | Meaning |
+|---|---|
+| `locked[]` | `{reason, message, robots[]}`: robots whose use case cannot be changed (`Set in GitOps`, `Shares a computer`, `Disabled`). |
+| `useCases[]` | `{value, name, description?, needs[], fleets[], robots[], refused[]}`. |
+| `useCases[].needs[]` | Capability names required by the use case (`capability.teknoir.org/<name>: "true"` in its fleet selector). |
+| `useCases[].robots[]` | Visible robots that currently have this use case. |
+| `useCases[].refused[]` | `{reason, message, robots[]}`: visible robots that cannot take it, with short and full reason. |
+
+```json
+{
+  "locked": [
+    {"reason": "Set in GitOps", "message": "What this robot does is set in GitOps, so it cannot be changed here. Change it in git, or ask a platform admin to unlock it.", "robots": ["mobile-01"]}
+  ],
+  "useCases": [
+    {
+      "value": "kitti",
+      "name": "KITTI rosbag replay",
+      "needs": ["ros"],
+      "fleets": ["use-kitti"],
+      "robots": ["vision-station-01"],
+      "refused": [{"reason": "Needs ROS", "message": "This robot cannot do KITTI rosbag replay: it needs ROS, which the robot type Vision Station Jetson does not have.", "robots": ["vision-station-02"]}]
+    }
+  ]
+}
+```
+
+### Set or clear a robot's use case
+
+`PUT <teamspace>/robots/<robot>/assignment/use-case` sets or clears `fleet.teknoir.org/use-case` on
+one robot. Both fields are required; unknown fields are refused (400).
+
+| Field | Type | Rule |
+|---|---|---|
+| `value` | string or `null`, required | Target use-case value, or `null` to clear. Empty string `""` is refused (400). |
+| `expected` | string or `null`, required | The use-case value you last saw on the robot, or `null` if none was set. |
+
+```json
+{
+  "value": "kitti",
+  "expected": "humanoid"
+}
+```
+
+Answers: `200` (exit 0) with the updated robot detail — or if the robot already has `value`, `200`
+with nothing written; `400` (exit 5) missing/invalid fields, no such use case, or missing capability;
+`403` (exit 6) view-only, bot at Read only, or set in GitOps without `fleet.teknoir.org/use-case` in
+`teknoir.org/user-labels`; `404` (exit 3) unknown robot; `409` (exit 8) changed since you read it,
+disabled, shares a computer, or type capabilities still updating; `428` (exit 10, bot mode) held for
+a person's OK (`tnctl approval wait <id>`).
 
 ## A robot type
 
@@ -121,7 +178,7 @@ equal the path).
 | `nodes[].taints[]` | `{key, value?, effect}` with effect `NoSchedule`, `PreferNoSchedule` or `NoExecute`. A blocking taint on the server role is refused. |
 | `nodes[].optional` | A role that a robot of this type need not have a computer for. |
 | `applications[]` | At most 50. Each `{repo_url, revision?, path, node_role?}`; `node_role` must be a role of this type. |
-| `capabilities[]` | At most 20 words of lower-case letters, digits and dashes. |
+| `capabilities[]` | At most 20 words of lower-case letters, digits and dashes. The platform writes each onto the robot's device as `capability.teknoir.org/<name>: "true"`. |
 
 ```json
 {
@@ -153,7 +210,7 @@ that use the type.
 | `displayName`, `description` | Up to 100 and 500 characters. |
 | `selector` | At least one `matchLabels` or `matchExpressions` entry. An empty selector is refused: it would match every device. |
 | `selector.matchExpressions[]` | `{key, operator, values}`; operators `In`, `NotIn`, `Exists`, `DoesNotExist`. |
-| `priority` | A whole number; higher wins over lower, ties are decided by name. |
+| `priority` | A whole number; higher wins over lower, ties are decided by name. Defaults to 200 for a use-case fleet and 0 for other fleets. |
 | `applications[]` | As for a type, at most 50. |
 
 ```json

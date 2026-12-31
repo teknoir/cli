@@ -71,6 +71,8 @@ to know whether a TeknoirBot may call a route at all.
 | POST | `<teamspace>/robots` | Create a robot and the device that backs it (201). | `creator` |
 | PATCH | `<teamspace>/robots/<robot>` | Change `labels`, `nodes`, `serverAddress` or `applications`. | `creator` |
 | DELETE | `<teamspace>/robots/<robot>` | Remove a robot; `?deleteDevice=true` removes its own device too. Teamspace admin only. | `confirm` |
+| GET | `<teamspace>/assignments/use-case` | The use cases: what each needs, which robots have it, and which cannot take it or are locked, with the reason. | `read` |
+| PUT | `<teamspace>/robots/<robot>/assignment/use-case` | Set or clear the use case of one robot: `{"value": …, "expected": …}`, both required (`teknoir-robots`). | `confirm` |
 
 ## Robot types and fleets
 
