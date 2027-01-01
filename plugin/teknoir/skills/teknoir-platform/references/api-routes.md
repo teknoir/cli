@@ -67,12 +67,14 @@ to know whether a TeknoirBot may call a route at all.
 | Method | Path | What it does | Bot |
 |---|---|---|---|
 | GET | `<teamspace>/robots` | Every robot in scope; `?unit=<unit id>` narrows it to one org unit. There is no label filter on this route: use `tnctl robots <key>=<value>`, or filter `.labels` yourself. | `read` |
-| GET | `<teamspace>/robots/<robot>` | One robot: phase, nodes, layers, and its secret-free bootstrap plan. | `read` |
+| GET | `<teamspace>/robots/<robot>` | One robot: phase, nodes, layers, release channel state (`release`), and its secret-free bootstrap plan. | `read` |
 | POST | `<teamspace>/robots` | Create a robot and the device that backs it (201). | `creator` |
 | PATCH | `<teamspace>/robots/<robot>` | Change `labels`, `nodes`, `serverAddress` or `applications`. | `creator` |
 | DELETE | `<teamspace>/robots/<robot>` | Remove a robot; `?deleteDevice=true` removes its own device too. Teamspace admin only. | `confirm` |
 | GET | `<teamspace>/assignments/use-case` | The use cases: what each needs, which robots have it, and which cannot take it or are locked, with the reason. | `read` |
 | PUT | `<teamspace>/robots/<robot>/assignment/use-case` | Set or clear the use case of one robot: `{"value": …, "expected": …}`, both required (`teknoir-robots`). | `confirm` |
+| GET | `<teamspace>/robots/<robot>/channel-preview` | Preview what changes when switching release channel: `?to=early\|stable` (`added`, `removed`, `changed`, `tried`, `problem`). | `read` |
+| PUT | `<teamspace>/robots/<robot>/assignment/channel` | Switch a robot's release channel (`"early"` or `null` for stable): `{"value": …, "expected": …}`, both required (`teknoir-robots`). | `confirm` |
 
 ## Robot types and fleets
 
@@ -84,7 +86,7 @@ to know whether a TeknoirBot may call a route at all.
 | PUT | `<teamspace>/types/<type>` | Replace a robot type; the name in the body must equal the one in the path. | `confirm` |
 | DELETE | `<teamspace>/types/<type>` | Remove a robot type that no robot uses. | `confirm` |
 | GET | `<teamspace>/fleets` | Every fleet: selector, priority, applications, and what it matches. | `read` |
-| POST | `<teamspace>/fleets` | Create a fleet. Applies to the whole teamspace, so a unit-limited caller is refused. | `creator` |
+| POST | `<teamspace>/fleets` | Create a fleet. Applies to the whole teamspace, so a unit-limited caller is refused. | `confirm` |
 | PUT | `<teamspace>/fleets/<fleet>` | Replace a fleet; the name in the body must equal the one in the path. | `confirm` |
 | DELETE | `<teamspace>/fleets/<fleet>` | Remove a fleet. | `confirm` |
 

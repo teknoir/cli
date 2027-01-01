@@ -22,12 +22,13 @@ Paths in this skill are relative to this skill's directory.
 | **Robot type** | The base for every robot of its kind: the node roles (exactly one is the k3s server), capabilities, and the applications every such robot starts with. |
 | **Fleet** | A `DeviceApplicationSet`: a label selector, a priority and applications. It is a configuration layer, not a group of hardware. Fleets without `fleet.teknoir.org/use-case` apply by themselves to every robot they match. |
 | **Use case** | What a robot does, such as `kitti` (KITTI rosbag replay): a fleet selecting on `fleet.teknoir.org/use-case`, usually with capabilities the type must have (`capability.teknoir.org/<name>: "true"`). A robot has at most one. |
+| **Release channel** | Whether a robot runs `stable` or tries the next commit on `early`, stored in `release.teknoir.org/channel` (`early`, or absent for `stable`). Application entries may carry `channels: {early: <ref>}` beside `revision`. |
 | **Node role** | A named set of k3s node labels and taints on the type; each computer of the robot runs one role. |
 
 Configuration layers, lowest first: platform, type, fleet, robot, local, override. Changing those is
 the `teknoir-config` skill.
 
-A robot's own labels (including its use case) are copied onto its device, and the platform writes the
+A robot's own labels (including its use case and release channel) are copied onto its device, and the platform writes the
 robot type's capabilities onto the device as `capability.teknoir.org/<name>: "true"`, so fleets match
 on both. Nobody sets capability labels on a robot.
 
@@ -44,11 +45,12 @@ digits and `-`, starting and ending with a letter or digit.
 | `add`, `disable`, `enable`, `remove` as a robot name | The subcommand wins. Read it with `tnctl robot -- <name>`. |
 
 Robot label keys under `teknoir.org/`, `kubernetes.io/` and `k8s.io/` (including subdomains such as
-`capability.teknoir.org/` and `fleet.teknoir.org/`), and the bare keys `hardware` and `teknoir`, are
-reserved. Passing one to `tnctl robot add --label` or `PATCH <teamspace>/robots/<robot>` is refused
-(400, exit 5): `labels: the label key "K" is reserved for the platform. Use another key.` Passing
-`fleet.teknoir.org/use-case` answers 400 (exit 5): `The label "fleet.teknoir.org/use-case" is set with
-PUT robots/<name>/assignment/use-case.` Reserved keys omitted from a `PATCH` are kept untouched.
+`capability.teknoir.org/`, `fleet.teknoir.org/` and `release.teknoir.org/`), and the bare keys `hardware`
+and `teknoir`, are reserved. Passing one (including `release.teknoir.org/channel`) to `tnctl robot add
+--label` or `PATCH <teamspace>/robots/<robot>` is refused (400, exit 5): `labels: the label key "K" is
+reserved for the platform. Use another key.` Passing `fleet.teknoir.org/use-case` answers 400 (exit 5):
+`The label "fleet.teknoir.org/use-case" is set with PUT robots/<name>/assignment/use-case.` Reserved keys
+omitted from a `PATCH` are kept untouched.
 
 ## Listing and reading
 
@@ -85,7 +87,7 @@ tnctl robot add <robot> --type <type> [--device <device>] [--unit <unitId>] [--l
 | `--type` | Required. The type the robot is created from. List them with `tnctl api GET <teamspace>/types`. |
 | `--device` | Adopt an existing device instead of creating one. It must exist, be visible to you, back no other robot, and not be a bot's computer. |
 | `--unit` | The org unit's **id** (not its name): `.bot.unitId` from `tnctl whoami -o json` for a bot's own unit, otherwise `units[].id` from `tnctl api GET <teamspace>/org`. Without it, an adopted device that is already placed keeps its placement; otherwise a placed bot or a person limited to one unit gets that unit, a person who is not limited gets an unplaced robot, and a person limited to several units is refused (exit 5). |
-| `--label` | A non-reserved label of the robot, `key=value`. Repeat for several. Reserved keys and `fleet.teknoir.org/use-case` are refused (exit 5). |
+| `--label` | A non-reserved label of the robot, `key=value`. Repeat for several. Reserved keys (including `release.teknoir.org/channel`) and `fleet.teknoir.org/use-case` are refused (exit 5). |
 | `-o json` | Print the robot the platform answered instead of one line. |
 
 A robot placed in an org unit is confined to it, and a person limited to units can create robots only
@@ -131,7 +133,8 @@ The body takes `labels`, `nodes`, `serverAddress` and `applications`, and at lea
 
 **`labels`, `nodes` and `applications` replace the whole set.** For `labels`, that means every
 non-reserved label: omitting a non-reserved key deletes it, while reserved keys (including
-`fleet.teknoir.org/use-case`) cannot be sent in a `PATCH` (exit 5) and stay untouched when omitted.
+`fleet.teknoir.org/use-case` and `release.teknoir.org/channel`) cannot be sent in a `PATCH` (exit 5) and
+stay untouched when omitted.
 Read first (`.labels`, `.spec.nodes`, `.spec.applications` of `tnctl robot <robot> -o json`), strip
 reserved keys from `.labels`, merge, then send the full map or list:
 
@@ -192,12 +195,56 @@ tnctl api PUT <teamspace>/robots/vision-station-01/assignment/use-case \
 | 409 | 8 | Changed since you read it, disabled, shares a computer, or type capabilities still updating. Re-read first; never retry blindly. |
 | 428 | 10 | Bot mode: held for a person's OK (`tnctl approval wait <id>`; exit 11 if declined or expired). |
 
+## Release channel
+
+A robot runs **stable** (no `release.teknoir.org/channel` label) or tries the next commit on **early**
+(`release.teknoir.org/channel=early`). Any application entry may carry `channels: {early: <ref>}` beside
+`revision`; on `early` the robot runs `channels.early` where set and keeps `revision` elsewhere. On a
+GitOps-managed robot, `teknoir.org/user-labels` must list `release.teknoir.org/channel`, and its value is
+never kept in git. People change it on the robot's page (Overview, Fleets, **Release channel**) or with
+`PUT <teamspace>/robots/<robot>/assignment/channel` — never `PATCH … labels` or `tnctl robot add --label`.
+
+**Rules for a round:** move **one robot at a time**; **ask a person first**, because apps on a real
+machine restart (in bot mode the `PUT` also waits for a person's OK, exit 10); **never retry a 409
+blindly** — re-read `.release` first. Promoting a version here means updating git so the `early` commit
+becomes `stable` for every robot; `tnctl config promote` is something else — it prints the YAML of a
+single robot's resource override to commit to git.
+
+Read `.release` and the preview first, send `value` (`"early"` or `null` for stable) with `expected`,
+then poll `.release.arrived` until `true` (an offline robot gets the version when it reconnects):
+
+```bash
+# 1. Read release state (channel, ahead, commits, arrived, locked) and preview the switch
+tnctl robot vision-station-01 -o json | jq '.release'
+tnctl api GET '<teamspace>/robots/vision-station-01/channel-preview?to=early'
+
+# 2. Put vision-station-01 on early (expected is null when currently on stable)
+tnctl api PUT <teamspace>/robots/vision-station-01/assignment/channel \
+  --data '{"value":"early","expected":null}'
+
+# 3. Wait until the robot reports the picked revisions (arrived: true)
+tnctl robot vision-station-01 -o json | jq '.release | {channel, arrived}'
+
+# 4. Put vision-station-01 back on stable
+tnctl api PUT <teamspace>/robots/vision-station-01/assignment/channel \
+  --data '{"value":null,"expected":"early"}'
+```
+
+| Status | Exit | Meaning |
+|---|---|---|
+| 200 | 0 | Switched, or already on `value` (nothing written). |
+| 404 | 3 | Unknown robot, or outside your org units. |
+| 400 | 5 | Missing, unknown or bad fields (`value` must be `"early"` or `null`). Do not retry. |
+| 401/403 | 6 | Not logged in, view-only, bot at Read only, or set in GitOps without `release.teknoir.org/channel` delegated (the only refusal that also blocks `null`). |
+| 409 | 8 | Changed since you read it; or for `"early"`: nothing ahead (`ahead: false`), disabled, or shares a computer. Re-read first; never retry blindly. |
+| 428 | 10 | Bot mode: held for a person's OK (`tnctl approval wait <id>`; exit 11 if declined or expired). |
+
 ## Types and fleets
 
 Create with `tnctl api POST` and change with `tnctl api PUT`. Both apply to the whole teamspace, so a
 person limited to org units, and a TeknoirBot that is placed in one, are refused.
 
-A **PUT replaces the whole object** (a field you leave out is cleared; an ordinary fleet's priority goes back to 0, while a use-case fleet keeps its stored priority or defaults to 200). Start from what the platform has: a type with `tnctl api GET <teamspace>/types/<type> | jq '{name,displayName,description,nodes,capabilities,applications:[.applications[]|{repo_url,revision,path,node_role}]}' > type.json`; a fleet has no single read, so `tnctl api GET <teamspace>/fleets | jq '.[] | select(.name=="<fleet>") | {name,displayName,description,selector,priority,applications:[.applications[]|{repo_url,revision,path,node_role}]}' > fleet.json`. Edit the file and send it with `tnctl api PUT <teamspace>/types/<type> --data @type.json` (or `…/fleets/<fleet> --data @fleet.json`). The `name` in the body, if present, must equal the name in the path; a type and a fleet cannot be renamed.
+A **PUT replaces the whole object** (a field you leave out is cleared; an ordinary fleet's priority goes back to 0, while a use-case fleet keeps its stored priority or defaults to 200). Send each `applications` entry back whole (only dropping the read-only `ref` and `originalRevision` fields the server adds and ignores on PUT) so fields like `channels` are never lost: a type with `tnctl api GET <teamspace>/types/<type> | jq '{name,displayName,description,nodes,capabilities,applications:[(.applications // [])[] | del(.ref, .originalRevision)]}' > type.json`; a fleet has no single read, so `tnctl api GET <teamspace>/fleets | jq '.[] | select(.name=="<fleet>") | {name,displayName,description,selector,priority,applications:[(.applications // [])[] | del(.ref, .originalRevision)]}' > fleet.json`. Edit the file and send it with `tnctl api PUT <teamspace>/types/<type> --data @type.json` (or `…/fleets/<fleet> --data @fleet.json`). The `name` in the body, if present, must equal the name in the path; a type and a fleet cannot be renamed.
 
 **Capabilities** belong to the robot type (`capabilities` on the type). The platform writes them onto
 each robot's device as `capability.teknoir.org/<name>: "true"`; nobody sets them on a robot. A use-case
@@ -210,7 +257,7 @@ What the platform checks:
 | Object | Rules |
 |---|---|
 | Type | At least one node role and at most 20; role names unique; exactly one `k3s: server`; a blocking taint on the server role is refused; `applications` at most 50, each `node_role` a role of this type; `capabilities` at most 20 words of lower-case letters, digits and dashes. |
-| Fleet | A selector with at least one `matchLabels` or `matchExpressions` (operators `In`, `NotIn`, `Exists`, `DoesNotExist`) — an empty selector would match every device; `priority` a whole number, higher wins (defaults to 200 for a use-case fleet, 0 otherwise); `applications` at most 50. |
+| Fleet | A selector with at least one `matchLabels` or `matchExpressions` (operators `In`, `NotIn`, `Exists`, `DoesNotExist`) — an empty selector or one on `release.teknoir.org/channel` is refused; `priority` a whole number, higher wins (defaults to 200 for a use-case fleet, 0 otherwise); `applications` at most 50. |
 
 Deleting a type that robots use is refused: `N robot(s) use robot type "T" (a, b). Move or delete them
 first.`
@@ -391,9 +438,10 @@ In bot mode the reads above work unchanged: `tnctl robots`, `tnctl robot <name>`
 
 | Action | `read` | `creator` |
 |---|---|---|
-| List and read robots, types, fleets, use cases (`GET …/assignments/use-case`), org | Yes | Yes |
+| List and read robots (including `.release`), types, fleets, use cases (`GET …/assignments/use-case`), channel previews (`GET …/robots/<robot>/channel-preview`), org | Yes | Yes |
 | `tnctl robot add`, `PATCH <teamspace>/robots/<robot>` | No (exit 6) | Yes, inside the bot's unit |
 | `PUT <teamspace>/robots/<robot>/assignment/use-case` | No (exit 6) | Held for a person's OK (exit 10, `tnctl approval wait <id>`) |
+| `PUT <teamspace>/robots/<robot>/assignment/channel` | No (exit 6) | Held for a person's OK (exit 10, `tnctl approval wait <id>`) |
 | Create or change a type or a fleet | No | Only if the bot is placed in no unit and its creator is not limited to units; a placed bot is always refused |
 | `robot disable`, `enable`, `remove`, device lifecycle | Never | Never |
 
