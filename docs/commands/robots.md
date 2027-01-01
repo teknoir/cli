@@ -49,7 +49,7 @@ tnctl robot add <name> --type <robot type> [--device D] [--unit U] [--label key=
 
 Creates the robot and the device behind it — a device named like the robot, unless `--device` adopts an
 existing one. `--type` is required: it is the robot type the robot is created from. `--label` sets a non-reserved
-label of the robot and may be repeated (reserved keys and `fleet.teknoir.org/use-case` are refused with exit 5). `--unit` places the robot's device in an organisation unit; without one the
+label of the robot and may be repeated (reserved keys, including `release.teknoir.org/channel`, and `fleet.teknoir.org/use-case` are refused with exit 5). `--unit` places the robot's device in an organisation unit; without one the
 platform uses the caller's own.
 
 The name and the device are DNS labels: lower-case letters, digits and `-`, at most 63 characters. A bad name,
@@ -66,6 +66,10 @@ run it like a person; see [Bot mode](../bot-mode.md).
 ## Use cases
 
 A robot's **use case** (`fleet.teknoir.org/use-case`, at most one per robot) is not set with `--label` or a label `PATCH`. List use cases, what each needs and which robots can take it with `tnctl api GET <teamspace>/assignments/use-case`, and switch or clear one with `tnctl api PUT <teamspace>/robots/vision-station-01/assignment/use-case --data '{"value":"kitti","expected":"humanoid"}'` (send `null` for none, and always read the current value first). See [Robot configuration](../concepts/robot-configuration.md#use-cases) and [`tnctl api`](api.md).
+
+## Release channel
+
+A robot runs the **stable** version of its configuration, or tries the next commit on **early** (`release.teknoir.org/channel=early`, not set with `--label` or a label `PATCH`). Read `.release` on `tnctl robot vision-station-01 -o json`, preview what changes with `tnctl api GET '<teamspace>/robots/vision-station-01/channel-preview?to=early'`, switch with `tnctl api PUT <teamspace>/robots/vision-station-01/assignment/channel --data '{"value":"early","expected":null}'` (send `"value":null,"expected":"early"` to go back to stable), and wait until `.release.arrived` is `true`. See [Robot configuration](../concepts/robot-configuration.md#release-channel) and [`tnctl api`](api.md).
 
 ## Disable, enable or remove a robot
 

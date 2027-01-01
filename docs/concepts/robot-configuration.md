@@ -21,6 +21,10 @@ Items with the same kind, namespace and name are one item. HelmCharts are merged
 
 A **use case** is a fleet that selects on `fleet.teknoir.org/use-case` together with any capabilities the robot type declares (`capability.teknoir.org/<name>: "true"` on the Device), defaulting to priority 200. A robot has at most one use case, while fleets without that key apply by themselves to every robot they match. List use cases with `tnctl api GET <teamspace>/assignments/use-case` and switch one with `tnctl api PUT <teamspace>/robots/vision-station-01/assignment/use-case` — see [`robots`](../commands/robots.md#use-cases).
 
+### Release channel
+
+An application entry (`{repo_url, revision?, path, node_role?, channels?}`) can carry `channels: {early: "<ref>"}` beside `revision`. A robot on **early** (`release.teknoir.org/channel=early`) runs `channels.early` where set and keeps `revision` elsewhere, while on **stable** (no label) every entry keeps `revision`; a `tnctl config try` wins over the channel and falls back to the channel's picked revision. Read `.release`, preview with `channel-preview`, and switch one robot at a time with `tnctl api PUT <teamspace>/robots/vision-station-01/assignment/channel` — see [`robots`](../commands/robots.md#release-channel).
+
 ## Overrides
 
 An override is stored on the robot's Device, wins over every git layer and needs no commit. `reset` puts the robot back to what git says.

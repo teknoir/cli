@@ -13,7 +13,7 @@ them after the create.
 |---|---|---|
 | `name` | string, required | DNS label, 1–63. A robot of that name must not exist, and the name may not start `tb-`. |
 | `type` | string, required | A robot type in the same teamspace. |
-| `labels` | map, optional | Kubernetes label syntax; reserved keys (`teknoir.org/`, `kubernetes.io/`, `k8s.io/` and their subdomains, `hardware`, `teknoir`) are refused (400), including `fleet.teknoir.org/use-case` and `capability.teknoir.org/*`. |
+| `labels` | map, optional | Kubernetes label syntax; reserved keys (`teknoir.org/`, `kubernetes.io/`, `k8s.io/` and their subdomains, `hardware`, `teknoir`) are refused (400), including `fleet.teknoir.org/use-case`, `release.teknoir.org/channel` and `capability.teknoir.org/*`. |
 | `device` | string, optional | An existing device to adopt. Default: a new device named like the robot. |
 | `nodes` | list, optional | `[{role, nodeName}]`. Default: every non-optional role of the type, each named `<robot>-<role>`. |
 | `serverAddress` | string, optional | Host name or IPv4, no scheme and no port. |
@@ -38,7 +38,7 @@ is that device's phase.
 ## The robot answer
 
 `tnctl robot <robot> -o json` prints the platform's detail unchanged. `tnctl robots -o json` prints a
-list of summaries: the same fields without `spec`, `configuration` and `bootstrap`.
+list of summaries: the same fields without `spec`, `configuration`, `bootstrap` and `release`.
 
 | Field | Meaning |
 |---|---|
@@ -58,6 +58,7 @@ list of summaries: the same fields without `spec`, `configuration` and `bootstra
 | `spec` | `{type, device, nodes, serverAddress, applications}`: the robot's settings. A PATCH takes `nodes`, `serverAddress` and `applications` as top-level fields (not under `spec`); `type` and `device` cannot be changed, and a PATCH ignores them without an error. |
 | `configuration` | The configuration view the `teknoir-config` skill reads. |
 | `bootstrap` | `{device, prepare[], steps[], blockers[]}` — the secret-free onboarding plan. `prepare` names the teamspace with -n (tnctl v0.2.0-rc.2 or later). |
+| `release` | `{channel: stable\|early, unknown?, ahead, stable?, early?, arrived, locked?: {reason, message}, onlyStable?}`: release channel state (`ahead` when any application has `channels.early` differing from `revision`; `stable`/`early` when ahead entries agree; `arrived` once the device reports the picked revisions and has no uncertain publish; `onlyStable: true` when disabled or sharing a computer, so returning to stable is still allowed). |
 
 ```json
 {
@@ -88,10 +89,10 @@ and at least one of them.
 
 | Field | Effect |
 |---|---|
-| `labels` | **Replaces** the robot's non-reserved label set: a non-reserved key you leave out is removed; reserved keys (including `fleet.teknoir.org/use-case`) are refused (400) if sent and kept when left out. |
+| `labels` | **Replaces** the robot's non-reserved label set: a non-reserved key you leave out is removed; reserved keys (including `fleet.teknoir.org/use-case` and `release.teknoir.org/channel`) are refused (400) if sent and kept when left out. |
 | `nodes` | Replaces the role-to-computer bindings. |
 | `serverAddress` | Sets or (`""`) clears the server's LAN address. |
-| `applications` | **Replaces** the robot's own configuration layer. |
+| `applications` | **Replaces** the robot's own configuration layer. Each entry is `{repo_url, revision?, path, node_role?, channels?}`; `ref` and `originalRevision` from GET are accepted and ignored, while any other unknown field is refused (400). |
 
 ```json
 {"serverAddress": "192.168.1.20"}
@@ -160,6 +161,59 @@ with nothing written; `400` (exit 5) missing/invalid fields, no such use case, o
 disabled, shares a computer, or type capabilities still updating; `428` (exit 10, bot mode) held for
 a person's OK (`tnctl approval wait <id>`).
 
+## Release channel
+
+The robot's release channel state is in `.release` on `GET <teamspace>/robots/<robot>`.
+(`GET <teamspace>/assignments/channel` answers 400: read the robot instead.)
+
+### Preview a channel switch
+
+`GET <teamspace>/robots/<robot>/channel-preview?to=early|stable` compares the robot's effective
+configuration on its current channel against `to` (ignoring `teknoir.org/config-*` and
+`teknoir.org/gitops-*` annotations). Any other `to` is `400`; an unknown or out-of-scope robot is `404`.
+
+| Field | Meaning |
+|---|---|
+| `to` | Target channel (`early` or `stable`). |
+| `added[]`, `removed[]`, `changed[]` | Effective item names that would be added, removed, or changed (`name (namespace)` when a name appears in two namespaces). |
+| `tried[]` | Items under an application override (`tnctl config try`) that do not follow the channel switch. |
+| `problem` | `{side: from\|to, message}` when an application on either side could not be read from git; all four lists are then empty. |
+
+```json
+{
+  "to": "early",
+  "added": [],
+  "removed": [],
+  "changed": ["nvidia-exporter"],
+  "tried": []
+}
+```
+
+### Switch a robot's release channel
+
+`PUT <teamspace>/robots/<robot>/assignment/channel` sets or clears `release.teknoir.org/channel` on
+one robot. Both fields are required; unknown fields are refused (400).
+
+| Field | Type | Rule |
+|---|---|---|
+| `value` | `"early"` or `null`, required | `"early"` to switch to early, or `null` for stable (removes the label). Any other value (including `"stable"` or `""`) is refused (400). |
+| `expected` | string or `null`, required | The value you last saw on the robot (`"early"`, `null` for stable, or an unknown label value to clear it; `""` and `"stable"` count as `null`). |
+
+```json
+{
+  "value": "early",
+  "expected": null
+}
+```
+
+Answers: `200` (exit 0) with the updated robot detail — or if the robot already has `value`, `200`
+with nothing written; `400` (exit 5) missing/unknown/invalid fields; `403` (exit 6) view-only, bot at
+Read only, or set in GitOps without `release.teknoir.org/channel` in `teknoir.org/user-labels` (the
+only refusal that also blocks `value: null`); `404` (exit 3) unknown robot; `409` (exit 8) changed
+since you read it, or for `"early"`: `There is no early version to try right now.` (`ahead` is false),
+disabled, or shares a computer; `428` (exit 10, bot mode) held for a person's OK
+(`tnctl approval wait <id>`).
+
 ## A robot type
 
 `POST <teamspace>/types` to create, `PUT <teamspace>/types/<type>` to replace (the body's `name` must
@@ -177,7 +231,7 @@ equal the path).
 | `nodes[].labels` | At most 32; `kubernetes.io/`, `k8s.io/` and the platform's own keys are refused. |
 | `nodes[].taints[]` | `{key, value?, effect}` with effect `NoSchedule`, `PreferNoSchedule` or `NoExecute`. A blocking taint on the server role is refused. |
 | `nodes[].optional` | A role that a robot of this type need not have a computer for. |
-| `applications[]` | At most 50. Each `{repo_url, revision?, path, node_role?}`; `node_role` must be a role of this type. |
+| `applications[]` | At most 50. Each `{repo_url, revision?, path, node_role?, channels?}` (`channels`: `{early: "<ref>"}`, non-blank, at most 255 chars, no spaces); `node_role` must be a role of this type. `ref` and `originalRevision` from GET are accepted and ignored on PUT; any other unknown field is refused (400). |
 | `capabilities[]` | At most 20 words of lower-case letters, digits and dashes. The platform writes each onto the robot's device as `capability.teknoir.org/<name>: "true"`. |
 
 ```json
@@ -208,10 +262,10 @@ that use the type.
 |---|---|
 | `name` | DNS label. Cannot be changed by a PUT. |
 | `displayName`, `description` | Up to 100 and 500 characters. |
-| `selector` | At least one `matchLabels` or `matchExpressions` entry. An empty selector is refused: it would match every device. |
+| `selector` | At least one `matchLabels` or `matchExpressions` entry. An empty selector, or one naming `release.teknoir.org/channel`, is refused (400). |
 | `selector.matchExpressions[]` | `{key, operator, values}`; operators `In`, `NotIn`, `Exists`, `DoesNotExist`. |
 | `priority` | A whole number; higher wins over lower, ties are decided by name. Defaults to 200 for a use-case fleet and 0 for other fleets. |
-| `applications[]` | As for a type, at most 50. |
+| `applications[]` | As for a type, at most 50 (each `{repo_url, revision?, path, node_role?, channels?}`). |
 
 ```json
 {

@@ -33,9 +33,12 @@ finally runs with, the image of each container, and which resource is off. `conf
 `config diff` show the effective configuration; `--provenance` shows which layer every single value
 came from.
 
-**Apps versus values.** An *application* is a path in a git repository (a directory of YAML files, or
-one YAML file) listed in a type, a fleet or the robot's own applications. A *value* is one key inside
-a HelmChart's `spec.valuesContent`. `config try`, `config untry` and `config off --app` act on an
+**Apps versus values.** An *application* is `{repo_url, revision?, path, node_role?, channels?}` — a path
+in a git repository (a directory of YAML files, or one YAML file) listed in a type, a fleet or the
+robot's own applications. On the `early` release channel (`release.teknoir.org/channel=early`, see
+`teknoir-robots`), an entry with a non-blank `channels.early` runs that commit while every other entry
+keeps its `revision`; on `stable` every entry keeps its `revision`. A *value* is one key inside a
+HelmChart's `spec.valuesContent`. `config try`, `config untry` and `config off --app` act on an
 application; `set`, `unset`, `delete`, `off` and `on` act on one resource, named `Kind/namespace/name`.
 
 **What a device actually runs.** device-controller renders the layers, the local items and the
@@ -247,8 +250,11 @@ tnctl config untry <robot> apps/mock-vision
 
 The revision must be a branch, a tag or a commit (7 to 40 hex characters) of the repository. `.` with
 `--repo` means every application of that repository. The application is replaced in place, so no
-value leaks from the old revision. `try --dry-run` checks the revision and writes nothing; `untry`
-has no dry run, so read `config diff` first.
+value leaks from the old revision. A `try` wins over the robot's release channel (so a tried app does
+not follow a channel switch); if the tried revision cannot be read, or when you `untry` it, the robot
+falls back to the revision picked for its current channel (`channels.early` on `early` when set,
+otherwise `revision`). `try --dry-run` checks the revision and writes nothing; `untry` has no dry run,
+so read `config diff` first.
 
 ### Wait levels
 

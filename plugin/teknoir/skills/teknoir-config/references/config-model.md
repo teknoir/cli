@@ -27,9 +27,13 @@ write to it through the fleet API is refused (exit 8, `<name> is the computer of
 its configuration is managed by the platform.`). An override stored there anyway reports `no-target`
 (an application) or `not-applicable` (a platform or local item).
 
-An **application** is `{repo_url, revision?, path, node_role?}`. The same application listed in
-several layers is kept once, in the highest layer. `node_role` adds a `nodeSelector` and tolerations
-for that role.
+An **application** is `{repo_url, revision?, path, node_role?, channels?}`, where `channels` is
+`{early: "<ref>"}`. Before overrides and deduplication, each entry picks its revision from the robot's
+release channel (`release.teknoir.org/channel`, see `teknoir-robots`): on `early`, an entry with a
+non-blank `channels.early` runs that commit and every other entry keeps its `revision`; on `stable` (no
+label, `""`, `stable`, or any unknown value, which runs `stable` and reports `release.unknown`), every
+entry keeps its `revision`. The same application listed in several layers is then kept once, in the
+highest layer. `node_role` adds a `nodeSelector` and tolerations for that role.
 
 ## Identity
 
@@ -65,8 +69,11 @@ Two items are the same item when kind, namespace and name match. The platform pr
 
 An override of a resource becomes one more HelmChart copy on top of the git copies (layer `override`)
 for values and version; container images are set on the winning workload after the merge, because
-workloads are not merged. An application override (`try`) rewrites the revision before the layers are
-resolved.
+workloads are not merged. An application override (`try`) runs after the release-channel pick and
+before deduplication, so a `try` wins over the channel; if the tried revision cannot be read (or once
+removed with `untry`), the application falls back to the revision picked for the robot's current
+channel (`channels.early` on `early` when set, otherwise its `revision`, or the repository's default
+branch if empty).
 
 - All parts of an override are checked first: an override with one part wrong applies **none** of its
   parts (state `invalid`).
