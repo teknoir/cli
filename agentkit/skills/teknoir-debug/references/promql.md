@@ -18,7 +18,7 @@ answer may be at most 10 MiB, and the platform gives Prometheus 10 seconds.
 Besides `device_id`, every device series carries the labels of the platform's scrape:
 `app="fleet-metrics"`, `job`, `instance`, `kubernetes_namespace` (the teamspace) and
 `kubernetes_pod_name`. So a pod's own `app` label is renamed `exported_app`: filter
-`exported_app="mock-io"`, never `app=`. `namespace` is the pod's namespace on the robot. There is
+`exported_app="triton"`, never `app=`. `namespace` is the pod's namespace on the robot. There is
 no `device` or robot label: find the robot's device with get_robot or `tnctl robot <robot>`.
 
 ## What a device reports

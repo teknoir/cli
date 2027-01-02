@@ -80,7 +80,7 @@ volumeClaimTemplates volumes are, because Kubernetes kept them.
 const offExample = `  tnctl config off vision-station-01 notebook --dry-run
   tnctl config off vision-station-01 HelmChart/default/notebook --wait
   tnctl config off vision-station-01 notebook --confirm notebook
-  tnctl config off vision-station-01 --app apps/mock-vision --note "not used at this site"
+  tnctl config off vision-station-01 --app fleets/ring-dev --note "not used at this site"
 
   tnctl config on vision-station-01 notebook --wait=applied`
 
@@ -107,7 +107,7 @@ func newConfigOnCmd(e *cliEnv) *cobra.Command {
 		Short:        "Turn a resource that is off on this robot on again (a fresh install)",
 		Long:         onLong,
 		Example: `  tnctl config on vision-station-01 notebook
-  tnctl config on vision-station-01 --app apps/mock-vision --wait=applied`,
+  tnctl config on vision-station-01 --app fleets/ring-dev --wait=applied`,
 		Args: argsRange(1, 2, "on needs a robot or device name and a resource (or --app <path>)"),
 		RunE: func(cmd *cobra.Command, args []string) error { return e.runOffOn(cmd, args, &f, false) },
 	}

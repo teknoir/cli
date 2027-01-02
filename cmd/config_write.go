@@ -854,13 +854,13 @@ func newConfigTryCmd(e *cliEnv) *cobra.Command {
 		Long: `Run another revision of a git application on one robot, whichever layer the application comes
 from. The application is replaced in place, so values of the old revision do not leak into the
 new one. 'untry' goes back. <app-path> is the application's path in its repository (for example
-apps/mock-vision); the repository is found from the robot's applications, or given with --repo.
+fleets/ring-dev); the repository is found from the robot's applications, or given with --repo.
 Use "." as the path with --repo to try a revision of every application from that repository.
 
 The revision must exist in the repository (branch, tag, or a commit SHA of 7 to 40 hex characters);
 if it does not, the platform rejects it (exit 5) and the robot keeps its current revision.`,
-		Example: `  tnctl config try vision-station-01 apps/mock-vision feature-x
-  tnctl config try vision-station-01 apps/mock-vision v1.2.0 --note "release candidate" --wait=applied
+		Example: `  tnctl config try vision-station-01 fleets/ring-dev feature-x
+  tnctl config try vision-station-01 fleets/ring-dev v1.2.0 --note "release candidate" --wait=applied
   tnctl config try vision-station-01 . main --repo https://github.com/teknoir/teknoir-demo-gitops`,
 		Args: argsRange(3, 3, "try needs a robot or device name, an application path and a revision"),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -923,8 +923,8 @@ func newConfigUntryCmd(e *cliEnv) *cobra.Command {
 		Use:          "untry <target> <app-path> [--repo URL]",
 		Short:        "Go back to the application's own revision",
 		Long:         `Remove a 'try' of another revision: the application runs the revision its layer says again.`,
-		Example: `  tnctl config untry vision-station-01 apps/mock-vision
-  tnctl config untry vision-station-01 apps/mock-vision --wait=published`,
+		Example: `  tnctl config untry vision-station-01 fleets/ring-dev
+  tnctl config untry vision-station-01 fleets/ring-dev --wait=published`,
 		Args: argsRange(2, 2, "untry needs a robot or device name and an application path"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target, path := args[0], args[1]

@@ -221,7 +221,7 @@ fraction — never render it as a percentage without dividing by the node's capa
 **A custom event** (`/devices/<d>/events/<x>`) is free JSON. The platform's own families use an
 envelope: `apiVersion` `teknoir.org/v1beta2`, `kind`, `metadata.{id,namespace,timestamp}` and
 `data`. Keep to it: `metadata.id` is what deduplication keys on. Timestamps are UTC with
-milliseconds and a `Z`.
+milliseconds and a `Z`. An example, for a robot with a battery and a drive of its own (no demo robot sends it):
 
 ```json
 {"apiVersion":"teknoir.org/v1beta2","kind":"RobotTelemetry",
