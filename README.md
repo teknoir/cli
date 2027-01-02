@@ -78,7 +78,7 @@ tnctl config get vision-station-01             # effective configuration, layer 
 tnctl config set vision-station-01 notebook --image :pr-123 --wait   # try another image on this robot only
 tnctl config set vision-station-01 notebook replicas=2 log.level=debug --wait=applied
 tnctl config diff vision-station-01            # what differs from git
-tnctl config try vision-station-01 apps/mock-vision feature-x        # another branch of an application
+tnctl config try vision-station-01 fleets/ring-dev feature-x        # another branch of an application
 tnctl config reset vision-station-01 --all      # back to git
 tnctl exec --root vision-station-01 -- k3s kubectl get pods -A   # as root; sudo's password comes from the platform
 tnctl logs vision-station-01 HelmChart/default/notebook -f

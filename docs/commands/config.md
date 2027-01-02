@@ -328,7 +328,7 @@ tnctl config on  <target> <resource>|--app <path> [--repo URL] [--note TEXT] [--
 tnctl config off vision-station-01 notebook --dry-run                        # what it does on the robot
 tnctl config off vision-station-01 HelmChart/default/notebook --wait         # off, wait until the robot has deleted it
 tnctl config off vision-station-01 notebook --confirm notebook
-tnctl config off vision-station-01 --app apps/mock-vision --note "not used at this site"
+tnctl config off vision-station-01 --app fleets/ring-dev --note "not used at this site"
 tnctl config on vision-station-01 notebook --wait=applied                   # install it again
 ```
 
@@ -401,10 +401,10 @@ configuration (or an id that is not canonical) is exit 3.
 ### try and untry
 
 ```bash
-tnctl config try vision-station-01 apps/mock-vision feature-x
-tnctl config try vision-station-01 apps/mock-vision v1.2.0 --note "release candidate" --wait=applied
+tnctl config try vision-station-01 fleets/ring-dev feature-x
+tnctl config try vision-station-01 fleets/ring-dev v1.2.0 --note "release candidate" --wait=applied
 tnctl config try vision-station-01 . main --repo https://github.com/teknoir/teknoir-demo-gitops
-tnctl config untry vision-station-01 apps/mock-vision
+tnctl config untry vision-station-01 fleets/ring-dev
 ```
 
 `<app-path>` is the application's path in its repository, whichever layer it comes from; the repository is

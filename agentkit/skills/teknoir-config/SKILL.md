@@ -170,7 +170,7 @@ with `unset` of the same key.
 ```bash
 tnctl config off <robot> <resource> --dry-run                 # says what goes on the robot
 tnctl config off <robot> <resource> --note "not at this site" --wait=applied
-tnctl config off <robot> --app apps/mock-vision --note "unused here"
+tnctl config off <robot> --app fleets/ring-dev --note "unused here"
 tnctl config on  <robot> <resource> --wait=applied            # a fresh install
 ```
 
@@ -244,8 +244,8 @@ the override.
 ### `try` and `untry`
 
 ```bash
-tnctl config try <robot> apps/mock-vision feature-x --note "release candidate" --wait=applied
-tnctl config untry <robot> apps/mock-vision
+tnctl config try <robot> fleets/ring-dev feature-x --note "release candidate" --wait=applied
+tnctl config untry <robot> fleets/ring-dev
 ```
 
 The revision must be a branch, a tag or a commit (7 to 40 hex characters) of the repository. `.` with
